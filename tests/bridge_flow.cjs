@@ -1,0 +1,106 @@
+// Used only by bridge_flow.py with a temporary fixture server.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const {homedir} = require("node:os");
+const {join} = require("node:path");
+const {chromium} = require(require.resolve("playwright-core", {paths:[
+  __dirname, join(homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node")
+]}));
+const test = JSON.parse(fs.readFileSync(0,"utf8"));
+const origin = "http://"+test.host+":" + test.port;
+
+async function run() {
+  const browser = await chromium.launch({channel:"msedge",headless:true,chromiumSandbox:true,
+    args:["--disable-background-networking","--disable-sync","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE "+test.host]});
+  const context = await browser.newContext({viewport:{width:390,height:844},locale:"zh-CN",
+    isMobile:true,hasTouch:true,serviceWorkers:"block",colorScheme:"dark"});
+  try {
+    const page = await context.newPage();
+    const requests = [], errors = [];
+    context.on("request",r=>{
+      const u = new URL(r.url());
+      if (u.protocol === "edge:") return; // Edge's built-in download panel.
+      if (u.origin !== origin) errors.push("unexpected " + u.protocol + " " + u.hostname);
+      requests.push(u.pathname);
+    });
+    page.on("pageerror",e=>errors.push(e.message));
+    page.setDefaultTimeout(8500);
+    const client=await context.newCDPSession(page);
+    await client.send("DOM.enable");
+    await client.send("CSS.enable");
+    await client.send("CSS.setLocalFontsEnabled",{enabled:false});
+    await page.goto(origin+"/");
+    if (test.host==="127.0.0.1") await page.locator("#username").fill("demo");
+    else {
+      await page.getByText("局域网配对",{exact:true}).waitFor();
+      assert.equal(await page.evaluate(()=>isSecureContext),false);
+      assert.ok(await page.locator("#username").isHidden());
+      assert.equal(await page.locator("#password").getAttribute("inputmode"),"numeric");
+      if (process.env.ROAMDECK_SHOTS) {
+        fs.mkdirSync(process.env.ROAMDECK_SHOTS,{recursive:true});
+        await page.screenshot({path:join(process.env.ROAMDECK_SHOTS,"pair.png"),animations:"disabled"});
+      }
+    }
+    await page.locator("#password").fill(test.password);
+    await page.locator("#signIn").click();
+    await page.locator("#threads button").first().click();
+    await page.locator("#messages table").waitFor();
+    await page.evaluate(()=>document.fonts.ready);
+    const doc=await client.send("DOM.getDocument");
+    const {nodeId}=await client.send("DOM.querySelector",{nodeId:doc.root.nodeId,selector:"#heading"});
+    const {fonts}=await client.send("CSS.getPlatformFontsForNode",{nodeId});
+    assert.ok(fonts.some(f=>f.familyName==="RoamDeck Mobile UI" && f.glyphCount>0));
+    assert.equal(requests.filter(p=>p.endsWith("/file")).length,0);
+    assert.equal(requests.filter(p=>p==="/api/auth").length,1);
+    const bytes=()=>page.evaluate(()=>performance.getEntriesByType("resource")
+      .filter(e=>!/\/api\//.test(e.name)).reduce((n,e)=>n+e.transferSize,0));
+    const cold=await bytes();
+    if (process.env.ROAMDECK_SHOTS) {
+      fs.mkdirSync(process.env.ROAMDECK_SHOTS,{recursive:true});
+      await page.screenshot({path:join(process.env.ROAMDECK_SHOTS,"chat.png"),animations:"disabled"});
+    }
+    await page.locator("#messages .file").first().click();
+    await page.locator("#previewImage").waitFor();
+    assert.equal(await page.locator("#previewImage").evaluate(e=>e.naturalWidth),192);
+    await page.locator("#closeViewer").click();
+    await page.locator("#messages .file").nth(1).click();
+    const canvas=page.locator("#documentBody canvas");
+    await canvas.waitFor();
+    assert.ok(await canvas.evaluate(c=>c.height>c.width));
+    await page.locator("#documentZoom").click();
+    assert.ok(await page.locator("#documentScroll").evaluate(el=>el.scrollWidth>el.clientWidth));
+    await page.locator("#documentNext").click();
+    await page.getByText("2 / 2",{exact:true}).waitFor();
+    assert.ok(await canvas.evaluate(c=>c.width>c.height));
+    await page.locator("#documentClose").click();
+    await page.locator("#messages .file").last().click();
+    await page.locator("#documentBody").filter({hasText:/^OK$/}).waitFor();
+    assert.equal(requests.filter(p=>p.endsWith("/file")).length,4);
+    const download=page.waitForEvent("download");
+    await page.locator("#documentDownload").click();
+    const docFile=await download;
+    assert.equal(docFile.suggestedFilename(),"检查记录.txt");
+    assert.equal(fs.readFileSync(await docFile.path(),"utf8"),"OK");
+    await page.locator("#documentClose").click();
+    for (const [i,message] of ["测试消息一","测试消息二"].entries()) {
+      await page.locator("#text").fill(message);
+      await page.locator("#send").click();
+      await page.getByText("测试回信 "+(i+1),{exact:true}).waitFor();
+      await page.waitForFunction(()=>document.querySelector("#text").value==="");
+      assert.equal(await page.getByText(message,{exact:true}).count(),1);
+      assert.equal(requests.filter(p=>p.endsWith("/receipt")).length,i);
+    }
+    await page.reload();
+    await page.getByText("测试回信 2",{exact:true}).waitFor();
+    await page.evaluate(()=>document.fonts.ready);
+    const warm=await bytes();
+    assert.equal(requests.filter(p=>p.endsWith("/send")).length,2);
+    await page.locator("#logout").click();
+    await page.locator("#login").waitFor();
+    assert.equal(await page.locator("#messages article").count(),0);
+    assert.deepEqual([...new Set(errors)],[]);
+    console.log("PASS loaded bundled UI font, preview/download, clean + lost confirmation, reload, logout");
+    console.log("Static asset transferSize (including headers) first load / reload",cold,warm);
+  } finally { await browser.close(); }
+}
+run().catch(err=>{console.error(err.stack.replaceAll(test.password,"[redacted]"));process.exitCode=1;});

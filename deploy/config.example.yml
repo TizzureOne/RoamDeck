@@ -1,0 +1,13 @@
+# Copy outside the repository and replace all example identifiers.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: 'C:\Users\YOUR_WINDOWS_USER\.cloudflared\00000000-0000-0000-0000-000000000000.json'
+ingress:
+  - hostname: codex.example.com
+    service: http://127.0.0.1:8791
+    originRequest:
+      access:
+        required: true
+        teamName: YOUR_ZERO_TRUST_TEAM
+        audTag:
+          - YOUR_ACCESS_APPLICATION_AUD
+  - service: http_status:404

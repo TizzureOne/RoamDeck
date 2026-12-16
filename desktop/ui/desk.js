@@ -1,0 +1,1307 @@
+"use strict";
+const el = id => document.getElementById(id);
+const invoke = window.__TAURI__.core.invoke;
+const listen = window.__TAURI__?.event?.listen;
+const request = (action, fields = {}) => invoke("control", { action, fields });
+
+let state = null;
+let currentView = "home";
+let busy = "";
+let polling = false;
+let timer = null;
+let revision = 0;
+let unavailable = false;
+let feedbackTimer = null;
+let editDirectOpen = false;
+let editNgrokOpen = false;
+let devicesKey = "";
+let lockKey = "";
+let welcomeDismissed = false;
+
+// 外出准备组合流程状态（仅由用户本次显式点击触发）
+let prep = null; // { phase: "starting_codex"|"starting_direct"|"done"|"failed", error: "", startedAt: number }
+
+const VIEW_TITLES = {
+  welcome: "开始使用",
+  home: "",
+  devices: "已授权浏览器",
+  channels: "其他连接方式",
+  desktop: "Codex 连接详情",
+  settings: "设置与更多工具",
+};
+
+const CERT_LABELS = {
+  valid: "证书有效",
+  expiring: "证书即将到期",
+  expired: "证书已过期",
+  missing: "尚无证书",
+  unreadable: "证书暂不可读",
+};
+
+function write(id, text) {
+  const node = el(id);
+  if (node && node.textContent !== text) node.textContent = text;
+}
+
+function setToneClass(node, tone) {
+  node.classList.toggle("good", tone === "good");
+  node.classList.toggle("warn", tone === "warn");
+  node.classList.toggle("bad", tone === "bad");
+}
+
+function feedback(message = "", warning = false) {
+  clearTimeout(feedbackTimer);
+  write("feedback", message);
+  el("feedback").classList.toggle("warn", warning);
+  if (message && !warning && !busy) {
+    feedbackTimer = setTimeout(() => write("feedback", ""), 5500);
+  }
+}
+
+function formatDate(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatExpiryDate(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  });
+}
+
+function formatRelative(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+  if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+  return Math.floor(diff / 86400) + " 天前";
+}
+
+function showView(view) {
+  if (unavailable) return;
+  if (view !== "home" && prep?.phase === "starting_codex") clearPrep();
+  if (view !== "channels") {
+    editDirectOpen = editNgrokOpen = false;
+    el("directToken").value = el("ngrokToken").value = "";
+    el("directConsent").checked = false;
+    el("lanQr").removeAttribute("src");
+    write("lanPin", "");
+  }
+  if (view !== "settings") {
+    el("pwdInput").value = "";
+    el("pwdInput").type = "password";
+    el("showPwdBtn").ariaPressed = "false";
+    write("showPwdBtn", "显示");
+  }
+  currentView = view;
+  document.body.dataset.view = view;
+  const isHome = view === "home";
+  const isWelcome = view === "welcome";
+  el("backBtn").hidden = isHome || isWelcome;
+  el("brandHead").hidden = !isHome && !isWelcome;
+  el("pageTitle").hidden = isHome || isWelcome;
+  write("pageTitle", VIEW_TITLES[view] || "");
+  el("openSettings").hidden = isWelcome || view === "settings";
+
+  const map = {
+    welcome: "viewWelcome",
+    home: "viewHome",
+    devices: "viewDevices",
+    channels: "viewChannels",
+    desktop: "viewDesktop",
+    settings: "viewSettings",
+  };
+  for (const [key, id] of Object.entries(map)) {
+    el(id).hidden = key !== view;
+  }
+  window.scrollTo({ top: 0 });
+  if (state) render(state);
+}
+
+function clearPrep() {
+  prep = null;
+  el("prepBox").hidden = true;
+}
+
+function renderPrep(s) {
+  if (!prep) {
+    el("prepBox").hidden = true;
+    return;
+  }
+  el("prepBox").hidden = false;
+  const d = s.direct || {};
+  const devices = d.devices || [];
+  const approvalCount = devices.filter(x => x.commandApproval).length;
+
+  const items = [
+    {
+      s: "done",
+      text: "已读取直连设置",
+      detail: d.host || d.domain || "",
+    },
+    {
+      s: s.shared ? "done" : prep.phase === "failed" && !s.shared ? "fail" : "active",
+      text: s.shared ? "Codex 已共享启动" : "正在共享启动 Codex…",
+      detail: prep.phase === "failed" && !s.shared ? prep.error : "",
+    },
+    {
+      s: d.online ? "done" : prep.phase === "failed" && s.shared ? "fail" : prep.phase === "starting_direct" ? "active" : "pending",
+      text: d.online ? "HTTPS 入口已开启" : prep.phase === "failed" && s.shared ? "HTTPS 入口启动失败" : "等待开启 HTTPS 入口",
+      detail: prep.phase === "failed" && s.shared ? (prep.error || d.error || "请检查公网 IPv6 与域名设置") : "",
+    },
+    {
+      s: d.devicesError ? "fail" : devices.length ? "done" : "pending",
+      text: d.devicesError ? "浏览器授权暂时无法读取" : devices.length ? `已有 ${devices.length} 个受信任浏览器` : "尚未授权手机浏览器（开启后可扫码授权）",
+      detail: !d.devicesError && devices.length ? (approvalCount ? `其中 ${approvalCount} 个已开启命令审批` : "手机命令审批尚未开启，可在「已授权浏览器」中按需开启") : "",
+    },
+  ];
+
+  const list = el("prepList");
+  list.replaceChildren();
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.className = "prep-item";
+    li.dataset.s = item.s;
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    mark.textContent = item.s === "done" ? "✓" : item.s === "fail" ? "×" : item.s === "active" ? "…" : "○";
+    const body = document.createElement("div");
+    body.textContent = item.text;
+    if (item.detail) {
+      const sm = document.createElement("small");
+      sm.textContent = item.detail;
+      body.append(sm);
+    }
+    li.append(mark, body);
+    list.append(li);
+  }
+  el("prepActions").hidden = prep.phase === "starting_direct";
+  write("prepDismiss", prep.phase === "starting_codex" ? "取消后续直连" : "收起");
+  write("prepRetry", s.shared ? "重试直连" : "重试共享启动");
+  el("prepRetry").disabled = !!busy || unavailable || (!s.shared && s.desktop !== "stopped") ||
+    !!s.sharingStarted || !!d.unreadable || !d.configured || !!d.online;
+  el("prepRetry").hidden = prep.phase !== "failed";
+  el("prepDetail").hidden = prep.phase !== "failed";
+}
+
+function renderHero(s) {
+  const d = s.direct || {};
+  const locked = !!busy || unavailable;
+  const devices = d.devices || [];
+  const approvalCount = devices.filter(x => x.commandApproval).length;
+
+  // 额外入口共存提醒
+  const extras = (s.activeEntries || []).filter(e => e !== "direct");
+  const extraNames = extras.map(e => (e === "lan" ? "局域网" : e === "ngrok" ? "ngrok" : e));
+  el("extraEntriesBadge").hidden = !extras.length;
+  if (extras.length) {
+    write("extraEntriesBadge", extraNames.map(name => name + (name === "ngrok" && s.edge !== "online" ? " 连接中" : " 已开启")).join(" · "));
+  }
+
+  // 严格按共识 7 态顺序判断
+  let tone = "idle";
+  let pillText = "尚未设置";
+  let pillTone = "";
+  let mainText = "连接你的手机";
+  let mainMono = false;
+  let subText = "配置 IPv6 直连后，外出时只需手机浏览器即可查看进度、引导任务和审批。";
+  let alertLevel = "";
+  let alertTitle = "";
+  let alertBody = "";
+  let alertBtn = "";
+  let alertHandler = null;
+
+  if (d.online && d.degraded) {
+    tone = "warn";
+    pillText = "直连已开启 · 有警告";
+    pillTone = "warn";
+    mainText = d.url || `https://${d.host || d.domain}:${d.port || 48673}/`;
+    mainMono = true;
+    subText = d.lastSeen ? `最近访问于 ${formatRelative(d.lastSeen)} · 保持电脑唤醒即可随时连接。` : "HTTPS 服务正在运行，等待手机访问。";
+    alertLevel = "warn";
+    alertTitle = "域名更新或运行出现异常";
+    alertBody = d.warning || d.error || "当前连接仍可使用，系统正在自动重试。";
+    alertBtn = "查看详情";
+    alertHandler = () => showView("channels");
+  } else if (d.online) {
+    tone = "online";
+    pillText = "HTTPS 已开启";
+    pillTone = "good";
+    mainText = d.url || `https://${d.host || d.domain}:${d.port || 48673}/`;
+    mainMono = true;
+    subText = d.lastSeen
+      ? `最近访问于 ${formatRelative(d.lastSeen)} · 保持电脑唤醒即可继续远程操作。`
+      : "本地 HTTPS 服务已就绪，手机打开书签或扫码即可连接。";
+  } else if (d.unreadable) {
+    tone = "error";
+    pillText = "配置异常";
+    pillTone = "bad";
+    mainText = "检测到已有配置，暂时无法读取";
+    subText = "已保留原有配置记录，不会自动覆盖或要求重配。请先查看原因并修复。";
+    alertLevel = "error";
+    alertTitle = "无法读取直连配置";
+    alertBody = d.configError || "配置文件可能损坏或解密失败。";
+    alertBtn = "查看详情";
+    alertHandler = () => showView("channels");
+  } else if (d.active && d.error) {
+    tone = "error";
+    pillText = "启动异常";
+    pillTone = "bad";
+    mainText = d.host || d.domain || "IPv6 直连启动失败";
+    subText = "入口尚未就绪，可查看下方原因后重试。";
+    alertLevel = "error";
+    alertTitle = "无法建立 HTTPS 直连";
+    alertBody = d.error;
+    alertBtn = "重试直连";
+    alertHandler = () => act("direct_retry");
+  } else if (d.active) {
+    tone = "connecting";
+    pillText = "正在连接";
+    pillTone = "warn";
+    mainText = d.message || "正在检查网络与证书…";
+    subText = "正在核对公网 IPv6 地址与 HTTPS 证书，请稍候。";
+  } else if (d.configured) {
+    tone = "idle";
+    pillText = "已配置 · 未开启";
+    pillTone = "";
+    mainText = d.host || d.domain || "IPv6 直连已就绪";
+    subText =
+      s.desktop === "stopped"
+        ? "点下方按钮将自动共享启动 Codex 并开启直连，外出前一步到位。"
+        : s.bridge === "read"
+          ? "当前本机处于只读模式，需切换至收发模式后才能开启手机直连。"
+          : s.desktop === "running" && !s.shared
+            ? "开启直连后手机可查看与发消息；当前 Codex 为独立运行，部分桌面任务需回电脑操作。"
+            : "原有域名与设置均已保留，点击即可开启手机入口。";
+  }
+
+  el("heroCard").dataset.tone = tone;
+  write("heroPill", pillText);
+  setToneClass(el("heroPill"), pillTone);
+  write("heroMain", mainText);
+  el("heroMain").classList.toggle("mono", mainMono);
+  write("heroSub", subText);
+
+  // 元信息胶囊行（证书 + 信任浏览器 + 审批）
+  const metaBox = el("heroMeta");
+  metaBox.replaceChildren();
+  const metaItems = [];
+  if (d.configured && !d.unreadable) {
+    if (d.certStatus) {
+      const certLabel =
+        d.certStatus === "valid" && d.expires
+          ? `证书有效至 ${formatExpiryDate(d.expires)}`
+          : CERT_LABELS[d.certStatus] || d.certStatus;
+      metaItems.push({
+        text: certLabel,
+        cls: d.certStatus === "valid" ? "meta-good" : d.certStatus === "missing" ? "" : "meta-warn",
+      });
+    }
+    if (d.devicesError) {
+      metaItems.push({ text: "浏览器授权暂时无法读取", cls: "meta-warn" });
+    } else {
+      const devText = devices.length
+        ? `已信任 ${devices.length} 个浏览器${approvalCount ? ` · 其中 ${approvalCount} 个可审批命令` : ""}`
+        : "尚未授权浏览器";
+      metaItems.push({ text: devText, cls: "" });
+    }
+  }
+  metaBox.hidden = !metaItems.length;
+  for (const m of metaItems) {
+    const sp = document.createElement("span");
+    sp.textContent = m.text;
+    if (m.cls) sp.className = m.cls;
+    metaBox.append(sp);
+  }
+
+  // 异常/警告条
+  el("heroAlert").hidden = !alertLevel;
+  if (alertLevel) {
+    el("heroAlert").dataset.level = alertLevel;
+    write("heroAlertTitle", alertTitle);
+    write("heroAlertBody", alertBody);
+    el("heroAlertAction").hidden = !alertBtn;
+    write("heroAlertAction", alertBtn);
+    el("heroAlertAction").onclick = alertHandler;
+    el("heroAlertAction").disabled = locked;
+  }
+
+  // 主操作区（按共识自适应状态表）
+  const primaryBtn = el("heroPrimary");
+  const copyBtn = el("heroCopy");
+  const stopBtn = el("heroStop");
+  el("heroRetryStatus").hidden = true;
+  copyBtn.hidden = !d.online;
+  stopBtn.hidden = !d.active;
+  copyBtn.disabled = locked;
+  stopBtn.disabled = locked;
+  write("heroStop", busy === "direct_stop" ? "正在关闭…" : d.online ? "关闭直连" : "取消连接");
+
+  if (prep?.phase === "starting_codex") {
+    write("heroPrimary", "正在启动 Codex…");
+    primaryBtn.disabled = true;
+    primaryBtn.onclick = null;
+  } else if (!d.configured) {
+    write("heroPrimary", "设置手机直连");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = () => {
+      editDirectOpen = true;
+      showView("channels");
+    };
+  } else if (d.unreadable) {
+    write("heroPrimary", "重新检查");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = poll;
+  } else if (d.online) {
+    write("heroPrimary", "扫码连接");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = openPairDialog;
+  } else if (d.active && d.error) {
+    write("heroPrimary", busy === "direct_retry" ? "正在重试…" : "重试直连");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = () => act("direct_retry");
+  } else if (d.active) {
+    write("heroPrimary", "正在开启直连…");
+    primaryBtn.disabled = true;
+    primaryBtn.onclick = null;
+  } else if (s.passwordError || d.devicesError) {
+    write("heroPrimary", "查看异常");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = () => showView(s.passwordError ? "settings" : "devices");
+    write("heroSub", s.passwordError || d.devicesError);
+  } else if (s.bridge === "read") {
+    write("heroPrimary", busy === "stop" ? "正在切换…" : "切换至收发模式");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = async () => {
+      if (await act("stop")) {
+        feedback("已退出只读模式，现在可以开启直连。");
+      }
+    };
+  } else if (s.desktop === "missing") {
+    write("heroPrimary", "未找到 Codex Desktop");
+    primaryBtn.disabled = true;
+    primaryBtn.onclick = null;
+  } else if (s.sharingStarted || busy === "shared_start") {
+    write("heroPrimary", "正在启动 Codex…");
+    primaryBtn.disabled = true;
+    primaryBtn.onclick = null;
+  } else if (s.desktop === "stopped") {
+    write("heroPrimary", "启动 Codex 并开启直连");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = startPrepFlow;
+  } else {
+    write("heroPrimary", busy === "direct_start" ? "正在开启…" : "开启直连");
+    primaryBtn.disabled = locked;
+    primaryBtn.onclick = () => act("direct_start");
+  }
+
+  renderPrep(s);
+}
+
+function renderHomeRows(s) {
+  const locked = !!busy || unavailable;
+  const d = s.direct || {};
+  const sharing = s.sharingStarted || busy === "shared_start";
+
+  // 1. Codex Desktop 状态行
+  let dState = "检测中";
+  let dTone = "";
+  let dDesc = "";
+  if (s.shared) {
+    dState = "已共享";
+    dTone = "good";
+    dDesc = "手机可引导任务和回答提问，命令审批需单独授权。";
+  } else if (sharing) {
+    dState = "正在共享启动…";
+    dTone = "warn";
+    dDesc = "正在检查 Windows 沙箱并连接 Codex…";
+  } else if (s.desktop === "running") {
+    dState = "独立运行 · 部分受限";
+    dTone = "warn";
+    dDesc = "部分桌面任务需回到电脑引导或处理审批。";
+  } else if (s.desktop === "stopped") {
+    dState = "尚未启动";
+    dTone = "";
+    dDesc = "共享启动后，手机可参与当前任务并回答提问。";
+  } else {
+    dState = "未找到 Codex";
+    dTone = "bad";
+    dDesc = "请先安装 Windows 版 Codex Desktop。";
+  }
+  write("desktopState", dState);
+  setToneClass(el("desktopState"), dTone);
+  write("desktopInfo", dDesc);
+  el("quickSharedStart").hidden = sharing || s.desktop !== "stopped";
+  el("quickSharedStart").disabled = locked;
+
+  // 2. 已授权浏览器行
+  const devices = d.devices || [];
+  const approvalCount = devices.filter(x => x.commandApproval).length;
+  if (d.devicesError || d.unreadable) {
+    write("devicesState", "暂时无法读取");
+    setToneClass(el("devicesState"), "warn");
+    write("devicesInfo", d.devicesError || d.configError);
+  } else if (devices.length) {
+    write("devicesState", `${devices.length} 个浏览器`);
+    setToneClass(el("devicesState"), "good");
+    write(
+      "devicesInfo",
+      approvalCount
+        ? `其中 ${approvalCount} 个已允许命令审批 · 点此管理或撤销`
+        : "所有浏览器默认关闭命令审批 · 点此管理或授权新手机"
+    );
+  } else {
+    write("devicesState", "暂无授权");
+    setToneClass(el("devicesState"), "");
+    write("devicesInfo", "开启 IPv6 直连后，可在此扫码授权手机浏览器。");
+  }
+
+  // 设置角标（登录锁定计数）
+  const lockCount = s.locked?.length || 0;
+  el("lockBadge").hidden = !lockCount;
+  write("lockBadge", String(lockCount));
+  el("openSettings").disabled = locked;
+}
+
+function renderDevicesView(s) {
+  const d = s.direct || {};
+  const locked = !!busy || unavailable || !!d.unreadable || !!d.devicesError;
+  const rows = d.devices || [];
+
+  el("btnAuthorizeNew").disabled = locked || !d.online;
+  el("btnAuthorizeNew").title = d.online ? "扫码授权新手机浏览器" : "请先开启 IPv6 直连后再授权新手机";
+
+  const issue = d.devicesError || d.configError;
+  el("devicesErrorBanner").hidden = !issue;
+  write("devicesErrorBanner", issue || "");
+  el("devicesEmpty").hidden = !!issue || rows.length > 0;
+
+  const sig = JSON.stringify([d.active, locked, rows]);
+  if (devicesKey === sig) return;
+  devicesKey = sig;
+
+  const box = el("devicesList");
+  box.replaceChildren();
+  for (const dev of rows) {
+    const card = document.createElement("div");
+    card.className = "device-card";
+
+    const top = document.createElement("div");
+    top.className = "device-top";
+
+    const left = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "device-name";
+    name.textContent = `${dev.name} · ${dev.readOnly ? "仅查看" : "可收发"} · ${dev.id.slice(0, 4)}`;
+    const meta = document.createElement("div");
+    meta.className = "device-meta";
+    meta.textContent = `最近使用 ${formatDate(dev.last)} · 到期 ${formatExpiryDate(dev.expires)}`;
+    left.append(name, meta);
+
+    const revoke = document.createElement("button");
+    revoke.type = "button";
+    revoke.className = "quiet small-btn";
+    revoke.textContent = "撤销授权";
+    revoke.disabled = locked;
+    revoke.onclick = async () => {
+      if (revoke.textContent === "撤销授权") {
+        revoke.textContent = "确认撤销";
+        revoke.className = "danger-btn small-btn";
+        setTimeout(() => {
+          if (revoke.isConnected) {
+            revoke.textContent = "撤销授权";
+            revoke.className = "quiet small-btn";
+          }
+        }, 4500);
+        return;
+      }
+      if (await act("direct_revoke", { id: dev.id })) {
+        feedback("已撤销该浏览器的授权。");
+      }
+    };
+
+    top.append(left, revoke);
+    card.append(top);
+
+    if (!dev.readOnly) {
+      const controls = document.createElement("div");
+      controls.className = "device-controls";
+
+      const lifetime = dev.remember ? "随信任保留，重启或升级后仍有效" : "仅本次直连有效";
+      const policy = document.createElement("span");
+      policy.className = "device-policy" + (dev.commandApproval ? " on" : "");
+      policy.textContent = dev.commandApproval
+        ? `命令审批已开启 · ${lifetime}`
+        : "命令审批已关闭（手机无法批准命令）";
+
+      const grant = document.createElement("button");
+      grant.type = "button";
+      grant.className = dev.commandApproval ? "small-btn" : "primary small-btn";
+      grant.textContent = dev.commandApproval ? "关闭审批" : "开启审批";
+      grant.disabled = locked || (!d.active && !dev.commandApproval);
+      grant.title = !d.active && !dev.commandApproval ? "请先开启直连后再开启命令审批" : "";
+      grant.onclick = async () => {
+        if (!dev.commandApproval && grant.textContent === "开启审批") {
+          grant.textContent = "确认开启审批";
+          policy.textContent = "此浏览器可查看命令与路径并逐条放行。" + lifetime + "。";
+          setTimeout(() => {
+            if (grant.isConnected) {
+              grant.textContent = "开启审批";
+              policy.textContent = "命令审批已关闭（手机无法批准命令）";
+            }
+          }, 5500);
+          return;
+        }
+        if (await act("direct_approval", { id: dev.id, enabled: !dev.commandApproval })) {
+          feedback(dev.commandApproval ? "已关闭该浏览器的命令审批。" : "已开启命令审批。");
+        }
+      };
+
+      controls.append(policy, grant);
+      card.append(controls);
+    }
+
+    box.append(card);
+  }
+}
+
+function renderChannelsView(s) {
+  const locked = !!busy || unavailable;
+  const d = s.direct || {};
+
+  // 1. IPv6 卡片
+  write(
+    "directCardSummary",
+    d.unreadable
+      ? "原配置暂时无法读取：" + (d.configError || "请检查并修复")
+      : d.configured
+        ? `${d.host || d.domain} · ${d.online ? "已开启" : d.active ? "连接中" : "未开启"}`
+        : "尚未配置动态域名（支持 dynv6 / Duck DNS）"
+  );
+  if (d.unreadable || d.active) {
+    editDirectOpen = false;
+    el("directToken").value = "";
+  }
+  el("btnEditDirect").hidden = d.active || editDirectOpen || d.unreadable;
+  el("btnEditDirect").disabled = locked;
+  el("btnToggleDirectSub").hidden = !d.configured || (!d.active && d.unreadable) || editDirectOpen;
+  el("btnToggleDirectSub").disabled = locked || (!d.active && (s.desktop !== "running" ||
+    s.bridge === "read" || !!s.sharingStarted || !!d.devicesError || !!s.passwordError));
+  write("btnToggleDirectSub", d.active ? "关闭直连" : "开启直连");
+  el("directForm").hidden = !editDirectOpen;
+  if (editDirectOpen) {
+    el("directToken").placeholder = d.configured ? "域名不变时留空沿用" : "粘贴仅限专用区域的更新令牌";
+    for (const inp of el("directForm").querySelectorAll("input,select,button")) inp.disabled = locked;
+  }
+  write(
+    "directCertTime",
+    d.expires
+      ? `证书状态：${CERT_LABELS[d.certStatus] || d.certStatus} · 有效至 ${formatExpiryDate(d.expires)}${d.updated ? `（地址核对于 ${formatDate(d.updated)}）` : ""}`
+    : d.certStatus === "unreadable" ? "暂时无法核对证书，请检查当前 Windows 账户和证书文件。"
+    : "验证域名后将自动申请并续签 Let’s Encrypt HTTPS 证书。"
+  );
+  el("directAllow").disabled = locked;
+  el("directRemove").disabled = locked || d.active;
+
+  // 2. 局域网卡片
+  const lan = s.lan;
+  write(
+    "lanSummary",
+    lan
+      ? `已开启 · ${lan.url}${lan.paired ? ` · 已配对 ${lan.device}` : ""}`
+      : "手机与电脑连接同一路由器，扫码输入 8 位临时配对码即可使用。"
+  );
+  el("lanSetupBox").hidden = !!lan;
+  el("lanActiveBox").hidden = !lan;
+  write("lanToggle", busy === "lan_start" ? "正在开启…" : busy === "lan_stop" ? "正在关闭…" : lan ? "关闭局域网" : "开启局域网");
+
+  if (lan) {
+    if (el("lanQr").getAttribute("src") !== lan.qr) el("lanQr").src = lan.qr;
+    write("lanUrl", lan.url);
+    write("lanPin", lan.code);
+    write("lanPinTitle", lan.paired ? "再次登录请用新码" : "8 位临时配对码");
+    const prefix = lan.port === 8792 ? "备用端口 8792 · " : "";
+    write(
+      "lanDevice",
+      prefix + (lan.paired ? "已配对 " + lan.device : lan.device ? "等待原手机重新配对" : "局域网已开启，等待手机扫码")
+    );
+    write("lanRuleHint", `可在 Windows 放行专用网段 ${lan.network} 访问本程序的 TCP ${lan.port} 端口。`);
+    el("lanAllow").disabled = locked;
+    el("lanRemove").disabled = locked;
+  } else {
+    el("lanQr").removeAttribute("src");
+    write("lanPin", "");
+    const picker = el("lanAddress");
+    const choices = s.lanChoices || [];
+    if (picker.dataset.choices !== choices.join(",")) {
+      picker.replaceChildren(...choices.map(ip => new Option(ip, ip)));
+      picker.dataset.choices = choices.join(",");
+    }
+    write(
+      "lanHint",
+      busy === "lan_networks"
+        ? "正在读取专用网络…"
+        : choices.length
+          ? "优先使用 8791，占用时自动切换 8792。"
+          : "未检测到专用网卡。请确认 Windows 当前网络已设为「专用」后点重新检测。"
+    );
+    el("lanAddress").disabled = locked;
+    el("lanRefresh").disabled = locked;
+  }
+
+  // 3. ngrok 备用卡片
+  el("lanToggle").disabled = locked || (!lan && (!el("lanAddress").value || s.desktop !== "running" ||
+    s.bridge === "read" || !!s.passwordError));
+  const linking = ["connecting", "reconnecting", "online"].includes(s.edge);
+  const ngrokOnline = s.edge === "online" && !!s.url;
+  write(
+    "ngrokSummary",
+    s.configError || s.passwordError || (s.configured
+      ? `${s.domain} · ${s.email} · ${ngrokOnline ? "已连接" : linking ? "连接中" : s.edge === "failed" ? "连接失败" : "未开启"}`
+      : "无法使用 IPv6 直连时的备用方案，需先设置本机访问密码。")
+  );
+  el("ngrokUrlLine").hidden = !ngrokOnline;
+  write("ngrokUrlLine", s.url || "");
+  el("ngrokQrBtn").hidden = !ngrokOnline || !s.qr;
+  el("ngrokQrBtn").disabled = locked;
+  el("ngrokEditBtn").hidden = linking || editNgrokOpen;
+  el("ngrokEditBtn").disabled = locked || !!s.configError || !!s.passwordError;
+  write("ngrokEditBtn", s.configured ? "修改配置" : "配置 ngrok");
+  el("ngrokToggleBtn").hidden = !s.configured || editNgrokOpen;
+  el("ngrokToggleBtn").disabled = locked || (!linking && (s.desktop !== "running" || s.bridge === "read" || !s.hasPassword || !!s.configError));
+  write("ngrokToggleBtn", linking ? "关闭" : "开启");
+  el("ngrokForm").hidden = !editNgrokOpen;
+  if (editNgrokOpen) {
+    el("ngrokToken").placeholder = s.configured ? "留空沿用已保存的凭据" : "粘贴 ngrok Authtoken";
+    for (const inp of el("ngrokForm").querySelectorAll("input,button")) inp.disabled = locked;
+  }
+}
+
+function renderDesktopView(s) {
+  const locked = !!busy || unavailable;
+  const sharing = s.sharingStarted || busy === "shared_start";
+  write(
+    "desktopDetailTitle",
+    s.shared ? "Codex Desktop · 已共享" : s.desktop === "running" ? "Codex Desktop · 独立运行" : s.desktop === "stopped" ? "Codex Desktop · 尚未启动" : "未找到 Codex Desktop"
+  );
+  write(
+    "desktopDetailDesc",
+    s.shared
+      ? "当前已通过共享后台连接，手机可直接引导运行中的任务和回答提问。"
+      : sharing
+        ? "正在通过共享模式启动 Codex，请稍候…"
+        : s.desktop === "running"
+          ? "当前由桌面独立启动。如需手机引导桌面任务，请从托盘退出 Codex 后再点「共享启动」。"
+          : s.desktop === "stopped"
+            ? "点击右侧按钮可直接以共享模式启动 Codex。"
+            : "请先安装并登录 Windows 版 Codex Desktop。"
+  );
+  el("desktopSharedBtn").hidden = sharing || s.desktop !== "stopped";
+  el("desktopSharedBtn").disabled = locked;
+}
+
+function renderSettingsView(s) {
+  const locked = !!busy || unavailable;
+  const running = s.bridge !== "off";
+
+  // 本机访问密码
+  write(
+    "pwdSummary",
+    s.passwordError ? "检测到原有登录设置，暂时无法读取。" : s.hasPassword
+      ? `已设置（账号：${s.username || "admin"}）· 供本机预览与 ngrok 登录使用。IPv6 直连与局域网无需此密码。`
+      : "尚未设置。使用 IPv6 直连或局域网不需要此密码；仅在需要「本机密码预览」或「ngrok」时设置。"
+  );
+  el("pwdErrorBanner").hidden = !s.passwordError && !s.configError;
+  write("pwdErrorBanner", s.passwordError || s.configError || "");
+  el("pwdForm").hidden = s.hasPassword || !!s.passwordError || !!s.configError;
+  el("openNoteBtn").hidden = !s.hasNote;
+  el("openNoteBtn").disabled = locked;
+  if (!s.hasPassword) {
+    for (const inp of el("pwdForm").querySelectorAll("input,button")) inp.disabled = locked;
+  }
+
+  // 登录锁定列表
+  const locks = s.locked || [];
+  el("lockSection").hidden = !locks.length;
+  const sig = JSON.stringify([s.bridge, locked, locks]);
+  if (lockKey !== sig) {
+    lockKey = sig;
+    const box = el("lockRows");
+    box.replaceChildren();
+    write(
+      "lockHint",
+      s.bridge === "read"
+        ? "请先退出只读模式后再解除锁定。"
+        : "以下地址连续输错密码，确认是自己的设备后再解锁。"
+    );
+    for (const row of locks) {
+      const line = document.createElement("div");
+      line.className = "lock-row";
+      const info = document.createElement("div");
+      const ip = document.createElement("strong"), when = document.createElement("small");
+      ip.textContent = row.ip;
+      when.className = "muted-text";
+      when.textContent = formatDate(row.blockedAt);
+      info.append(ip, document.createElement("br"), when);
+      line.append(info);
+      if (s.bridge === "write") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "small-btn";
+        btn.textContent = "解除锁定";
+        btn.disabled = locked;
+        btn.onclick = async () => {
+          if (btn.textContent === "解除锁定") {
+            btn.textContent = "确认解锁";
+            return;
+          }
+          if (await act("unlock_login", { id: row.id })) feedback("已解除该地址的登录锁定。");
+        };
+        line.append(btn);
+      }
+      box.append(line);
+    }
+  }
+
+  // 本机预览与底层控制
+  write("bridgeStateBadge", { write: "运行中（可收发）", read: "运行中（只读）", off: "已停止" }[s.bridge] || s.bridge);
+  setToneClass(el("bridgeStateBadge"), running ? "good" : "");
+  write(
+    "bridgeDetail",
+    `本机端口 127.0.0.1:${s.localPort || 8791}${running ? " · 正在运行" : " · 开启直连或局域网时会自动启动"}`
+  );
+  if (running) el("readonlyToggle").checked = s.bridge === "read";
+  el("readonlyToggle").disabled = running || locked;
+  el("localPreviewBtn").disabled = !running || locked || !s.hasPassword;
+  el("localPreviewBtn").title = !s.hasPassword ? "请先设置本机访问密码" : "";
+  el("localStartBtn").hidden = running;
+  el("localStartBtn").disabled = locked || s.desktop !== "running" || !s.hasPassword;
+  el("localStartBtn").title = !s.hasPassword ? "请先在上方设置本机访问密码" : "";
+  el("stopAllBtn").hidden = !running;
+  el("stopAllBtn").disabled = locked;
+}
+
+function renderPairDialog(s) {
+  if (!el("pairDialog").open) return;
+  const d = s.direct || {};
+  const locked = !!busy || unavailable;
+  if (!d.online) {
+    el("pairDialog").close();
+    return;
+  }
+  if (el("pairQr").getAttribute("src") !== d.qr) el("pairQr").src = d.qr;
+  write("pairUrl", d.url || "");
+  write("pairPin", d.code ? d.code.slice(0, 5) + " " + d.code.slice(5) : "");
+  write("pairPinHint", d.code ? "10 位一次性授权码" : "用手机浏览器扫码打开");
+  write(
+    "pairUntil",
+    d.code
+      ? `${d.readOnly ? "仅查看会话" : "可收发消息"} · ${d.seconds} 秒内有效`
+      : "新手机首次登录请点下方「生成一次性授权码」，可在手机选择信任 30 天。"
+  );
+  write("pairGenBtn", d.code ? "取消授权码" : "生成一次性授权码");
+  if (d.code) el("pairReadOnly").checked = !!d.readOnly;
+  el("pairReadOnly").disabled = locked || !!d.code;
+  el("pairGenBtn").disabled = locked;
+  el("pairCopyBtn").disabled = locked;
+}
+
+function render(s) {
+  state = s;
+  if (unavailable) feedback();
+  unavailable = false;
+  if (el("ngrokQrDialog").open && (!s.qr || !s.url || s.edge !== "online" || s.url !== el("ngrokQrUrl").textContent))
+    el("ngrokQrDialog").close();
+  if (prep?.phase === "done" && !s.direct?.online) clearPrep();
+  if (prep?.phase === "failed" && s.direct?.online) prep.phase = "done";
+  for (const control of el("viewWelcome").querySelectorAll("button")) control.disabled = !!busy;
+
+  // 若首次未初始化且用户未跳过，展示欢迎页
+  if (!s.setup && !welcomeDismissed && currentView === "home") {
+    currentView = "welcome";
+    document.body.dataset.view = "welcome";
+    el("backBtn").hidden = true;
+    el("brandHead").hidden = false;
+    el("pageTitle").hidden = true;
+    el("openSettings").hidden = true;
+    el("viewWelcome").hidden = false;
+    el("viewHome").hidden = true;
+  }
+
+  renderHero(s);
+  renderHomeRows(s);
+  if (currentView === "devices") renderDevicesView(s);
+  if (currentView === "channels") renderChannelsView(s);
+  if (currentView === "desktop") renderDesktopView(s);
+  if (currentView === "settings") renderSettingsView(s);
+  renderPairDialog(s);
+}
+
+async function act(action, fields = {}) {
+  if (busy || unavailable) return false;
+  busy = action;
+  revision++;
+  if (state) render(state);
+  feedback();
+  if (["direct_allow", "direct_remove", "lan_allow", "lan_remove"].includes(action)) {
+    feedback("请在 Windows 系统管理员提示中确认…");
+  }
+  try {
+    const fresh = await request(action, fields);
+    render(fresh);
+    return true;
+  } catch (err) {
+    const msg = String(err);
+    if (
+      ["start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
+       "direct_revoke", "direct_pair", "direct_approval", "direct_cancel"].includes(action)
+    ) {
+      try { render(await request("status")); }
+      catch (statusErr) { statusFailed(statusErr); return false; }
+    }
+    if (currentView === "channels" && editDirectOpen) write("directFormError", msg);
+    else if (currentView === "channels" && editNgrokOpen) write("ngrokError", msg);
+    else if (currentView === "settings" && action === "setup") write("pwdFormError", msg);
+    else if (el("pairDialog").open) write("pairMsg", msg);
+    else feedback(msg, true);
+    return false;
+  } finally {
+    busy = "";
+    if (!unavailable && state) render(state);
+    planPoll();
+  }
+}
+
+async function startPrepFlow() {
+  if (busy || unavailable || !state?.direct?.configured || state.direct.unreadable ||
+      state.desktop !== "stopped" || state.sharingStarted || state.bridge === "read") return;
+  const attempt = prep = { phase: "starting_codex", host: state.direct.host, error: "", startedAt: Date.now() };
+  render(state);
+  const ok = await act("shared_start");
+  if (!ok && prep === attempt && !unavailable) {
+    prep = { phase: "failed", error: el("feedback").textContent || "共享启动 Codex 失败。", startedAt: Date.now() };
+    render(state);
+  }
+}
+
+function openPairDialog() {
+  if (!state?.direct?.online || unavailable) return;
+  write("pairMsg", "");
+  el("pairDialog").showModal();
+  renderPairDialog(state);
+}
+
+function statusFailed(err) {
+  unavailable = true;
+  clearPrep();
+  if (currentView !== "home") {
+    currentView = "home";
+    document.body.dataset.view = "home";
+    for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== "viewHome";
+    el("backBtn").hidden = el("pageTitle").hidden = true;
+    el("brandHead").hidden = false;
+  }
+  for (const id of ["heroMeta", "heroAlert", "extraEntriesBadge", "quickSharedStart"]) el(id).hidden = true;
+  el("openSettings").disabled = true;
+  write("lanPin", "");
+  el("lanQr").removeAttribute("src");
+  write("ngrokUrlLine", "");
+  write("desktopState", "状态未知");
+  write("desktopInfo", "正在重新检查连接。");
+  write("devicesState", "状态未知");
+  write("devicesInfo", "暂时无法确认授权状态。");
+  setToneClass(el("desktopState"), "warn");
+  setToneClass(el("devicesState"), "warn");
+  if (el("pairDialog").open) el("pairDialog").close();
+  if (el("ngrokQrDialog").open) el("ngrokQrDialog").close();
+  el("heroCard").dataset.tone = "error";
+  write("heroPill", "状态未知");
+  setToneClass(el("heroPill"), "bad");
+  write("heroMain", "暂时无法确认连接状态");
+  el("heroMain").classList.remove("mono");
+  write("heroSub", "正在重试连接本地服务。若持续失败，请从托盘完全退出后重新打开。");
+  el("heroPrimary").disabled = true;
+  el("heroCopy").hidden = true;
+  el("heroStop").hidden = true;
+  el("heroRetryStatus").hidden = false;
+  feedback(String(err), true);
+}
+
+function planPoll() {
+  clearTimeout(timer);
+  const fast =
+    state &&
+    (state.sharingStarted ||
+      prep?.phase === "starting_codex" ||
+      prep?.phase === "starting_direct" ||
+      ["connecting", "reconnecting"].includes(state.edge) ||
+      (state.direct?.active && !state.direct?.online) ||
+      (el("pairDialog").open && state.direct?.code));
+  timer = setTimeout(poll, fast ? 900 : document.hidden ? 10000 : 3500);
+}
+
+async function poll() {
+  if (busy || polling) return;
+  clearTimeout(timer);
+  const ticket = revision;
+  polling = true;
+  el("heroRetryStatus").disabled = true;
+  try {
+    const fresh = await request("status");
+    if (ticket !== revision || busy) return;
+    render(fresh);
+
+    // 处理外出准备组合流程的推进与超时保护（仅本次点击触发）
+    if (prep && prep.phase === "starting_codex") {
+      if (Date.now() - prep.startedAt > 45000 || fresh.direct?.host !== prep.host ||
+          !fresh.direct?.configured || fresh.direct.unreadable || fresh.bridge === "read" ||
+          fresh.direct.devicesError || fresh.passwordError) {
+        prep = { phase: "failed", error: "等待超时或连接条件已变化，已取消后续直连。请重新检查。", startedAt: prep.startedAt };
+        render(fresh);
+      } else if (fresh.shared && fresh.desktop === "running") {
+        prep.phase = "starting_direct";
+        render(fresh);
+        if (!fresh.direct?.active) {
+          const ok = await act("direct_start");
+          if (unavailable || !prep) return;
+          if (!ok) {
+            prep = { phase: "failed", error: el("feedback").textContent || "开启直连失败。", startedAt: prep.startedAt };
+            render(state);
+          } else {
+            prep.phase = state.direct?.online ? "done" : "starting_direct";
+            render(state);
+          }
+        } else {
+          prep.phase = fresh.direct?.online ? "done" : "starting_direct";
+          render(fresh);
+        }
+      } else if (fresh.desktop === "running" && !fresh.sharingStarted) {
+        // Codex 被其他方式独立启动，立即停止组合联动
+        prep = { phase: "failed", error: "检测到 Codex 以独立模式运行，已停止自动开启直连。", startedAt: prep.startedAt };
+        render(fresh);
+      } else if (!fresh.sharingStarted && Date.now() - prep.startedAt > 8000) {
+        prep = { phase: "failed", error: "共享启动未完成或已取消，请重试。", startedAt: prep.startedAt };
+        render(fresh);
+      }
+    } else if (prep && prep.phase === "starting_direct") {
+      if (fresh.direct?.online) {
+        prep.phase = "done";
+        render(fresh);
+      } else if (fresh.direct?.error || !fresh.direct?.active) {
+        prep = { phase: "failed", error: fresh.direct?.error || "HTTPS 入口未能启动。", startedAt: prep.startedAt };
+        render(fresh);
+      }
+    }
+
+  } catch (err) {
+    if (ticket === revision && !busy) statusFailed(err);
+  } finally {
+    polling = false;
+    el("heroRetryStatus").disabled = false;
+    planPoll();
+  }
+}
+
+// 导航与按钮绑定
+el("backBtn").onclick = () => {
+  editDirectOpen = false;
+  editNgrokOpen = false;
+  showView("home");
+};
+el("openSettings").onclick = () => showView("settings");
+el("openToolsBtn").onclick = () => showView("settings");
+el("openChannels").onclick = async () => {
+  showView("channels");
+  if (state && !state.lan) await act("lan_networks");
+};
+el("extraEntriesBadge").onclick = async () => {
+  showView("channels");
+  if (state && !state.lan) await act("lan_networks");
+};
+el("rowDesktop").onclick = () => showView("desktop");
+el("rowDesktop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showView("desktop"); } };
+el("rowDevices").onclick = () => { devicesKey = ""; showView("devices"); };
+el("rowDevices").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); devicesKey = ""; showView("devices"); } };
+
+el("quickSharedStart").onclick = e => {
+  e.stopPropagation();
+  act("shared_start");
+};
+el("desktopSharedBtn").onclick = () => act("shared_start");
+el("heroRetryStatus").onclick = poll;
+el("heroStop").onclick = async () => {
+  clearPrep();
+  if (await act("direct_stop")) feedback("IPv6 直连已关闭。");
+};
+el("heroCopy").onclick = async () => {
+  const url = state?.direct?.url;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    feedback("手机网址已复制。");
+  } catch {
+    feedback("剪贴板暂不可用，请点扫码或手动选中网址复制。", true);
+  }
+};
+el("prepRetry").onclick = async () => {
+  if (!state?.shared) return startPrepFlow();
+  prep = { phase: "starting_direct", error: "", startedAt: Date.now() };
+  render(state);
+  const ok = await act(state.direct?.active ? "direct_retry" : "direct_start");
+  if (!ok) {
+    prep = { phase: "failed", error: el("feedback").textContent || "重试直连失败。", startedAt: Date.now() };
+    render(state);
+  }
+};
+el("prepDetail").onclick = () => showView("channels");
+el("prepDismiss").onclick = () => {
+  const cancelled = prep?.phase === "starting_codex";
+  clearPrep();
+  if (state && !unavailable) render(state);
+  if (cancelled) feedback("已取消后续直连，Codex 可继续启动。");
+};
+
+// 欢迎页操作（方案 B：无需强设密码）
+async function welcome(choice) {
+  if (!state?.setup && !await act("setup", {})) return;
+  welcomeDismissed = true;
+  showView(choice === "Skip" ? "home" : "channels");
+  if (choice === "Direct") el("btnEditDirect").click();
+  if (choice === "Lan") {
+    el("lanAddress").scrollIntoView({block:"center"});
+    await act("lan_networks");
+  }
+}
+for (const choice of ["Direct", "Lan", "Other", "Skip"])
+  el("welcome" + choice).onclick = () => welcome(choice);
+
+// 已授权浏览器页
+el("btnAuthorizeNew").onclick = openPairDialog;
+
+// IPv6 设置表单
+el("directProvider").onchange = () => {
+  write(
+    "directHelp",
+    el("directProvider").value === "dynv6"
+      ? "先激活账户，再填新建的 Zone 和 HTTP Token。手机地址会自动加 rd. 前缀。"
+      : "仅使用新建的专用子域名。该令牌可更新同账号下其他域名，请妥善保管。"
+  );
+};
+el("btnEditDirect").onclick = () => {
+  const d = state?.direct || {};
+  editDirectOpen = true;
+  write("directFormError", "");
+  el("directProvider").value = d.provider || "dynv6";
+  el("directDomain").value = d.domain || "";
+  el("directToken").value = "";
+  el("directConsent").checked = false;
+  el("directProvider").onchange();
+  render(state);
+};
+el("directFormCancel").onclick = () => {
+  editDirectOpen = false;
+  el("directToken").value = "";
+  write("directFormError", "");
+  render(state);
+};
+el("directSite").onclick = () => act("direct_provider", { provider: el("directProvider").value });
+el("directTerms").onclick = () => act("direct_terms");
+el("directForm").onsubmit = async e => {
+  e.preventDefault();
+  write("directFormError", "");
+  const payload = {
+    provider: el("directProvider").value,
+    domain: el("directDomain").value.trim(),
+    token: el("directToken").value.trim(),
+    terms: el("directConsent").checked ? state?.direct?.terms || "" : "",
+  };
+  if (await act("direct_configure", payload)) {
+    editDirectOpen = false;
+    el("directToken").value = "";
+    el("directConsent").checked = false;
+    render(state);
+    feedback("直连设置已加密保存。");
+  }
+};
+el("btnToggleDirectSub").onclick = async () => {
+  const active = !!state?.direct?.active;
+  if (await act(active ? "direct_stop" : "direct_start")) {
+    feedback(active ? "IPv6 直连已关闭。" : "正在开启 IPv6 直连…");
+  }
+};
+el("directAllow").onclick = async () => {
+  if (await act("direct_allow")) feedback("已配置专用网络的 IPv6 入站规则。");
+};
+el("directRemove").onclick = async () => {
+  if (await act("direct_remove")) feedback("已撤销 IPv6 直连防火墙放行。");
+};
+
+// 局域网操作
+el("lanRefresh").onclick = () => act("lan_networks");
+el("lanToggle").onclick = async () => {
+  write("lanMessage", "");
+  if (state?.lan) {
+    if (await act("lan_stop")) write("lanMessage", "局域网已关闭。");
+  } else if (await act("lan_start", { address: el("lanAddress").value })) {
+    write("lanMessage", "局域网已开启，手机扫码并输入 8 位配对码即可。");
+  }
+};
+el("lanAllow").onclick = async () => {
+  if (state?.lan && (await act("lan_allow", { address: state.lan.address }))) {
+    write("lanMessage", "已配置专用网络放行规则，请在手机刷新页面。");
+  }
+};
+el("lanRemove").onclick = async () => {
+  if (state?.lan && (await act("lan_remove", { address: state.lan.address }))) {
+    write("lanMessage", "已撤销局域网端口放行。");
+  }
+};
+
+// ngrok 备用通道操作
+el("ngrokEditBtn").onclick = () => {
+  if (!state?.hasPassword) {
+    feedback("配置 ngrok 前请先设置本机访问密码。", true);
+    showView("settings");
+    return;
+  }
+  editNgrokOpen = true;
+  write("ngrokError", "");
+  el("ngrokDomain").value = state.domain || "";
+  el("ngrokEmail").value = state.email || "";
+  el("ngrokToken").value = "";
+  render(state);
+};
+el("ngrokCancel").onclick = () => {
+  editNgrokOpen = false;
+  el("ngrokToken").value = "";
+  render(state);
+};
+el("ngrokConsole").onclick = () => act("dashboard");
+el("ngrokForm").onsubmit = async e => {
+  e.preventDefault();
+  write("ngrokError", "");
+  const payload = {
+    domain: el("ngrokDomain").value.trim(),
+    email: el("ngrokEmail").value.trim(),
+    token: el("ngrokToken").value.trim(),
+  };
+  if (await act("configure", payload)) {
+    editNgrokOpen = false;
+    el("ngrokToken").value = "";
+    render(state);
+    feedback("ngrok 设置已保存。");
+  }
+};
+el("ngrokToggleBtn").onclick = async () => {
+  const linking = ["connecting", "reconnecting", "online"].includes(state?.edge);
+  if (await act(linking ? "disconnect" : "publish")) {
+    feedback(linking ? "ngrok 已关闭。" : "正在连接 ngrok…");
+  }
+};
+el("ngrokQrBtn").onclick = () => {
+  if (!state?.url || !state?.qr) return;
+  el("ngrokQrImg").src = state.qr;
+  write("ngrokQrUrl", state.url);
+  el("ngrokQrDialog").showModal();
+};
+el("ngrokQrClose").onclick = () => el("ngrokQrDialog").close();
+
+// 设置页操作
+el("showPwdBtn").onclick = () => {
+  const show = el("pwdInput").type === "password";
+  el("pwdInput").type = show ? "text" : "password";
+  el("showPwdBtn").ariaPressed = String(show);
+  write("showPwdBtn", show ? "隐藏" : "显示");
+};
+el("pwdForm").onsubmit = async e => {
+  e.preventDefault();
+  write("pwdFormError", "");
+  const pwd = el("pwdInput").value;
+  if (!pwd.trim() || [...pwd].length < 12) {
+    write("pwdFormError", "请设置至少 12 位密码，不能全为空格。");
+    el("pwdInput").focus();
+    return;
+  }
+  if (await act("setup", { password: pwd })) {
+    el("pwdInput").value = "";
+    feedback("本机访问密码已保存，原有连接与授权保持不变。");
+  }
+};
+el("openNoteBtn").onclick = () => act("bridge_note");
+el("localPreviewBtn").onclick = () => act("local_page");
+el("localStartBtn").onclick = async () => {
+  if (await act("start", { readOnly: el("readonlyToggle").checked })) {
+    feedback("本机服务已启动，可以打开本机预览。");
+  }
+};
+el("stopAllBtn").onclick = async () => {
+  if ((state?.hostedTasks || state?.activeEntries?.length) && el("stopAllBtn").textContent !== "确认停止全部连接") {
+    write("stopAllBtn", "确认停止全部连接");
+    feedback(state.hostedTasks ? "有托管任务在运行，停止服务可能中断任务。" : "手机将断开连接，请再次点击确认。", true);
+    setTimeout(() => write("stopAllBtn", "停止全部连接"), 5000);
+    return;
+  }
+  write("stopAllBtn", "停止全部连接");
+  clearPrep();
+  if (await act("stop")) feedback("已停止本机服务与全部远程入口。");
+};
+el("readonlyToggle").onchange = () => { if (state) render(state); };
+
+// 扫码授权弹窗
+el("pairClose").onclick = () => el("pairDialog").close();
+el("pairDialog").addEventListener("close", () => {
+  el("pairQr").removeAttribute("src");
+  write("pairPin", "");
+  write("pairUrl", "");
+  write("pairMsg", "");
+  if (state?.direct?.code && !unavailable && !busy) act("direct_cancel");
+});
+el("pairCopyBtn").onclick = async () => {
+  const url = state?.direct?.url;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    write("pairMsg", "网址已复制（授权码不在网址中）。");
+  } catch {
+    write("pairMsg", "剪贴板暂不可用，请手动选中网址复制。");
+  }
+};
+el("pairGenBtn").onclick = () => {
+  if (!state?.direct) return;
+  write("pairMsg", "");
+  if (state.direct.code) act("direct_cancel");
+  else act("direct_pair", { readOnly: el("pairReadOnly").checked }).then(ok => {
+    if (ok && !el("pairDialog").open && state.direct?.code) act("direct_cancel");
+  });
+};
+
+// 托盘与窗口生命周期事件
+if (listen) {
+  listen("roamdeck-tray-hint", ({ payload }) => {
+    if (payload) feedback(String(payload));
+  }).catch(() => {});
+  listen("roamdeck-refresh", () => {
+    poll();
+  }).catch(() => {});
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) poll();
+});
+invoke("ready")
+  .then(styled => {
+    if (styled) document.documentElement.classList.add("dark-caption");
+  })
+  .catch(() => {});
+
+el("directProvider").onchange();
+poll();

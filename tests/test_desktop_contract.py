@@ -1,0 +1,306 @@
+"""Desktop state and pairing-only bootstrap. No real public listener, DNS or firewall."""
+import ipaddress
+import json
+import secrets
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
+from desktop_host import ActionError, Host
+from desktop_smoke import Phone
+from direct import Devices, PairingError
+from direct_cert import cert_path
+from direct_settings import TERMS, write_private
+from mobile import Gateway
+from native import NativeReader
+from test_direct import DOMAIN, fixture_certificate
+from vendor.bridge_auth import Auth, LoginRejected, password_record
+
+
+class DesktopContract(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name) / 'state'
+        self.host = Host(self.state, port=0)
+        self.addCleanup(self.host.stop)
+        self.enterContext(patch('desktop_host.desktop_paths', return_value=(None, Path(sys.executable))))
+        self.enterContext(patch('desktop_host.desktop_running', return_value=True))
+        self.shared = self.enterContext(patch('desktop_host.desktop_shared', return_value=False))
+        self.enterContext(patch('desktop_host.qr_for', return_value='test QR'))
+        self.enterContext(patch('desktop_host.Direct.start'))  # No worker, no ACME or public sockets.
+        self.config = dict(provider='dynv6', domain='phone.example.test', token=secrets.token_hex(16), terms=TERMS)
+
+    def act(self, action='status', **fields):
+        return self.host.dispatch(action, fields)
+
+    def start_direct(self):
+        self.act('direct_configure', **self.config)
+        return self.act('direct_start')
+
+    def start_lan(self):
+        address = '192.168.1.8/24'
+        with patch('desktop_host.private_networks', return_value=[address]), \
+                patch('lan.candidate', return_value=ipaddress.IPv4Interface('127.0.0.1/24')):
+            return self.act('lan_start', address=address)
+
+    def test_onboarding_without_credentials_and_explicit_password_only(self):
+        self.assertFalse(self.act()['setup'])
+        fresh = self.act('setup')
+        self.assertTrue(fresh['setup'])
+        self.assertFalse(fresh['hasPassword'] or fresh['hasLogin'])
+        self.assertTrue(Host(self.state).status()['setup'])
+        for value in ('', ' ', 'short', None, 'a'*201):
+            with self.assertRaises(ActionError):
+                self.act('setup', password=value)
+        for action in ('start', 'configure', 'publish'):
+            with self.assertRaises(ActionError):
+                self.act(action)
+        with self.assertRaises(ActionError):
+            self.act('start', readOnly=True)
+        self.assertFalse((self.state/'首次登录.txt').exists())
+        self.assertFalse((self.state/'auth.json').exists())
+
+    def test_passwordless_direct_no_local_session_and_durable_rate_limit(self):
+        s = self.start_direct()
+        self.assertEqual(s['activeEntries'], ['direct'])
+        self.assertFalse(s['hasPassword'])
+        self.assertEqual(s['bridge'], 'write')
+        self.assertFalse(s['direct']['online'])
+        self.assertFalse((self.state/'首次登录.txt').exists())
+        self.assertFalse((self.state/'auth.json').exists())
+        phone = Phone(s['localPort'])
+        self.assertEqual(phone.request('/')[0], 403)
+        for path in ('/api/auth', '/api/threads', '/api/models'):
+            self.assertEqual(phone.request(path, extra={'Cookie':'fake=token'})[0], 401)
+        self.assertEqual(phone.request('/api/threads/new', {'text':'no'})[0], 401)
+        for action in ('local_page', 'start', 'configure'):
+            with self.assertRaises(ActionError):
+                self.act(action)
+        auth = self.host.gateway.auth
+        with self.assertRaises(PermissionError):
+            auth.new_session('127.0.0.1')
+        for password in ('', '12345678', '0123456789', 'wrong', 'wrong'):
+            status, _, headers = phone.request('/api/login', {'username':'admin','password':password})
+            self.assertEqual(status, 403)
+            self.assertNotIn('Set-Cookie', headers)
+        self.assertEqual(len(self.act()['locked']), 1)
+        self.assertFalse(auth.sessions)
+        self.act('stop')
+        self.assertEqual(len(self.act('direct_start')['locked']), 1)
+        self.assertFalse(self.host.gateway.auth.permitted('127.0.0.1'))
+        self.assertFalse((self.state/'auth.json').exists())
+
+    def test_only_explicit_pairing_gateway_can_boot_without_password(self):
+        for cfg in (None, {}, {'mode':'none'}, {'mode':'disabled'}):
+            with self.assertRaises(ValueError):
+                Gateway(0, self.state, cfg, Mock())
+        for kwargs in ({'read_only':True}, {'origin':'https://test.invalid'}, {'approval':object()}):
+            with self.assertRaises(ValueError):
+                Gateway(0, self.state, None, Mock(), pairing_only=True, **kwargs)
+        with self.assertRaises(LoginRejected):
+            Auth({'mode':'none'}).login('', '', '127.0.0.1')
+
+    def test_lan_first_and_enabling_password_preserves_both_pairings_and_blocks(self):
+        initial = self.start_lan()
+        self.assertFalse(initial['hasLogin'])
+        self.assertEqual(initial['activeEntries'], ['lan'])
+        self.assertFalse((self.state/'auth.json').exists())
+        lan = Phone(initial['lan']['port'])
+        status, _, headers = lan.request('/api/login', {'username':'lan','password':initial['lan']['code']})
+        self.assertEqual(status, 200)
+        lan.headers['Cookie'] = headers['Set-Cookie'].split(';')[0]
+        active = self.start_direct()
+        self.assertEqual(active['activeEntries'], ['direct','lan'])
+        book = self.host.direct.auth
+        book.pair(False)
+        token, device = book.login('direct',book.code,'::1',remember=True)
+        book.command_approval(device['id'],True)
+        parent = self.host.gateway.auth
+        for _ in range(parent.MAX_FAILURES):
+            with self.assertRaises(LoginRejected):
+                parent.login('admin','', '192.0.2.1')
+        password = secrets.token_hex(18)
+        changed = self.act('setup', password=password)
+        self.assertTrue(changed['hasPassword'] and changed['hasLogin'])
+        self.assertEqual(changed['localPort'], active['localPort'])
+        self.assertIs(parent, self.host.lan.auth.parent)
+        self.assertIs(parent, book.parent)
+        self.assertFalse(parent.permitted('192.0.2.1'))
+        self.assertTrue(book.can_approve(book.get(token)))
+        self.assertEqual(lan.request('/api/auth')[0], 200)
+        local = Phone(changed['localPort'])
+        self.assertEqual(local.request('/api/auth',extra=lan.headers)[0], 403)
+        self.assertEqual(local.request('/api/auth',extra={'Cookie':lan.headers['Cookie']})[0], 401)
+        self.assertEqual(local.request('/api/login', {'username':'admin','password':password})[0], 200)
+        self.assertEqual(lan.request('/api/login', {'username':'admin','password':password})[0], 403)
+        book.pair(False)
+        with self.assertRaises(PairingError):
+            book.login('admin',password,'::1')
+        self.assertEqual(self.act('direct_stop')['activeEntries'], ['lan'])
+        self.assertTrue(self.act()['direct']['devices'][0]['commandApproval'])
+        self.assertNotIn(password.encode(), (self.state/'auth.json').read_bytes())
+        self.assertFalse((self.state/'首次登录.txt').exists())
+        self.assertEqual(self.act('stop')['activeEntries'], [])
+        self.assertTrue(Host(self.state).status()['hasPassword'])
+
+    def test_failed_first_lan_attempt_does_not_complete_setup(self):
+        with patch('desktop_host.private_networks',return_value=[]), self.assertRaises(ActionError):
+            self.act('lan_start',address='192.168.1.8/24')
+        self.assertFalse(self.act()['setup'])
+        self.assertFalse(self.state.exists())
+
+    def test_legacy_account_and_existing_state_are_not_rewritten_by_status_or_setup(self):
+        old = self.state.parent/'CodexMobileBridge/config.json'
+        old.parent.mkdir()
+        auth = dict(mode='password', username='existing', **password_record('original-account'))
+        old.write_text(json.dumps({'auth':auth}))
+        self.assertEqual(self.act()['username'], 'existing')
+        self.act('setup', password='do-not-replace-this-password')
+        self.assertFalse((self.state/'auth.json').exists())
+        self.assertEqual(self.host.auth(), auth)
+        self.act('direct_configure', **self.config)
+        book = Devices(self.state,DOMAIN,Auth(auth))
+        book.pair(False)
+        token,device = book.login('direct',book.code,'::1',remember=True)
+        book.command_approval(device['id'],True)
+        write_private(cert_path(self.state,DOMAIN),fixture_certificate(days=65))
+        before = {p:p.read_bytes() for p in self.state.iterdir()}
+        with patch('desktop_host.ipv6_firewall') as firewall, patch('desktop_host.firewall') as lan_firewall:
+            fresh = Host(self.state)
+            status = fresh.dispatch('setup', {})
+            self.assertTrue(status['direct']['devices'][0]['commandApproval'])
+            self.assertTrue(status['hasLogin'])
+            self.assertEqual(status['direct']['certStatus'], 'valid')
+            with patch('direct.time.time', return_value=device['expires']+1):
+                self.assertFalse(fresh.status()['direct']['devices'])
+            firewall.assert_not_called()
+            lan_firewall.assert_not_called()
+        self.assertEqual(before, {p:p.read_bytes() for p in self.state.iterdir()})
+        self.assertTrue(Devices(self.state,DOMAIN,Auth(auth)).get(token))
+
+    def test_closed_certificate_and_status_have_no_side_effects(self):
+        d = self.act('direct_configure', **self.config)['direct']
+        self.assertEqual((d['domain'],d['host']), ('phone.example.test', DOMAIN))
+        self.assertEqual((d['certStatus'],d['expires'],d['lastSeen']), ('missing',0,0))
+        path = cert_path(self.state,DOMAIN)
+        saved = fixture_certificate(days=30)
+        write_private(path, saved)
+        with patch('direct_cert.context_for',side_effect=AssertionError), \
+                patch('direct_cert.issue',side_effect=AssertionError):
+            d = self.act()['direct']
+            self.assertEqual(d['certStatus'],'valid')
+            self.assertFalse(d['active'] or d['online'] or d['url'] or d['qr'])
+            for value in (*saved.values(), self.config['token']):
+                self.assertNotIn(value, json.dumps(d))
+            with patch('direct_cert.time.time',return_value=d['expires']-19*86400):
+                self.assertEqual(self.act()['direct']['certStatus'],'expiring')
+            with patch('direct_cert.time.time',return_value=d['expires']):
+                self.assertEqual(self.act()['direct']['certStatus'],'expired')
+        for data in (fixture_certificate('other.example.test'), {**saved,'password':'wrong'}, {}):
+            write_private(path,data)
+            bad = self.act()['direct']
+            self.assertEqual((bad['certStatus'],bad['expires']), ('unreadable',0))
+            self.assertTrue(bad['configured'])
+            self.assertFalse(bad['unreadable'])
+
+    def test_bad_configuration_cannot_be_overwritten_or_mistaken_for_first_run(self):
+        self.state.mkdir()
+        for name in ('direct-settings.bin','desktop-settings.bin','auth.json'):
+            (self.state/name).write_bytes(b'broken')
+        fresh = Host(self.state)
+        status = fresh.status()
+        self.assertTrue(status['setup'] and status['passwordError'] and status['configError'])
+        d = status['direct']
+        self.assertTrue(d['configured'] and d['unreadable'] and d['configError'])
+        self.assertFalse(d['host'] or d['online'])
+        for action, fields in [('direct_configure',self.config), ('direct_start',{}),
+                               ('setup',{'password':'new-password-here'}),('start',{})]:
+            with self.assertRaises(ActionError):
+                fresh.dispatch(action,fields)
+        for path in self.state.iterdir():
+            self.assertEqual(path.read_bytes(), b'broken')
+
+    def test_unreadable_device_file_does_not_hide_a_configured_host(self):
+        self.act('direct_configure', **self.config)
+        path = Devices(self.state,DOMAIN,None).path
+        path.write_bytes(b'broken')
+        d = self.act()['direct']
+        self.assertEqual(d['host'],DOMAIN)
+        self.assertTrue(d['devicesError'])
+        self.assertFalse(d['unreadable'])
+        with self.assertRaises(ActionError):
+            self.act('direct_start')
+        self.assertEqual(self.act()['bridge'],'off')
+        self.start_lan()
+        with self.assertRaises(ActionError):
+            self.act('direct_start')
+        self.assertEqual(self.act()['activeEntries'],['lan'])
+        self.assertEqual(path.read_bytes(),b'broken')
+
+    def test_visit_tracks_accepted_requests_not_polling_or_failed_logins(self):
+        self.start_direct()
+        book = self.host.direct.auth
+        now = int(time.time())
+        book.pair(False)
+        with self.assertRaises(PairingError):
+            book.login('direct','wrong','::1')
+        self.assertEqual(self.act()['direct']['lastSeen'],0)
+        with patch('direct.time.time',return_value=now):
+            token,_ = book.login('direct',book.code,'::1',remember=False)
+        with patch('direct.time.time',return_value=now+91):
+            self.assertIsNotNone(book.get(token))
+            self.assertIsNone(book.get('wrong',{'ip':'::1'}))
+            self.assertEqual(self.act()['direct']['lastSeen'],now)
+            book.get(token,{'ip':'::1'})
+            self.assertEqual(self.act()['direct']['lastSeen'],now+91)
+            book.logout(token)
+            self.act('direct_stop')
+            closed = Host(self.state).status()['direct']
+            self.assertEqual(closed['lastSeen'],now+91)
+            self.assertFalse(closed['devices'])
+            self.assertNotIn(token.encode(), book.seen_path.read_bytes())
+
+    def test_online_with_update_failure_is_not_offline(self):
+        self.start_direct()
+        service = self.host.direct
+        service.server = Mock(url='https://'+DOMAIN+':48673')
+        service.thread = Mock()
+        service.thread.is_alive.return_value = True
+        service.expires = int(time.time()) + 30*86400
+        service.error = '域名更新失败'
+        d = self.act()['direct']
+        self.assertTrue(d['online'] and d['degraded'])
+        self.assertEqual(d['warning'],service.error)
+        self.assertTrue(d['url'])
+        service.error = ''
+        self.assertFalse(self.act()['direct']['degraded'])
+        (self.state/'direct-settings.bin').write_bytes(b'broken')
+        d = self.act()['direct']
+        self.assertTrue(d['unreadable'] and d['degraded'] and d['active'] and d['online'])
+        self.assertEqual(d['host'],DOMAIN)
+        self.assertEqual(self.act('direct_stop')['activeEntries'],[])
+
+    def test_hosted_activity_excludes_shared_and_follows_queued_turns(self):
+        self.start_direct()
+        self.shared.return_value = True
+        self.assertTrue(self.act()['shared'])
+        self.assertFalse(self.act()['hostedTasks'])
+        native = self.host.gateway.native
+        reader = NativeReader('unused')
+        native.live['thread'] = reader
+        self.assertTrue(self.act('direct_stop')['hostedTasks'])
+        def event(kind, turn):
+            reader.inbox.receive({'method':'turn/'+kind, 'params':{'threadId':'thread','turn':{'id':turn}}})
+            return self.act()['hostedTasks']
+        self.assertTrue(event('started','one'))
+        self.assertTrue(event('started','two'))
+        self.assertTrue(event('completed','one'))
+        self.assertFalse(event('completed','two'))
+        self.assertTrue(event('started','three'))
+        reader.inbox.close()
+        self.assertFalse(self.act()['hostedTasks'])

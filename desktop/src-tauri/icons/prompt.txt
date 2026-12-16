@@ -1,0 +1,27 @@
+漫游终端 · RoamDeck
+内置 imagegen · 透明背景
+
+图形设计
+
+Use case: logo-brand. Design a single finished square Windows app icon for a beautifully crafted developer utility named RoamDeck. It keeps your desktop terminal conversation in reach when you roam. Draw NO name and NO letters.
+
+Design a unique, extremely legible geometric symbol: a large bold mint-green terminal prompt (right pointing chevron and short flat underscore, like >_) inside one dynamic tilted elliptical orbit. The chevron and cursor are the hero. Make the orbit a clean, substantial, elegantly tapered open sweep tilted up toward the right, with exactly one little bright mint satellite dot at its upper right tip. Leave clear negative space between the symbol and orbit. Simple memorable silhouette like a tiny command-line planet in motion. Use confident clean filled geometric forms with precise slightly softened corners. Two-tone fresh luminous pale mint #A3FFCF and ocean turquoise #34CBBB on a solid deep midnight petrol #102528 rounded square tile. Restrained subtle teal tonal gradient allowed. Beautiful modern minimal vector-style icon, athletic and futuristic. It must stay extremely clear at 16px. No fine detail.
+
+Perfectly straight-on, perfectly square 1:1, optical center, symmetrical outer rounded-square shape with a radius of 22%, filling the whole canvas edge to edge with transparent pixels only OUTSIDE the rounded corners. The graphic occupies 82% of the tile. No background behind the tile, no glow beyond it, no external shadow. No mockup, no border, no typography, no other characters, no stars, no keyboard, no device picture, no extra dots, no decorative glints, no glossy 3D bevels. Exactly one app icon.
+
+前景配色（取自用户提供的蓝紫色参考图）
+
+Use case: precise-object-edit. Make one strictly selective color replacement to this exact RoamDeck app icon. The mask is ONLY the existing mint terminal >_ glyph, mint satellite dot, and turquoise orbit. Keep all outlines and all positions absolutely identical.
+
+LOCK the original very DARK petrol / near-black teal rounded-square tile. Its existing deep shadow color and subtle near-black greenish gradient must be left untouched in every part of the icon, including the center, the interior of the orbit, and the negative space between symbols. Original dark tile colors at upper left #024250, upper middle #023944, center #01242F and bottom #001F2D. No blue wash or glow on this dark background. The tile must remain exactly as dark and teal as the provided image. Keep the same full-bleed framing and the transparent outer corners.
+
+Only recolor the small light foreground graphic. Replace all mint and turquoise ink of the central bold terminal chevron, short underscore, orbit and dot with the following luminous blue-violet palette sampled from the reference. Across the chevron and cursor make a polished smooth gradient from pale lavender periwinkle #B2A7FF at their top edges through luminous cornflower blue #779DFF in their middle to saturated electric indigo blue #4856FF towards their bottom edges. On the orbital stroke sweep from periwinkle #A69BFF at the top, through #779DFF, to #5268FF and a touch of #353CFF near the bottom. Give the single small dot the same bright, pale periwinkle #B2A7FF. Keep the blue symbols bright, distinct and clean on the very dark original background. No mint green left on the glyphs. No pure white glyphs, no shadows or added effects, no new features, no new objects, no text. This is the identical dark icon with ONLY its foreground mark recolored.
+
+底色色相
+
+Use case: precise-object-edit. This is an extremely subtle hue-only color correction, not a redesign. The input is my finished RoamDeck application icon. KEEP EVERYTHING PIXEL-ALIGNED. Select ONLY the existing near-black dark teal background of the rounded square, including the dark negative spaces inside the orbit. Rotate that dark fill's hue by +24 degrees, from slightly greenish petrol to very dark near-black navy blue. Preserve HSV value and saturation and keep the original gentle shading in exactly its current position. The darkest regions should still look nearly BLACK.
+Exact intended color mapping ONLY on the background: upper-left deep teal #023F4F becomes midnight #02204F, upper mid #023747 becomes #021B47, dark center #022533 becomes #021133, lower right #012130 becomes #010E30, bottom #022332 becomes #021032. The change should be subtle and very dark blue-black with NO teal or green cast. DO NOT brighten the background. No vivid or bright blue background. No additional shading or gradients. No shadows or outlines.
+
+The finished blue-purple foreground is fully LOCKED, outside the selection. Keep the light lavender and periwinkle to saturated blue gradient of the >_ symbol, the open orbit, and the round dot EXACTLY as seen. Do not change their shapes, colors, tone, size, thickness, position or glow. The rounded square silhouette must still fill the full canvas at the identical scale, no extra padding, the outer corners are still fully transparent. Output this same icon with ONLY the slight hue shift to blue-black on the dark background.
+
+导出时只取最后一版的深色背景色相，沿用前一版的前景、饱和度、明度和透明度。

@@ -1,0 +1,987 @@
+import argparse
+import gzip
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import threading
+import time
+import uuid
+import phone_files
+from message_format import display_text, FILES
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from approvals import ApprovalBridge, ApprovalOffline
+from chat import Conflict, MissingAttachment, OutsideProject, Receipts, annotated_request, attachment, page_view
+from preview import RestrictedDocument, Unavailable, preview
+from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
+from native import Native, NativeError, NativeReader, NotSent, input_parts
+from sidebar import creation_projects, label, lifecycle, sidebar, work_status
+from sync_view import Updates, encoded
+from vendor.bridge_auth import Auth, LoginRejected, password_record
+
+
+ROOT = Path(__file__).resolve().parent
+STATIC = {'/': ('index.html', 'text/html; charset=utf-8'),
+          '/icon.png': ('icon.png', 'image/png'),
+          '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+          '/notify.js': ('notify.js', 'text/javascript; charset=utf-8'),
+          '/style.css': ('style.css', 'text/css; charset=utf-8'),
+          '/ui.woff': ('ui.woff', 'font/woff')}
+UUID = r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
+THREAD = re.compile(rf'/api/threads/({UUID})(?:/(send|open|receipt|file|requests|decide|guide|queue|respond|interrupt|rename))?')
+READ_THREAD = re.compile(rf'/api/threads/{UUID}')
+
+
+class ReadOnlyAuth(Auth):
+    @staticmethod
+    def key(token):
+        # Outside the hash: no browser-supplied token can produce this key in writable mode.
+        return 'read-only:' + Auth.key(token)
+
+
+def read_only_allows(method, path, query):
+    if method == 'POST':
+        return not query and path in ('/api/login', '/api/logout')
+    if method != 'GET':
+        return False
+    if path in STATIC:
+        return True
+    if path == '/api/auth':
+        return not query
+    if path != '/api/threads' and not READ_THREAD.fullmatch(path):
+        return False
+    if not query:
+        return True
+    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+    return set(fields) == {'cursor'} and bool(fields['cursor'][0])
+
+
+def action_key(sid, fp):
+    return str(uuid.uuid5(uuid.UUID(sid), 'respond:' + fp))
+
+
+def preview_project_roots(app):
+    # Apply the same account and local-project checks as the project picker.
+    if not hasattr(app.native,'projects_for_creation') or not hasattr(app.native,'picker'):
+        return
+    rows, _ = app.native.picker()
+    for *_, roots in creation_projects(app.codex_home,rows,app.native.projects_for_creation()):
+        for value in roots:
+            path = Path(value)
+            if path.is_absolute() and not path.drive.startswith('\\'):
+                yield path
+
+
+def new_thread_choices(app):
+    """Fetch on demand, never disclose a full path or accept one from a browser."""
+    rows, _ = app.native.picker()
+    if not rows:
+        return {}
+    result = {}
+    projects = app.native.projects_for_creation()
+    for old, name, pid, title, roots in creation_projects(app.codex_home, rows, projects):
+        for index, path in enumerate(roots):
+            if not app.native.local_folder(path):
+                continue
+            key = hashlib.sha256(encoded([old,pid,title,roots,index])).hexdigest()
+            view = {'project':old,'name':name,'projectKey':key}
+            if len(roots)>1:
+                view['folder'] = str(index+1)+' · '+(label(Path(path).name) or '工作目录')
+            result[key] = (view, (pid,title,roots,index))
+    return result
+
+
+def action_cards(app, thread, turn, approvals):
+    sid = thread['id']
+    live = app.native.requests(sid, turn, approvals=approvals) if hasattr(app.native, 'requests') else []
+    if hasattr(app,'phone_questions'):
+        live.extend(app.phone_questions.cards(sid,turn))
+    titles = {q['title'] for c in live for q in c.get('questions', ())}
+    fallback = [card for card in desktop_cards(app.codex_home, thread, turn)
+                if not any(q['title'] in titles for q in card['questions'])]
+    return [card for card in live + fallback
+            if app.receipts.get(sid, action_key(sid, card['fingerprint'])) == 'missing']
+
+
+def attention(app, thread, state, approvals):
+    sid = thread['id']
+    if hasattr(app,'phone_questions') and app.phone_questions.cards(sid):
+        return 'question'
+    live = app.native.requests(sid, approvals=True) if hasattr(app.native, 'requests') else []
+    flags = (thread.get('status') or {}).get('activeFlags') or []
+    if not live and not flags and state in ('completed','interrupted','failed'):
+        return None
+    hint = desktop_approval(app.codex_home, thread) if not live and not flags else None
+    if state != 'inProgress' and not live and not flags and not hint:
+        return None
+    if not flags and not live and hasattr(app.native, 'waiting_flags'):
+        flags = app.native.waiting_flags(sid)
+    if any(c['kind'] == 'command' for c in live) or 'waitingOnApproval' in flags:
+        return 'command' if approvals else 'computer'
+    if live or 'waitingOnUserInput' in flags:
+        return 'question'
+    if hint:
+        return 'computer'
+    if any(app.receipts.get(sid, action_key(sid, card['fingerprint'])) == 'missing'
+           for card in desktop_cards(app.codex_home, thread)):
+        return 'desktop'
+    return None
+
+
+def approval_notice(app, thread, turn, source, confirmed):
+    # Only a live command card can grant authority. Unloaded private turns
+    # can provide a timestamp and reason, but cannot confirm a decision.
+    flags = (thread.get('status') or {}).get('activeFlags') or []
+    if source and not confirmed and hasattr(app.native, 'waiting_flags'):
+        flags = app.native.waiting_flags(thread['id'])
+    if confirmed or 'waitingOnApproval' in flags:
+        return {'confirmed':True}
+    if not source and not flags:
+        hint = desktop_approval(app.codex_home, thread, turn)
+        if hint:
+            return {'confirmed':False, **hint}
+    return None
+
+
+def thread_title(row):
+    for field in ('name', 'preview'):
+        value = row.get(field)
+        if isinstance(value, str) and value.strip():
+            value = display_text(value)
+            if not value.strip():
+                return '自动任务'
+            if value.lstrip().startswith(FILES):
+                return '含附件的会话'
+            if field == 'preview':
+                value, notes = annotated_request(value)
+                if notes and not value.strip():
+                    value = notes[0]['comment'] or notes[0]['quote']
+                elif value.lstrip().startswith('# Response annotations:'):
+                    return '引用回复'
+            return ' '.join(value.split())[:100]
+    return '未命名会话'
+
+
+def thread_row(row):
+    result = {'id': row['id'], 'title': thread_title(row)}
+    if type(row.get('updatedAt')) is int and row['updatedAt'] > 0:
+        result['updatedAt'] = row['updatedAt']
+    return result
+
+
+def checked_selection(native, choice):
+    if (not isinstance(choice,dict) or set(choice) != {'model','effort','tier'}
+            or not all(isinstance(x,str) for x in (choice['model'],choice['effort']))
+            or not (choice['tier'] is None or isinstance(choice['tier'],str))):
+        raise ValueError('模型设置无效')
+    try:
+        options = native.model_options()
+    except NativeError:
+        raise NotSent('暂时无法核对模型设置，未发送。请稍后重试。') from None
+    for option in options:
+        if (option['id'] == choice['model'] and choice['effort'] in option['efforts']
+                and choice['tier'] in [None]+[tier['id'] for tier in option['tiers']]):
+            return choice
+    raise ValueError('所选组合已不可用')
+
+
+def finished_turn(turn):
+    return (turn.get('status') in ('completed','failed','interrupted')
+            and type(turn.get('completedAt')) is int and turn['completedAt'] > 0)
+
+
+def wake_idle_desktop(app, sid, op, text, authorize):
+    """Only the newly submitted, still-unclaimed message can open the chat."""
+    native = app.native
+    # Give a desktop already watching this chat time to claim it. Never hold
+    # the connection lock during the wait. The send receipt is already durable.
+    if app.stopping.wait(.6):
+        return 'queued'
+    try:
+        with native.lock:
+            view = native.queue_view(sid)
+            items = view['queueItems']
+            if not items:
+                return 'checked'
+            _, prompt, count = phone_files.queued_files(text) if isinstance(text,list) else ('',text,0)
+            if (len(items) != 1 or view['queueOrder'] is None or items[0]['client'] != op
+                    or not items[0]['editable'] or items[0]['text'] != prompt
+                    or items[0].get('attachments',0) != count):
+                return 'queued'
+            latest = native.turns(sid, None)['data']
+            if (not latest or not finished_turn(latest[0])
+                    or work_status(app.codex_home, native.thread(sid)).get('workState') == 'inProgress'):
+                return 'queued'
+            authorize()
+            native.open_on_desktop(sid)
+            return 'requested'
+    except (NativeError, KeyError, OSError, ValueError, TypeError):
+        # An open failure cannot undo a successful submission or allow replay.
+        return 'failed'
+
+
+def origin_host(origin):
+    if not re.fullmatch(r'https://(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*', origin):
+        raise ValueError('公网来源须为固定 HTTPS 主机名')
+    return urlsplit(origin).netloc
+
+
+class Gateway(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = False
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def __init__(self, port, state, auth_config, native, origin='', approval=None, *, read_only=False, pairing_only=False):
+        if pairing_only:
+            if auth_config is not None or origin or approval is not None or read_only:
+                raise ValueError('仅配对模式不接受本机登录或转发')
+            auth_config = {'mode': 'disabled'}
+        elif not auth_config or auth_config.get('mode') != 'password' or not auth_config.get('hash'):
+            raise ValueError('必须启用原桥密码认证')
+        if read_only and (origin or approval is not None):
+            raise ValueError('本地只读模式只接受回环来源，并禁用审批连接')
+        self.read_only = read_only
+        self.updates = Updates()
+        self.scope = uuid.uuid4().hex  # Reuse in-memory drafts only for this running bridge.
+        self.auth = (ReadOnlyAuth if read_only else Auth)(auth_config, state)
+        self.cookie_name = self.auth.cookie_name + ('_ro' if read_only else '')
+        self.native = native
+        self.receipts = None if read_only else Receipts(state)
+        self.approval = approval
+        self.approval_sessions = {}
+        self.stopping = threading.Event()
+        self.codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+        super().__init__(('127.0.0.1', port), Handler)
+        host = f'127.0.0.1:{self.server_port}'
+        self.origins = {host: 'http://' + host}
+        if origin:
+            self.origins[origin_host(origin)] = origin
+
+    def server_close(self):
+        self.stopping.set()
+        super().server_close()
+
+    def handle_error(self, request, client_address):
+        pass  # Neither request paths nor native errors belong in logs.
+
+    def session_view(self, session, upstream=None):
+        result = {'csrf': session['csrf'], 'scope': self.scope, 'readOnly': self.read_only, 'updates': True,
+                  'approval': bool(self.approval), 'approvalLogin': bool(upstream)}
+        if not self.read_only and hasattr(self.native, 'quota'):
+            result['quota'] = True
+        if getattr(self, 'lan', False):
+            result['pairedUntil'] = int(session['expires'])
+        if getattr(self, 'direct', False):
+            result.update(readOnly=session['readOnly'], deviceUntil=session['expires'],
+                          trusted=session['remember'], quota=bool(result.get('quota') and not session['readOnly']),
+                          commandApproval=self.auth.can_approve(session))
+        return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'RoamDeck'
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(20)
+
+    def handle(self):
+        # A browser may preconnect without sending any bytes. Only this idle
+        # wait is interruptible. Started requests must finish their receipts.
+        deadline = time.monotonic() + self.connection.gettimeout()
+        while not self.server.stopping.is_set() and time.monotonic() < deadline:
+            if select.select([self.connection], [], [], .2)[0]:
+                return super().handle()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data, content_type='application/json; charset=utf-8', *,
+              cache='no-store', cookie=None, etag=False, base=None, pages=None, preview_only=False):
+        if status >= 400 and self.command == 'GET' and 'text/html' in self.headers.get('Accept', ''):
+            match = THREAD.fullmatch(self.path.partition('?')[0])
+            if match and match[2] == 'file':
+                # Browser navigation opens a new tab. Never echo a path, response or filename.
+                hint = ('登录已过期，请回到会话重新登录。' if status == 401 else
+                        '请回到会话刷新后重试。如果文件已移动或不在工程内，请在电脑上查看。')
+                template = (ROOT / 'web' / 'unavailable.html').read_text(encoding='utf-8')
+                data = template.replace('{hint}', hint).replace('{thread}', match[1]).encode()
+                content_type = 'text/html; charset=utf-8'
+        body = data if isinstance(data, bytes) else encoded(data)
+        tag = etag if isinstance(etag, str) else '"' + hashlib.sha256(body).hexdigest() + '"' if etag else None
+        if tag and self.headers.get('If-None-Match') == tag:
+            status, body = 304, b''
+        compress = (len(body) > 750 and 'gzip' in self.headers.get('Accept-Encoding', '')
+                    and not content_type.startswith(('font/', 'image/')))
+        if compress:
+            body = gzip.compress(body, compresslevel=3, mtime=0)
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', cache)
+        if pages is not None:
+            self.send_header('X-Preview-Pages', str(pages))
+        if preview_only:
+            self.send_header('X-Preview-Only', '1')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; img-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if tag:
+            self.send_header('ETag', tag)
+        if compress:
+            self.send_header('Content-Encoding', 'gzip')
+        if status == 226:
+            self.send_header('IM','roamdeck')
+            self.send_header('Delta-Base',base)
+        self.send_header('Vary', 'Accept-Encoding, Cookie, A-IM' if cache == 'no-store' else 'Accept-Encoding')
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        if status != 304:
+            self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def sync_reply(self, payload, session_key, view):
+        if self.headers.get('A-IM') != 'roamdeck':
+            return self.reply(200, payload, etag=True)
+        base = self.headers.get('If-None-Match')
+        status, body, tag = self.server.updates.response((session_key,view),payload,base)
+        return self.reply(status, body, etag=tag, base=base)
+
+    def body(self):
+        lengths = self.headers.get_all('Content-Length', [])
+        if (self.headers.get('Transfer-Encoding') or self.headers.get_content_type() != 'application/json'
+                or len(lengths) != 1 or not lengths[0].isdigit() or not 0 < int(lengths[0]) <= 100_000):
+            raise ValueError('请求长度或类型无效')
+        raw = self.rfile.read(int(lengths[0]))
+        if len(raw) != int(lengths[0]):
+            raise ValueError('请求未收完整')
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise ValueError('请求格式无效')
+        return obj
+
+    def cookie(self, token, secure, clear=False):
+        value = f'{self.server.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict'
+        return value + ('; Secure' if secure else '') + ('; Max-Age=0' if clear else '')
+
+    def upload(self, root, owner, authorize):
+        lengths = self.headers.get_all('Content-Length', [])
+        names = self.headers.get_all('X-File-Name', [])
+        if (self.headers.get('Transfer-Encoding') or self.headers.get_content_type() != 'application/octet-stream'
+                or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,8}',lengths[0])
+                or not 0 < int(lengths[0]) <= phone_files.LIMIT or len(names) != 1):
+            raise phone_files.UploadError('附件为空或大于 10 MB。')
+        authorize()
+        data = self.rfile.read(int(lengths[0]))
+        if len(data) != int(lengths[0]):
+            raise phone_files.UploadError('附件上传中断，请重试。')
+        authorize()
+        token = phone_files.save_upload(root,owner,unquote(names[0]),data)
+        self.reply(200,{'id':token})
+
+    def route(self, write):
+        app = self.server
+        hosts = self.headers.get_all('Host', [])
+        if len(hosts) != 1 or hosts[0] not in app.origins:
+            raise PermissionError('主机名不在允许范围')
+        origin = app.origins[hosts[0]]
+        supplied = self.headers.get_all('Origin', [])
+        if (write or supplied) and supplied != [origin]:
+            raise PermissionError('来源校验失败')
+        secure = origin.startswith('https://')
+        url = urlsplit(self.path)
+        path = url.path
+        if url.scheme or url.netloc or (self.headers.get('Sec-Fetch-Site') == 'cross-site' and path != '/'):
+            raise PermissionError('来源校验失败')
+        if app.read_only and not read_only_allows(self.command, path, url.query):
+            return self.reply(403, {'error': '本地只读模式不开放此操作'})
+        if not write and path in STATIC:
+            if getattr(app.auth, 'config', {}).get('mode') == 'disabled':
+                return self.reply(403, {'error': '本机预览未开启，请先设置本机访问密码。'})
+            name, kind = STATIC[path]
+            cache = 'no-cache' if path == '/' else 'private, max-age=604800' if url.query else 'private, max-age=3600'
+            content = (ROOT / 'web' / name).read_bytes()
+            if path == '/' and getattr(app, 'lan', False):
+                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-lan="true">', 1)
+            if path == '/' and getattr(app, 'direct', False):
+                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-direct="true">', 1)
+            return self.reply(200, content, kind, etag=True, cache=cache)
+        jar = SimpleCookie()
+        jar.load(self.headers.get('Cookie', ''))
+        morsel = jar.get(app.cookie_name)
+        token = morsel.value if morsel else ''
+        client = app.auth.client(self.client_address[0], self.headers, secure)
+        session = app.auth.get(token, client) if token else None
+        if write and path == '/api/login':
+            body = self.body()
+            user, password = body.get('username'), body.get('password')
+            if not isinstance(user, str) or len(user) > 200 or not isinstance(password, str) or len(password) > 1000:
+                raise ValueError('账号或密码格式不正确')
+            extra = {'remember': body.get('remember', False)} if getattr(app, 'direct', False) else {}
+            fresh, logged = app.auth.login(user, password, client['ip'], 'Browser', client, **extra)
+            if token:
+                app.auth.logout(token)
+                app.approval_sessions.pop(app.auth.key(token), None)
+            cookie = self.cookie(fresh, secure)
+            if extra.get('remember') is True:
+                cookie += '; Max-Age=' + str(max(0, int(logged['expires']-time.time())))
+            return self.reply(200, app.session_view(logged), cookie=cookie)
+        if not session:
+            return self.reply(401, {'error': '请登录'})
+        read_only = app.read_only or (getattr(app, 'direct', False) and session['readOnly'])
+        approvals = getattr(app, 'direct', False) and not read_only and app.auth.can_approve(session)
+        if read_only and not read_only_allows(self.command, path, url.query):
+            return self.reply(403, {'error': '此设备仅可查看会话'})
+        if app.stopping.is_set():
+            return self.reply(503, {'error': '入口已关闭'})
+        if write and not hmac.compare_digest(session['csrf'], self.headers.get('X-CSRF-Token', '')):
+            raise PermissionError('登录校验已失效，请刷新')
+        local_key = app.auth.key(token)
+        upstream = app.approval_sessions.get(local_key)
+        if not write and path == '/api/auth':
+            return self.reply(200, app.session_view(session, upstream))
+        if write and path == '/api/logout':
+            app.auth.logout(token)
+            app.approval_sessions.pop(local_key, None)
+            return self.reply(200, {}, cookie=self.cookie('', secure, True))
+        if write and path == '/api/approval-login' and app.approval:
+            body = self.body()
+            user, password = body.get('username'), body.get('password')
+            if not isinstance(user, str) or not isinstance(password, str) or len(user) > 200 or len(password) > 1000:
+                raise ValueError('请输入原桥账号和密码')
+            app.approval_sessions[local_key] = app.approval.login(user, password)
+            return self.reply(200, {})
+        query = parse_qs(url.query, max_num_fields=8)
+        param = lambda key: query.get(key, [None])[0]
+        def authorize(command=False):
+            fresh = app.auth.get(token, client)
+            if (not fresh or fresh.get('readOnly') or app.stopping.is_set()
+                    or (command and not app.auth.can_approve(fresh))):
+                raise NotSent('授权已失效，请重新连接。')
+
+        def upload_root():
+            return app.receipts.path.parent / phone_files.FOLDER
+        if write and path == '/api/attachments' and not url.query:
+            return self.upload(upload_root(),local_key,authorize)
+
+        def message(body, text):
+            if 'attachments' not in body:
+                return text
+            return phone_files.with_uploads(upload_root(),local_key,body['attachments'],text or '请查看附件。')
+
+        if not write and path == '/api/models' and not read_only:
+            return self.reply(200, {'models':app.native.model_options()})
+        if not write and path == '/api/quota' and not read_only:
+            return self.reply(200, app.native.quota())
+        if path == '/api/threads/new' and not read_only:
+            if not hasattr(app.native, 'new_on_desktop'):
+                raise NotSent('该连接暂不支持新建会话。')
+            source = 'new:' + local_key
+            if not write and not url.query:
+                choices = new_thread_choices(app)
+                authorize()
+                return self.reply(200, {'projects':[row[0] for row in choices.values()]})
+            if not write:
+                key = param('id')
+                if not key or not re.fullmatch(UUID,key) or query != {'id':[key]}:
+                    raise ValueError
+                status = app.receipts.get(source,key)
+            else:
+                body = self.body()
+                key, ref, text = body.get('id'),body.get('projectKey'),body.get('text')
+                live = body.get('live','selection' in body)
+                if (url.query or set(body) - {'id','projectKey','text','live','selection','attachments'} or type(live) is not bool
+                        or ('selection' in body and not live)
+                        or not isinstance(key,str) or not re.fullmatch(UUID,key)
+                        or not isinstance(ref,str) or not re.fullmatch(r'standalone|[a-f0-9]{64}',ref)
+                        or not isinstance(text,str) or len(text.strip()) > 16000 or (not text.strip() and not body.get('attachments'))):
+                    raise ValueError('新会话需要选择项目或独立会话，并输入 1 到 16000 字。')
+                content = message(body,text.strip())
+                payload = ['new-live' if live else 'new',ref,content]
+                choice = None
+                if 'selection' in body:
+                    try:
+                        choice = checked_selection(app.native,body['selection'])
+                    except ValueError:
+                        return self.reply(400, {'error':'当前账号不支持所选组合，请重新选择。'})
+                    payload.append(choice)
+                def create():
+                    authorize()
+                    pid = title = roots = None
+                    index = 0
+                    if ref != 'standalone':
+                        try:
+                            _, (pid,title,roots,index) = new_thread_choices(app)[ref]
+                        except (KeyError, ValueError, OSError, NativeError):
+                            raise NotSent('项目或目录已变化，请重新选择。') from None
+                    return app.native.new_on_desktop(pid,title,key,content,
+                        lambda target:app.receipts.created(source,key,target),authorize,
+                        root_index=index,expected_roots=roots,live=live,selection=choice)
+                status = app.receipts.submit(source,key,payload,create)
+            return self.reply(200,{'status':status,'thread':app.receipts.created(source,key)})
+        if not write and path == '/api/threads':
+            rows, cursor = getattr(app.native, 'picker', app.native.list)(param('cursor'))
+            assignments, layout = sidebar(app.codex_home, rows)
+            listing = []
+            for row in rows:
+                item = thread_row(row)
+                if row['id'] in assignments:
+                    item['project'] = assignments[row['id']]
+                item.update(work_status(app.codex_home, row))
+                if not read_only:
+                    kind = attention(app, row, item.get('workState'), approvals)
+                    if kind:
+                        item['attention'] = kind
+                listing.append(item)
+            payload = {'threads':listing, 'next':cursor}
+            if layout:
+                payload['sidebar'] = layout
+            if not param('cursor'):
+                return self.sync_reply(payload, local_key, 'list')
+            return self.reply(200, payload)
+        match = THREAD.fullmatch(path)
+        if not match:
+            return self.reply(404, {'error': '找不到接口'})
+        sid, action = match.groups()
+        if write and action == 'rename':
+            body = self.body()
+            title, previous = body.get('title'), body.get('previous')
+            if (url.query or set(body) != {'title','previous'}
+                    or not isinstance(previous,str) or not 1 <= len(previous) <= 100
+                    or not isinstance(title,str) or not 1 <= len(title.strip()) <= 100
+                    or re.search(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]',title)):
+                return self.reply(400, {'error':'请输入 1 到 100 个字符的单行名称。'})
+            title = ' '.join(title.split())
+            # Compare the title the phone saw before writing. A repeated request
+            # after a lost reply is safe when the requested name is already set.
+            with app.native.lock:
+                current = thread_title(app.native.thread(sid))
+                authorize()
+                if current == previous and title != current:
+                    app.native.rename(sid,title)
+                    current = thread_title(app.native.thread(sid))
+            if current != title:
+                return self.reply(409, {'error':'会话名称已变化，请核对后再保存。','currentTitle':current})
+            return self.reply(200, {'title':current})
+        thread = app.native.thread(sid)
+        if write:
+            authorize()
+        if not write and not action:
+            cursor = param('cursor')
+            history = app.native.turns(sid, cursor)
+            page = page_view(history, read_only=read_only)
+            if not cursor:
+                page['title'] = thread_title(thread)
+                if not read_only and thread.get('model'):
+                    page['model'] = thread['model']
+                    page['effort'] = thread.get('reasoningEffort')
+                if not read_only and hasattr(app.native, 'queue_view'):
+                    page.update(app.native.queue_view(sid))
+                else:
+                    page['queued'] = app.native.waiting(sid)
+                if page['turns']:
+                    current = page['turns'][0]
+                    activity = work_status(app.codex_home, thread, current)
+                    if (not read_only and not page['queued'] and hasattr(app.native,'start_selected')
+                            and finished_turn(history['data'][0]) and activity.get('workState') != 'inProgress'):
+                        page['canStartLive'] = True
+                    if activity.get('continuous'):
+                        page['continuous'] = True
+                    if current['status'] == 'interrupted' and not current.get('ended') and activity.get('workState'):
+                        current['status'] = activity['workState']
+                        current['ended'] = current['status'] != 'inProgress'
+                    source, computer = None, False
+                    if (not read_only and hasattr(app.native,'steer_source')
+                            and (current['status'] == 'inProgress' or
+                                 (current['status'] == 'interrupted' and not current.get('ended')))):
+                        source = app.native.steer_source(sid, current['id'])
+                        if source:
+                            current['status'] = 'inProgress'
+                        page['canSteer'] = bool(source)
+                        if source and hasattr(app.native,'interrupt'):
+                            page['canInterrupt'] = True
+                        page['steerSource'] = source or 'desktop'
+                        if source == 'shared' and hasattr(app.native, 'join_requests'):
+                            computer = app.native.join_requests(sid, current['id'], approvals=approvals) == 'computer'
+                    if not read_only and (current['status'] == 'inProgress' or
+                            (current['status'] == 'interrupted' and not current.get('ended'))):
+                        cards = action_cards(app, thread, current['id'], approvals)
+                        if cards:
+                            page['actions'] = cards
+                        if not any(c['kind'] == 'command' for c in cards):
+                            if not approvals and hasattr(app.native, 'requests'):
+                                computer = computer or any(c['kind'] == 'command' for c in
+                                    app.native.requests(sid, current['id'], approvals=True))
+                            notice = approval_notice(app, thread, current['id'], source, computer)
+                            if notice:
+                                if source and getattr(app, 'direct', False) and not approvals:
+                                    notice['approvalDisabled'] = True
+                                page['desktopApproval'] = True
+                                page['approvalNotice'] = notice
+            if not cursor:
+                return self.sync_reply(page, local_key, sid)
+            return self.reply(200, page, etag=True)
+        if write and action == 'interrupt':
+            body = self.body()
+            turn = body.get('turn')
+            if set(body) != {'turn'} or not isinstance(turn,str) or not 0 < len(turn) <= 160:
+                raise ValueError
+            key = str(uuid.uuid5(uuid.UUID(sid),'interrupt:'+turn))
+            status = app.receipts.submit(sid,key,['interrupt',turn],
+                        lambda:app.native.interrupt(sid,turn,authorize))
+            return self.reply(200,{'status':status})
+        if write and action == 'respond':
+            body = self.body()
+            fp, turn = body.get('fingerprint'), body.get('turn')
+            mode, values = body.get('mode'), body.get('values')
+            if (set(body) != {'fingerprint', 'turn', 'mode', 'values'}
+                    or not isinstance(fp, str) or not re.fullmatch(r'[0-9a-f]{64}', fp)
+                    or not isinstance(turn, str) or not 0 < len(turn) <= 160
+                    or mode not in ('native', 'command', 'steer', 'queue', 'phone', 'desktop')):
+                raise ValueError
+            if mode == 'command' and not approvals:
+                return self.reply(403, {'error':'电脑未授权此浏览器审批命令。'})
+            key = action_key(sid, fp)
+
+            def respond():
+                if mode == 'phone':
+                    if (not hasattr(app,'phone_questions') or lifecycle(app.codex_home,thread)
+                            != {'state':'inProgress','turn':turn}):
+                        raise NotSent(STALE)
+                    return app.phone_questions.submit(sid,turn,fp,values,authorize)
+                if mode in ('native', 'command'):
+                    if not hasattr(app.native, 'respond'):
+                        raise NotSent(STALE)
+                    return app.native.respond(sid, turn, fp, mode, values, lambda:authorize(mode == 'command'))
+                with app.native.lock:
+                    current = app.native.thread(sid)
+                    latest = app.native.turns(sid)['data']
+                    if (not latest or latest[0]['id'] != turn or latest[0].get('completedAt')
+                            or latest[0]['status'] not in ('inProgress', 'interrupted')):
+                        raise NotSent(STALE)
+                    if mode == 'desktop' and app.native.steer_source(sid, turn) != 'shared':
+                        raise NotSent(STALE)
+                    card = next((c for c in desktop_cards(app.codex_home, current, turn, include_call=True)
+                                 if c['fingerprint'] == fp), None)
+                    if not card or any(q['title'] == d['title'] for c in app.native.requests(sid, turn)
+                                       for q in c.get('questions', ()) for d in card['questions']):
+                        raise NotSent(STALE)
+                    try:
+                        text = desktop_message(card, values) if mode == 'desktop' else message_for(card, values)
+                    except ValueError:
+                        raise NotSent('请按原题逐项回答，缩短过长的回复。') from None
+                    authorize()
+                    if mode in ('steer', 'desktop'):
+                        app.native.steer(sid, turn, key, [{'type':'text','text':text,'text_elements':[]}])
+                    else:
+                        app.native.enqueue(sid, key, text)
+
+            state = app.receipts.submit(sid, key, ['respond', fp, turn, mode, values], respond)
+            return self.reply(200, {'status':state})
+        if not write and action == 'file':
+            turn, item = param('turn') or '', param('item') or ''
+            if not re.fullmatch(UUID, turn) or not re.fullmatch(r'[\w.-]{1,200}', item):
+                raise ValueError('附件编号无效')
+            index = int(param('index') or '-1')
+            if 'preview' in query:
+                if (param('preview') != '1' or set(query)-{'turn','item','index','preview','page','sheet'}
+                        or any(len(values) != 1 for values in query.values())):
+                    raise ValueError
+                authorize()
+                linked = False
+                try:
+                    original = app.native.item(sid,turn,item)
+                    _, kind, source = attachment(thread,original,index,app.codex_home,upload_root(),
+                                                 preview_roots=lambda:preview_project_roots(app))
+                    linked = kind == 'preview-only'
+                    view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'), linked=linked)
+                except (OutsideProject, RestrictedDocument):
+                    return self.reply(404, {'error':'此文件不在可预览范围内，请在电脑上打开。'})
+                except MissingAttachment:
+                    return self.reply(404, {'error':'电脑上找不到原文件，可能已移动或删除。'})
+                except KeyError:
+                    return self.reply(404, {'error':'原消息或附件已变化，请刷新会话后重试。'})
+                except PermissionError:
+                    return self.reply(403, {'error':'电脑无法读取该文件，请检查文件权限。'})
+                except Unavailable as exc:
+                    reason = str(exc)
+                    if linked:
+                        reason = reason.replace('请下载原件查看','请在电脑上查看')
+                    return self.reply(422, {'error':reason,'previewOnly':linked})
+                authorize()
+                if view['kind'] == 'pdf':
+                    return self.reply(200,view['image'],'image/png',pages=view['pages'],preview_only=linked)
+                if linked:
+                    view['previewOnly'] = True
+                return self.reply(200,view)
+            descriptor = attachment(thread, app.native.item(sid, turn, item), index, app.codex_home, upload_root())
+            if 'image' in query:
+                if descriptor[1] not in phone_files.MIMES.values() or param('image') != '1':
+                    raise KeyError
+                authorize()
+            return self.file(*descriptor)
+        if not write and action == 'receipt':
+            result = {'status': app.receipts.get(sid, param('id'))}
+            if param('created') == '1':
+                result['thread'] = app.receipts.created(sid,param('id'))
+            return self.reply(200, result)
+        if write and action == 'open':
+            if self.body():
+                raise ValueError('打开原会话仅需要会话编号')
+            app.native.open_on_desktop(sid)
+            return self.reply(200, {'status': 'requested'})
+        if write and action in ('guide','queue'):
+            body = self.body()
+            queued, client, version = body.get('queued'),body.get('client'),body.get('revision')
+            if (not all(isinstance(v,str) and 0 < len(v) <= 160 for v in (queued,client))
+                    or not isinstance(version,str) or not re.fullmatch('[a-f0-9]{64}',version)):
+                raise ValueError('缺少目标消息')
+            if action == 'queue':
+                change, text, order = body.get('action'),body.get('text'),body.get('order')
+                if change not in ('edit','up','down','delete'):
+                    raise ValueError('队列操作无效')
+                if change == 'edit' and (not isinstance(text,str) or not text.strip() or len(text)>16000):
+                    return self.reply(400, {'error':'排队消息请输入 1 至 16000 字。'})
+                app.native.change_queue(sid,change,queued,client,version,text=text,order=order)
+                return self.reply(200, {'status':'accepted'})
+            turn = body.get('turn')
+            if not isinstance(turn,str) or not 0 < len(turn) <= 160:
+                raise ValueError('缺少目标轮次')
+            key = str(uuid.uuid5(uuid.UUID(sid),'guide:'+queued))
+            state = app.receipts.submit(sid,key,['guide',turn,queued,client,version],
+                lambda:app.native.guide_queued(sid,turn,queued,client,version))
+            return self.reply(200, {'status':state})
+        if write and action == 'send':
+            body = self.body()
+            op, text = body.get('id'), body.get('text')
+            if (not isinstance(op, str) or not re.fullmatch(UUID, op) or not isinstance(text, str)
+                    or len(text.strip()) > 16000 or (not text.strip() and not body.get('attachments'))):
+                raise ValueError('请输入 1 至 16000 字和有效的提交编号')
+            if ((set(body)-{'id','text','attachments'}) not in (set(),{'steer'},{'selection'},{'liveAfter'},{'queueOnly'})
+                    or ('queueOnly' in body and body['queueOnly'] is not True)):
+                raise ValueError('发送方式无效')
+            text = message(body,text)
+            if 'steer' in body:
+                turn = body['steer']
+                if not isinstance(turn,str) or not 0 < len(turn) <= 160:
+                    raise ValueError('目标轮次无效')
+                state = app.receipts.submit(sid,op,['steer',turn,text],lambda:
+                    app.native.steer(sid,turn,op,input_parts(text)))
+            elif 'selection' in body or 'liveAfter' in body:
+                after = body.get('liveAfter')
+                if 'liveAfter' in body and (not isinstance(after,str) or not 0 < len(after) <= 160):
+                    raise ValueError('需要核对上一轮')
+                choice = None
+                if 'selection' in body:
+                    try:
+                        choice = checked_selection(app.native, body['selection'])
+                    except ValueError:
+                        return self.reply(400, {'error':'当前账号不支持所选组合，请重新选择。'})
+                def start():
+                    with app.native.lock:
+                        latest = app.native.turns(sid)['data']
+                        if (not latest or not finished_turn(latest[0]) or app.native.waiting(sid)
+                                or (after and latest[0]['id'] != after)
+                                or work_status(app.codex_home,app.native.thread(sid)).get('workState') == 'inProgress'):
+                            raise NotSent('会话已变化或有消息排队。未发送，请刷新后核对。')
+                        authorize()
+                        app.native.start_selected(sid,op,text,choice,after=latest[0]['id'],authorize=authorize)
+                payload = ['live',text,after] if after else ['send',text,choice]
+                state = app.receipts.submit(sid,op,payload,start)
+            else:
+                sent = False
+                def enqueue():
+                    nonlocal sent
+                    authorize()
+                    app.native.enqueue(sid, op, text)
+                    sent = True
+                state = app.receipts.submit(sid,op,['send',text],enqueue)
+                if sent and not body.get('queueOnly') and hasattr(app.native,'open_on_desktop'):
+                    return self.reply(200,{'status':state,'desktop':wake_idle_desktop(app,sid,op,text,authorize)})
+            return self.reply(200, {'status': state})
+        if action in ('requests', 'decide'):
+            if not app.approval or not upstream:
+                raise ApprovalOffline('手机审批通道尚未连接')
+            if not write and action == 'requests':
+                return self.reply(200, {'requests': app.approval.pending(sid, upstream)}, etag=True)
+            if write and action == 'decide':
+                body = self.body()
+                fp, choice = body.get('fingerprint'), body.get('choice')
+                fields = body.get('fields', {})
+                if (not isinstance(fp, str) or not re.fullmatch(r'[0-9a-f]{64}', fp)
+                        or not isinstance(choice, str) or not isinstance(fields, dict)):
+                    raise ValueError('审批决定无效')
+                key = str(uuid.uuid5(uuid.UUID(sid), app.approval.instance + ':' + fp))
+                state = app.approval.decide(sid, upstream,
+                    lambda send: app.receipts.submit(sid, key, ['decision', fp, choice, fields], send),
+                    fp, choice, fields)
+                return self.reply(200, {'status': state})
+        return self.reply(404, {'error': '找不到接口'})
+
+    def file(self, name, kind, data):
+        if kind == 'external':
+            self.send_response(302)
+            self.send_header('Location', data)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.end_headers()
+            return
+        stream = data.open('rb') if isinstance(data, Path) else None
+        try:
+            size = os.fstat(stream.fileno()).st_size if stream else len(data)
+            self.send_response(200)
+            self.send_header('Content-Type', kind)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Security-Policy', "sandbox; default-src 'none'")
+            self.send_header('Cache-Control', 'no-store')
+            disposition = 'inline' if kind.startswith('image/') else 'attachment'
+            self.send_header('Content-Disposition', f"{disposition}; filename*=UTF-8''{quote(name, safe='')}")
+            self.send_header('Content-Length', str(size))
+            self.end_headers()
+            if stream:
+                shutil.copyfileobj(stream, self.wfile, length=65536)
+            else:
+                self.wfile.write(data)
+        finally:
+            if stream:
+                stream.close()
+
+    def dispatch(self, write=False):
+        try:
+            self.route(write)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except LoginRejected as exc:
+            if self.server.auth.config.get('mode') == 'disabled':
+                return self.reply(403, {'error': '本机密码登录未开启，请在漫游终端设置本机访问密码。'})
+            if getattr(self.server, 'lan', False):
+                hint = ('该设备暂时无法配对。请在电脑上关闭局域网，再重新开启。' if exc.status['blocked'] else
+                        f"配对码不正确，请查看电脑上的最新号码。还可尝试 {exc.status['attemptsRemaining']} 次。")
+                return self.reply(403, {'error': hint})
+            hint = ('登录已锁定，请在电脑端检查连接设置。' if exc.status['blocked'] else
+                    f"桥接账号或密码不正确，还可尝试 {exc.status['attemptsRemaining']} 次。")
+            self.reply(403, {'error': hint})
+        except PermissionError:
+            self.reply(403, {'error': '无法验证登录或请求来源，请重新打开入口。'})
+        except phone_files.UploadError as exc:
+            self.reply(400, {'error':str(exc),'notSent':True})
+        except Conflict as exc:
+            self.reply(409, {'error': str(exc)})
+        except NotSent as exc:
+            self.reply(409, {'error':str(exc), 'notSent':True})
+        except (NativeError, ApprovalOffline) as exc:
+            self.reply(503, {'error': str(exc)})
+        except (KeyError, FileNotFoundError):
+            self.reply(404, {'error': '找不到会话或附件'})
+        except (ValueError, CookieError, TypeError):
+            self.reply(400, {'error': '请求格式无效'})
+        except Exception:
+            self.reply(500, {'error': '本机操作未确认，请刷新核对'})
+
+    def do_GET(self):
+        self.dispatch()
+
+    def do_POST(self):
+        # Windows can reset a short error response when the rejected
+        # request still has an unread payload. Only buffer a single bounded body.
+        lengths=self.headers.get_all('Content-Length',[])
+        if (self.path == '/api/attachments' and len(lengths) == 1
+                and lengths[0].isascii() and lengths[0].isdigit() and len(lengths[0]) <= 8
+                and int(lengths[0]) > 100000):
+            # Larger uploads use their own size cap and authenticate before reading.
+            return self.dispatch(True)
+        if (len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit()
+                or len(lengths[0])>6 or int(lengths[0])>100000 or self.headers.get('Transfer-Encoding')):
+            return self.reply(400,{'error':'请求长度无效'})
+        source=self.rfile
+        try:
+            self.rfile=io.BytesIO(source.read(int(lengths[0])))
+            return self.dispatch(True)
+        finally:
+            self.rfile=source
+
+
+def saved_auth(state):
+    for path in (state / 'auth.json', state.parent / 'CodexMobileBridge/config.json'):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        data = json.loads(raw.decode('utf-8-sig'))['auth']
+        if (not isinstance(data, dict) or data.get('mode') != 'password'
+                or not all(isinstance(data.get(k), str) and data[k] for k in ('username', 'hash', 'salt'))
+                or type(data.get('iterations')) is not int or data['iterations'] <= 0
+                or not bytes.fromhex(data['salt']) or len(bytes.fromhex(data['hash'])) != 32):
+            raise ValueError('本机登录设置无法读取')
+        return data
+    return None
+
+
+def load_auth(state, *, existing_only=False):
+    saved = saved_auth(state)
+    if saved is not None:
+        return saved
+    if existing_only:
+        raise ValueError('只读模式需要已有的桥接密码配置')
+    login_note = state / '首次登录.txt'
+    if login_note.is_file():
+        # Resume an interrupted first start using the password already given to this user.
+        saved = re.fullmatch(r'账号 admin\n密码 ([A-Za-z0-9_-]{32})\n', login_note.read_text(encoding='utf-8'))
+        if not saved:
+            raise ValueError('首次登录文件无法核对')
+        password = saved[1]
+    else:
+        raise ValueError('请先在漫游终端设置本机访问密码')
+    auth = {'mode': 'password', 'username': 'admin', **password_record(password)}
+    staged = state / (uuid.uuid4().hex + '.tmp')
+    staged.write_text(json.dumps({'auth': auth}), encoding='utf-8')
+    staged.replace(state / 'auth.json')
+    return auth
+
+
+def serve(args):
+    state = Path(args.data)
+    native = (NativeReader if args.read_only else Native)(args.codex)
+    approval = ApprovalBridge(args.approval_instance) if args.approval_instance else None
+    auth = load_auth(state, existing_only=args.read_only)
+    with Gateway(8791, state, auth, native, args.origin, approval, read_only=args.read_only) as server:
+        run = uuid.uuid4().hex
+        ready = state / 'running.json'
+        staged = state / (run + '.tmp')
+        staged.write_text(json.dumps({'pid': os.getpid(), 'run': run, 'readOnly': args.read_only}), encoding='ascii')
+        staged.replace(ready)
+        stop = state / ('stop-' + run)
+        server.timeout = 0.5
+        try:
+            while not stop.exists():
+                server.handle_request()
+        finally:
+            server.server_close()
+            ready.unlink(missing_ok=True)
+            stop.unlink(missing_ok=True)
+            native.close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data', required=True)
+    parser.add_argument('--codex', required=True)
+    parser.add_argument('--origin', default='')
+    parser.add_argument('--approval-instance', default='')
+    parser.add_argument('--read-only', action='store_true')
+    serve(parser.parse_args())

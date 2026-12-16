@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>漫游终端 · RoamDeck</title>
+  <link rel="stylesheet" href="desk.css">
+  <script src="desk.js" defer></script>
+</head>
+<body data-view="home">
+  <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.4"/><path d="M8 20.5h8m-4-3.5v3.5M7.5 8.5 10 11l-2.5 2.5m4.5 0h4"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.6"/><path d="M10.5 18h3"/></symbol>
+    <symbol id="i-world" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="3.8" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M4 9.5a12.5 12.5 0 0 1 16 0M7.5 13a7.5 7.5 0 0 1 9 0M11 16.5a2.5 2.5 0 0 1 2 0"/><circle cx="12" cy="19.2" r="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.4"/><circle cx="14.5" cy="17" r="2.4"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m3-3h10"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L9 15m1-10H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5.8c0 4.6 3 7.7 7 9.2 4-1.5 7-4.6 7-9.2V6z"/><path d="m9.2 12 2 2 3.8-4"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="top-left">
+      <button id="backBtn" class="quiet icon-back" type="button" hidden aria-label="返回首页">
+        <svg aria-hidden="true"><use href="#i-back"/></svg>返回
+      </button>
+      <div id="brandHead" class="brand">
+        <img src="icon.png" alt="">
+        <strong>漫游终端 <span lang="en">RoamDeck</span></strong>
+      </div>
+      <h1 id="pageTitle" class="page-title" hidden></h1>
+    </div>
+    <div class="top-right">
+      <button id="openSettings" class="quiet" type="button" disabled>
+        <svg aria-hidden="true"><use href="#i-settings"/></svg>设置<span id="lockBadge" class="badge-count" hidden></span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 首次欢迎视图 -->
+    <section id="viewWelcome" class="view" hidden aria-labelledby="welcomeTitle">
+      <div class="welcome-head">
+        <h2 id="welcomeTitle">欢迎使用漫游终端</h2>
+        <p>选择你平时用手机访问电脑 Codex 的方式，之后随时可以切换或同时开启。</p>
+      </div>
+      <div class="choice-grid">
+        <button id="welcomeDirect" class="choice-card primary-choice" type="button">
+          <span class="glyph accent"><svg aria-hidden="true"><use href="#i-world"/></svg></span>
+          <div class="choice-body">
+            <strong>在外使用 · IPv6 直连 <span class="tag">推荐</span></strong>
+            <p>通过专用域名与 HTTPS 加密直连家里电脑，手机只用浏览器、不占 VPN。</p>
+          </div>
+          <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+        <button id="welcomeLan" class="choice-card" type="button">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-wifi"/></svg></span>
+          <div class="choice-body">
+            <strong>同一 Wi-Fi 下使用 · 局域网</strong>
+            <p>无需域名与公网地址，手机扫码输入 8 位临时配对码即可连接。</p>
+          </div>
+          <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+      </div>
+      <div class="welcome-foot">
+        <button id="welcomeOther" class="textbtn" type="button">其他连接方式（ngrok / 本机预览）</button>
+        <button id="welcomeSkip" class="quiet" type="button">稍后设置</button>
+      </div>
+    </section>
+
+    <!-- 首页单栏仪表盘 -->
+    <section id="viewHome" class="view" aria-labelledby="heroTitle">
+      <section class="hero-card" id="heroCard" data-tone="idle" aria-labelledby="heroTitle">
+        <div class="hero-top">
+          <div class="hero-label">
+            <span class="eyebrow" id="heroTitle">手机入口 · IPv6 直连</span>
+            <span class="pill" id="heroPill">正在读取</span>
+          </div>
+          <button id="extraEntriesBadge" class="extra-pill" type="button" hidden></button>
+        </div>
+
+        <p class="hero-main" id="heroMain" role="status">正在读取连接状态…</p>
+        <p class="hero-sub" id="heroSub"></p>
+        <div class="hero-meta" id="heroMeta" hidden></div>
+
+        <!-- 运行中警告或配置异常条 -->
+        <div class="alert-strip" id="heroAlert" hidden role="alert">
+          <div class="alert-copy">
+            <strong id="heroAlertTitle"></strong>
+            <p id="heroAlertBody"></p>
+          </div>
+          <button id="heroAlertAction" class="small-btn" type="button" hidden></button>
+        </div>
+
+        <!-- 外出准备内联进度清单 -->
+        <div class="prep-box" id="prepBox" hidden>
+          <ul class="prep-list" id="prepList"></ul>
+          <div class="prep-actions" id="prepActions" hidden>
+            <button id="prepRetry" class="primary small-btn" type="button">重试直连</button>
+            <button id="prepDetail" class="quiet small-btn" type="button">查看详情</button>
+            <button id="prepDismiss" class="quiet small-btn" type="button">收起</button>
+          </div>
+        </div>
+
+        <div class="hero-actions">
+          <div class="hero-btns">
+            <button id="heroPrimary" class="primary" type="button" disabled>正在检查…</button>
+            <button id="heroCopy" type="button" hidden><svg aria-hidden="true"><use href="#i-copy"/></svg>复制网址</button>
+            <button id="heroStop" class="quiet" type="button" hidden>关闭直连</button>
+            <button id="heroRetryStatus" type="button" hidden>重新检查</button>
+          </div>
+          <button id="openChannels" class="textbtn right-link" type="button">其他连接方式 <svg aria-hidden="true"><use href="#i-chevron"/></svg></button>
+        </div>
+      </section>
+
+      <section class="panel-list" aria-label="核心状态">
+        <div class="panel-row desktop-row">
+          <div class="desktop-link" id="rowDesktop" role="button" tabindex="0">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-screen"/></svg></span>
+          <div class="row-copy">
+            <div class="row-head">
+              <h2>Codex Desktop</h2>
+              <span class="dot-state" id="desktopState">检测中</span>
+            </div>
+            <p id="desktopInfo">正在检测安装与运行状态</p>
+          </div>
+            <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </div>
+          <button id="quickSharedStart" class="small-btn" type="button" hidden>共享启动</button>
+        </div>
+
+        <div class="panel-row interactive" id="rowDevices" role="button" tabindex="0">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-shield"/></svg></span>
+          <div class="row-copy">
+            <div class="row-head">
+              <h2>已授权浏览器</h2>
+              <span class="dot-state" id="devicesState">读取中</span>
+            </div>
+            <p id="devicesInfo">正在核对信任设备与命令审批权限</p>
+          </div>
+          <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </div>
+      </section>
+    </section>
+
+    <!-- 二级视图：已授权浏览器 -->
+    <section id="viewDevices" class="view" hidden aria-label="已授权浏览器管理">
+      <div class="sub-card">
+        <div class="sub-head">
+          <div>
+            <h3>信任的手机浏览器</h3>
+            <p class="muted-text">长期信任绑定在具体浏览器上。同一台手机换浏览器会单独计为一条授权。</p>
+          </div>
+          <button id="btnAuthorizeNew" class="primary small-btn" type="button"><svg aria-hidden="true"><use href="#i-scan"/></svg>授权新手机</button>
+        </div>
+        <p id="devicesErrorBanner" class="error-box" hidden role="alert"></p>
+        <div id="devicesList" class="device-cards"></div>
+        <p id="devicesEmpty" class="empty-note" hidden>当前还没有已授权的浏览器。开启 IPv6 直连后，点右上角「授权新手机」即可扫码配对。</p>
+      </div>
+    </section>
+
+    <!-- 二级视图：其他连接方式（IPv6 设置 / 局域网 / ngrok） -->
+    <section id="viewChannels" class="view" hidden aria-label="连接方式管理">
+      <!-- IPv6 直连配置与证书 -->
+      <div class="sub-card" id="cardDirectConfig">
+        <div class="sub-head">
+          <div>
+            <h3>IPv6 HTTPS 直连 <span class="tag">主力外网</span></h3>
+            <p id="directCardSummary" class="muted-text"></p>
+          </div>
+          <div class="sub-head-actions">
+            <button id="btnEditDirect" class="small-btn" type="button">更改域名设置</button>
+            <button id="btnToggleDirectSub" class="primary small-btn" type="button">开启直连</button>
+          </div>
+        </div>
+
+        <form id="directForm" class="inline-form" hidden>
+          <div class="form-row">
+            <label>动态域名服务商
+              <select id="directProvider">
+                <option value="dynv6">dynv6</option>
+                <option value="duckdns">Duck DNS</option>
+              </select>
+            </label>
+            <button type="button" id="directSite" class="textbtn align-end">打开服务商令牌页 ↗</button>
+          </div>
+          <label>专用域名<input id="directDomain" required autocomplete="off" maxlength="200" spellcheck="false" placeholder="完整域名，不含 https://"></label>
+          <label>更新令牌<input id="directToken" type="password" autocomplete="off" maxlength="512" spellcheck="false"></label>
+          <small id="directHelp" class="muted-text"></small>
+          <button id="directTerms" class="textbtn" type="button">查看 Let’s Encrypt 订户协议 ↗</button>
+          <label class="check-line"><input id="directConsent" type="checkbox" required>我同意协议并授权更新域名、申请和续签证书</label>
+          <p id="directFormError" class="error-text" role="alert"></p>
+          <div class="form-actions">
+            <button type="button" id="directFormCancel" class="quiet">取消</button>
+            <button type="submit" class="primary">加密保存</button>
+          </div>
+        </form>
+
+        <details class="fold-block" id="directCertFold">
+          <summary>证书与防火墙（TCP 48673）</summary>
+          <p id="directCertTime" class="muted-text"></p>
+          <p class="muted-text">只允许本程序在专用网络上接收公网 IPv6 至 TCP 48673 的连接，不会开放局域网端口。移动或卸载程序前请先关闭直连。</p>
+          <div class="inline-btns">
+            <button id="directAllow" class="small-btn" type="button">允许直连入站</button>
+            <button id="directRemove" class="quiet small-btn" type="button">撤销放行</button>
+          </div>
+        </details>
+      </div>
+
+      <!-- 局域网连接 -->
+      <div class="sub-card" id="cardLan">
+        <div class="sub-head">
+          <div>
+            <h3>局域网（同一 Wi-Fi）</h3>
+            <p id="lanSummary" class="muted-text">手机与电脑在同一路由器下使用，无需公网地址。</p>
+          </div>
+          <button id="lanToggle" class="small-btn" type="button" disabled>开启局域网</button>
+        </div>
+
+        <div id="lanSetupBox">
+          <div class="form-row">
+            <label>电脑专用网卡<select id="lanAddress"></select></label>
+            <button id="lanRefresh" class="textbtn align-end" type="button">重新检测</button>
+          </div>
+          <p id="lanHint" class="muted-text"></p>
+          <p class="caution-text">仅在可信家庭网络开启。局域网 HTTP 传输未加密，请勿在公共 Wi-Fi 使用。</p>
+        </div>
+
+        <div id="lanActiveBox" hidden>
+          <p id="lanDevice" class="good-text" role="status"></p>
+          <div class="pair-panel">
+            <img id="lanQr" alt="局域网二维码">
+            <div class="pair-info">
+              <span class="muted-text">手机扫码或访问</span>
+              <p id="lanUrl" class="mono-url"></p>
+              <span id="lanPinTitle" class="muted-text">8 位临时配对码</span>
+              <strong id="lanPin" class="pin-code"></strong>
+            </div>
+          </div>
+          <details class="fold-block">
+            <summary>手机打不开网页？管理局域网防火墙</summary>
+            <p id="lanRuleHint" class="muted-text"></p>
+            <div class="inline-btns">
+              <button id="lanAllow" class="small-btn" type="button">允许专用网络访问</button>
+              <button id="lanRemove" class="quiet small-btn" type="button">撤销此端口放行</button>
+            </div>
+          </details>
+        </div>
+        <p id="lanMessage" class="status-note" role="status"></p>
+      </div>
+
+      <!-- ngrok 备用通道 -->
+      <div class="sub-card" id="cardNgrok">
+        <div class="sub-head">
+          <div>
+            <h3>ngrok（备用外网）</h3>
+            <p id="ngrokSummary" class="muted-text">无法使用 IPv6 直连时的备用方案，需配合 Google 登录与本机访问密码。</p>
+          </div>
+          <div class="sub-head-actions">
+            <button id="ngrokQrBtn" class="small-btn" type="button" hidden>扫码</button>
+            <button id="ngrokEditBtn" class="small-btn" type="button">配置</button>
+            <button id="ngrokToggleBtn" class="small-btn" type="button" hidden>开启</button>
+          </div>
+        </div>
+        <p id="ngrokUrlLine" class="mono-url" hidden></p>
+        <form id="ngrokForm" class="inline-form" hidden>
+          <p class="muted-text">使用 ngrok 固定域名，只允许指定的 Google 邮箱登录。</p>
+          <button type="button" class="textbtn" id="ngrokConsole">打开 ngrok 控制台 ↗</button>
+          <label>固定域名（Domains）<input id="ngrokDomain" autocomplete="off" spellcheck="false" maxlength="255" placeholder="你的名称.ngrok-free.app"></label>
+          <label>允许登录的 Google 邮箱<input id="ngrokEmail" type="email" autocomplete="off" maxlength="254" placeholder="你的完整邮箱"></label>
+          <label>ngrok Authtoken<input id="ngrokToken" type="password" autocomplete="off" maxlength="256" spellcheck="false"></label>
+          <small class="muted-text">凭据由 Windows 加密保存。请在 ngrok 关闭 Full Capture。</small>
+          <p id="ngrokError" class="error-text" role="alert"></p>
+          <div class="form-actions">
+            <button type="button" id="ngrokCancel" class="quiet">取消</button>
+            <button type="submit" class="primary">保存设置</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 二级视图：Codex Desktop 连接详情 -->
+    <section id="viewDesktop" class="view" hidden aria-label="Codex 连接详情">
+      <div class="sub-card">
+        <div class="sub-head">
+          <div>
+            <h3 id="desktopDetailTitle">Codex Desktop</h3>
+            <p id="desktopDetailDesc" class="muted-text"></p>
+          </div>
+          <button id="desktopSharedBtn" class="primary small-btn" type="button" hidden>共享启动 Codex</button>
+        </div>
+        <div class="info-grid">
+          <div class="info-item">
+            <strong>什么是「已共享」？</strong>
+            <p>由漫游终端拉起 Codex 共享后台后，手机可以直接引导运行中的任务、回答提问；开启命令审批后也能逐条处理大部分命令请求。</p>
+          </div>
+          <div class="info-item">
+            <strong>为什么有时「部分远程操作受限」？</strong>
+            <p>当 Codex 是你直接从桌面独立打开时，部分运行中的桌面任务无法从手机直接引导或处理审批。如需切换，请先在系统托盘退出 Codex，再点击「共享启动」。</p>
+          </div>
+          <div class="info-item">
+            <strong>安全边界提醒</strong>
+            <p>Windows 系统管理员弹窗（UAC）和部分高风险系统操作始终需要在电脑端亲自确认，不会自动放行。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 二级视图：设置与更多工具 -->
+    <section id="viewSettings" class="view" hidden aria-label="设置与更多工具">
+      <div class="sub-card">
+        <div class="sub-head">
+          <div>
+            <h3>本机访问密码</h3>
+            <p id="pwdSummary" class="muted-text"></p>
+          </div>
+          <button id="openNoteBtn" class="textbtn" type="button" hidden>查看原桥登录信息 ↗</button>
+        </div>
+        <p id="pwdErrorBanner" class="error-box" hidden role="alert"></p>
+        <form id="pwdForm" class="inline-form" hidden>
+          <label for="pwdInput">设置本机访问密码（仅本机预览与 ngrok 需要）</label>
+          <div class="password-wrap">
+            <input id="pwdInput" type="password" minlength="12" maxlength="200" autocomplete="new-password" placeholder="请输入 12 至 200 位密码">
+            <button id="showPwdBtn" type="button" class="quiet small-btn" aria-pressed="false">显示</button>
+          </div>
+          <small class="muted-text">请妥善保存密码，本程序只保留校验信息，不会生成明文密码文件。</small>
+          <p id="pwdFormError" class="error-text" role="alert"></p>
+          <div class="form-actions">
+            <button type="submit" class="primary">保存访问密码</button>
+          </div>
+        </form>
+
+        <div id="lockSection" class="sub-divider" hidden>
+          <h4>登录锁定记录</h4>
+          <p id="lockHint" class="muted-text"></p>
+          <div id="lockRows"></div>
+        </div>
+      </div>
+
+      <div class="sub-card">
+        <div class="sub-head">
+          <div>
+            <h3>本机预览与连接控制</h3>
+            <p id="bridgeDetail" class="muted-text"></p>
+          </div>
+          <span class="dot-state" id="bridgeStateBadge">已停止</span>
+        </div>
+        <div class="tool-row">
+          <label class="check-switch">
+            <input type="checkbox" id="readonlyToggle">
+            <span>只读模式（仅本机预览，禁用手机发消息与外网）</span>
+          </label>
+        </div>
+        <div class="inline-btns">
+          <button id="localPreviewBtn" class="small-btn" type="button">打开本机预览 <svg aria-hidden="true"><use href="#i-open"/></svg></button>
+          <button id="localStartBtn" class="small-btn" type="button">启动本机服务</button>
+          <button id="stopAllBtn" class="danger-btn small-btn" type="button" hidden>停止全部连接</button>
+        </div>
+        <p class="muted-text small-note">「停止全部连接」会同时关闭本机服务、IPv6 直连、局域网与 ngrok。</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="bottombar">
+    <div class="foot-left">
+      <button id="openToolsBtn" class="textbtn" type="button">更多工具</button>
+      <span class="sep">·</span>
+      <span class="ver"><svg aria-hidden="true"><use href="#i-lock"/></svg>v0.24.0</span>
+    </div>
+    <span id="feedback" role="status" aria-live="polite"></span>
+  </footer>
+
+  <!-- 轻量弹窗：扫码连接 / 授权新手机 -->
+  <dialog id="pairDialog" aria-labelledby="pairDialogTitle">
+    <div class="dialog-head">
+      <div>
+        <span class="eyebrow">HTTPS · IPv6 直连</span>
+        <h2 id="pairDialogTitle">扫码连接手机</h2>
+      </div>
+      <button id="pairClose" class="quiet close-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="pair-dialog-body">
+      <img id="pairQr" alt="手机入口二维码">
+      <div class="pair-dialog-copy">
+        <strong id="pairPinHint">用手机浏览器扫码打开</strong>
+        <p id="pairPin" class="pin-code"></p>
+        <p id="pairUntil" class="muted-text"></p>
+        <p id="pairUrl" class="mono-url"></p>
+      </div>
+    </div>
+    <div class="pair-dialog-controls">
+      <label class="check-line"><input type="checkbox" id="pairReadOnly">仅查看会话（不允许发消息）</label>
+      <div class="inline-btns">
+        <button id="pairCopyBtn" class="small-btn" type="button"><svg aria-hidden="true"><use href="#i-copy"/></svg>复制网址</button>
+        <button id="pairGenBtn" class="primary small-btn" type="button">生成一次性授权码</button>
+      </div>
+    </div>
+    <p id="pairMsg" class="status-note" role="status"></p>
+  </dialog>
+
+  <!-- 轻量弹窗：ngrok 扫码 -->
+  <dialog id="ngrokQrDialog" aria-labelledby="ngrokQrTitle">
+    <div class="dialog-head">
+      <h2 id="ngrokQrTitle">ngrok 手机扫码</h2>
+      <button id="ngrokQrClose" class="quiet close-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <img id="ngrokQrImg" class="center-qr" alt="ngrok 入口二维码">
+    <p id="ngrokQrUrl" class="mono-url center-text"></p>
+    <p class="muted-text center-text">扫码后使用允许的 Google 邮箱登录，再输入本机访问密码。</p>
+  </dialog>
+</body>
+</html>

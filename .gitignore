@@ -1,0 +1,42 @@
+# Build output, dependencies and local release archives
+.build/
+/release/
+desktop/src-tauri/gen/
+desktop/src-tauri/target/
+desktop/dist/
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+
+# User-specific settings and credentials
+.env
+.env.*
+!.env.example
+*.local.json
+*.sqlite*
+*.bin
+*.ask
+*.exe
+*.zip
+*.bundle
+*.key
+*.pfx
+*.p12
+*.pem
+!desktop/codex-rejected-cas.pem
+*.dpapi
+auth.json
+auth-sessions.json
+running.json
+首次登录.txt
+cloudflared.yml
+/deploy/config.yml
+/deploy/access-policy.json
+
+# Private backups and desktop shortcuts
+*.lnk
+Thumbs.db
+Desktop.ini

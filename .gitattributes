@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff binary
+
+# Keep the original Windows files intact across checkouts. The packager
+# verifies the exact bytes of the SSL distrust list before copying it.
+desktop/codex-rejected-cas.pem binary
+desktop/acme-wheels.sha256 text eol=crlf
+vendor/bridge_auth.py text eol=crlf
+vendor/LICENSE-codex-mobile-bridge text eol=crlf

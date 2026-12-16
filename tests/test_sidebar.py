@@ -1,0 +1,157 @@
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+import uuid
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from native import Native, NativeError, NativeReader, revision
+from mobile import checked_selection
+from sidebar import creation_projects, project_sidebar, sidebar, work_status
+
+
+class SidebarTests(unittest.TestCase):
+    def test_models_and_no_queue_deletion_before_confirmed_steering(self):
+        client=Native('fake')
+        client.control_socket=self.home/'absent.sock'
+        model={'model':'demo','supportedReasoningEfforts':[{'reasoningEffort':'high'}],
+               'serviceTiers':[{'id':'priority','name':'Fast'}]}
+        selection={'model':'demo','effort':'high','tier':'priority'}
+        with patch.object(client,'_call',return_value={'data':[model]}):
+            self.assertEqual(checked_selection(client,selection),selection)
+            for invalid in ({**selection,'tier':'unknown'},{**selection,'effort':'unknown'},
+                            {**selection,'approvalPolicy':'any'}):
+                with self.assertRaises(ValueError): checked_selection(client,invalid)
+        ended={'id':'previous','completedAt':1,'status':'completed'}
+        with patch.object(NativeReader,'_call',side_effect=[{'data':[]},{'thread':{'id':'test'}},
+                {'data':[ended]},{'data':[]},{'turn':{'id':'turn'}}]) as rpc:
+            client.start_selected('test','op','hello',selection,after='previous',authorize=lambda:None)
+            self.assertEqual(rpc.call_args.args[1]['serviceTier'],'priority')
+        client.live.pop('test').close()
+        queue={'data':[{'id':'q','clientUserMessageId':'m','input':[{'type':'text','text':'hi'}]}]}
+        version = revision(queue['data'][0]['input'])
+        with patch.object(client,'_call',side_effect=[queue,{'turnId':'wrong'}]) as rpc:
+            with self.assertRaises(NativeError):client.guide_queued('test','turn','q','m',version)
+            self.assertEqual(rpc.call_count,2)
+        with patch.object(client,'_call',side_effect=[queue,{'turnId':'turn'},queue,{'deleted':True}]) as rpc:
+            client.guide_queued('test','turn','q','m',version)
+            self.assertEqual(rpc.call_args.args[0],'thread/queue/delete')
+        with self.assertRaises(NativeError):client.steer('test','stale','msg',[])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.ids = [str(uuid.uuid4()) for _ in range(5)]
+        a, b, c, d, e = self.ids
+        self.rows = [{'id':sid,'cwd':'C:/private/path'} for sid in self.ids]
+        self.data = {
+            'local-projects':{'p1':{'name':'同名','rootPaths':['C:/private/a','D:/private/b']},
+                              'p2':{'name':'同名'},'other':{'name':'unrelated account'}},
+            'project-order':['p2','p1','other'],
+            'thread-project-assignments':{tid:{'projectKind':'local','projectId':project}
+                    for tid, project in ((a,'p1'),(b,'p2'),(c,'p1'),('missing','other'))},
+            'projectless-thread-ids':[d],
+            'unified-sidebar-pinned-order-v1':['codex:thread:local:'+e],
+            'sidebar-custom-sections-v3':{'owner':{'sections':[
+                {'id':'work','name':'重要','itemKeys':['codex:project:p1','chatgpt:project:other',
+                                                   'codex:thread:local:missing']}]}}}
+
+    def test_explicit_memberships_no_path_guessing_or_cross_account_data(self):
+        assignments, layout = project_sidebar(self.data, self.rows)
+        a,b,c,d,e = self.ids
+        self.assertEqual(assignments,{a:'p1',b:'p2',c:'p1'})
+        self.assertEqual([s['items'] for s in layout['sections']],
+                         [['t:'+e],['p:p1'],['p:p2'],['t:'+d]])
+        self.assertEqual([x['id'] for x in layout['projects']],['p2','p1'])
+        for word in ('private','unrelated','other','missing','rootPaths','owner'):
+            self.assertNotIn(word,json.dumps(layout))
+
+    def test_readonly_scoped_settings_and_corrupt_store(self):
+        self.assertEqual(sidebar(self.home,self.rows),({},None))
+        path = self.home/'.codex-global-state.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT)')
+            for key,value in self.data.items():
+                scope = 'electron-owner-atoms:one' if key.startswith(('sidebar-','unified-')) else 'global'
+                db.execute('INSERT INTO settings VALUES (?,?,?)',(scope,key,json.dumps(value)))
+        before=path.read_bytes()
+        self.assertEqual(sidebar(self.home,self.rows),project_sidebar(self.data,self.rows))
+        self.assertEqual(before,path.read_bytes())
+        path.write_bytes(b'not a settings file')
+        self.assertEqual(sidebar(self.home,self.rows),({},None))
+
+    def test_creation_uses_membership_when_thread_lacks_id_and_checks_both_roots(self):
+        data=self.data
+        source=data['local-projects']['p1']
+        data['app-server-project-id-by-legacy-project-id-by-host']={'host':{'p1':'native'}}
+        catalog=[{'id':'native','name':source['name'],'roots':[{'path':p} for p in source['rootPaths']]}]
+        def choices(rows):
+            return list(creation_projects(self.home,rows,catalog))
+        with patch('sidebar.settings',return_value=data):
+            matches=choices(self.rows)
+            self.assertEqual(len(matches),1)
+            self.assertEqual(matches[0],('p1','同名','native','同名',tuple(source['rootPaths'])))
+            self.assertFalse(choices([]))
+            self.assertFalse(choices([{**self.rows[0],'projectId':'other'}]))
+            catalog[0]['roots'].reverse()
+            self.assertFalse(choices(self.rows))
+            catalog[0]['roots'].reverse()
+            catalog[0]['name']='changed'
+            self.assertFalse(choices(self.rows))
+            catalog[0]['name']=source['name']
+            data['app-server-project-id-by-legacy-project-id-by-host']['other']={'p1':'another'}
+            catalog.append({**catalog[0],'id':'another'})
+            self.assertFalse(choices(self.rows))
+
+    def test_lifecycle_checks_turn_id_and_mode_source(self):
+        sid=self.ids[0]
+        directory=self.home/'sessions'
+        directory.mkdir()
+        path=directory/('rollout-date-'+sid+'.jsonl')
+        row={'id':sid,'path':str(path),'updatedAt':int(time.time())}
+        def write(kind, **payload):
+            with path.open('a',encoding='utf8') as out:
+                out.write(json.dumps({'type':kind,'payload':payload},separators=(',',':'))+'\n')
+        write('event_msg',type='task_started',turn_id='t')
+        self.assertEqual(work_status(self.home,row),{'workState':'inProgress'})
+        row['reasoningEffort']='persistent'
+        write('response_item',role='user',content=[{'text':'x'*310000}])
+        self.assertEqual(work_status(self.home,row,{'id':'t'}),{'workState':'inProgress','continuous':True})
+        self.assertEqual(work_status(self.home,row,{'id':'older'}),{'continuous':True})
+        row['reasoningEffort']='high'
+        self.assertNotIn('continuous',work_status(self.home,row))
+        write('event_msg',type='task_complete',turn_id='t')
+        self.assertEqual(work_status(self.home,row),{'workState':'completed'})
+        write('event_msg',type='task_complete',turn_id='u',
+              last_agent_message='<heartbeat><decision>DONT_NOTIFY</decision></heartbeat>')
+        self.assertEqual(work_status(self.home,row),{'workState':'completed','silent':True})
+        self.assertEqual(work_status(self.home,row,{'id':'t'}),{})
+        write('event_msg',type='turn_aborted',turn_id='stop')
+        self.assertEqual(work_status(self.home,row),{'workState':'interrupted'})
+        self.assertEqual(work_status(directory,row),{})
+        self.assertEqual(work_status(self.home,{**row,'id':self.ids[1]}),{})
+        self.assertEqual(work_status(self.home,{'id':sid,'daybreakEnabled':True}),{'continuous':True})
+
+    def test_picker_caps_pages_deduplicates_and_preserves_access_filter(self):
+        reader = NativeReader('unused')
+        data = [{'id':'first','originator':'Codex Desktop'},
+                {'id':'child','originator':'Codex Desktop','threadSource':'subagent'}]
+        pages = [{'data':data+[{'id':str(i),'originator':'Codex Desktop'}],'nextCursor':str(i+1)}
+                 for i in range(6)]
+        with patch.object(reader,'_call',side_effect=pages) as rpc:
+            rows,cursor = reader.picker()
+            self.assertEqual(cursor,'5')
+            self.assertEqual([r['id'] for r in rows],['first','0','1','2','3','4'])
+            for args in rpc.call_args_list:
+                params = args.args[1]
+                self.assertTrue(params['currentAccountOnly'])
+                self.assertTrue(params['useStateDbOnly'])
+                self.assertFalse(params['archived'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,535 @@
+"""Native window's private stdio backend. HTTP clients cannot access these operations."""
+import base64
+import errno
+import io
+import json
+import os
+import queue
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+if not Path(__file__).with_name('mobile.py').is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mobile import Gateway, saved_auth
+from direct import Direct, Devices
+from direct_cert import Provider, cert_path, certificate_state, certificate_summary
+from direct_network import change_firewall as ipv6_firewall
+from direct_settings import DirectError, TERMS, PORT, read_config, configure as configure_direct
+from lan import LanGateway, firewall, private_networks
+from native import Native, NativeReader
+from ngrok_link import account_settings
+from vendor.bridge_auth import password_record
+from windows_runtime import desktop_paths, desktop_running, desktop_shared, protect
+
+
+NGROK_TARGET = ('127.0.0.1', 8791)
+
+
+class ActionError(ValueError):
+    pass
+
+
+def bind_bridge(create, port, backup):
+    try:
+        return create(port)
+    except OSError as exc:
+        if not backup or port != 8791 or not (exc.errno in (errno.EADDRINUSE, errno.EACCES)
+                                               or getattr(exc, 'winerror', None) in (10013, 10048)):
+            raise
+    return create(8792)
+
+
+def atomic(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(path.name + '.' + secrets.token_hex(8) + '.tmp')
+    try:
+        with staged.open('xb') as stream:
+            stream.write(content)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def qr_for(url):
+    import segno
+    stream = io.BytesIO()
+    segno.make_qr(url, error='m').save(stream, kind='png', scale=5, border=4)
+    return 'data:image/png;base64,' + base64.b64encode(stream.getvalue()).decode('ascii')
+
+
+class Host:
+    def __init__(self, state, port=8791):
+        self.state, self.port = state, port
+        self.preferences = state / 'desktop-settings.bin'
+        self.settings = {}
+        self.settings_error = ''
+        try:
+            saved = json.loads(protect(self.preferences.read_bytes(), decrypt=True))
+            if not isinstance(saved, dict):
+                raise ValueError
+            if 'account' in saved:
+                saved['account'] = account_settings(**saved['account'])
+            self.settings = saved
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError):
+            self.settings_error = '连接设置无法读取，请核对 Windows 账户后重新打开漫游终端。'
+        self.gateway = self.serving = self.tunnel = None
+        self.shared_launcher = None
+        self.lan = self.lan_thread = None
+        self.direct = None
+        self.cert_cache = None
+        self.lan_choices = []
+        self.lan_qr = ''
+        self.edge = 'off'
+        self.edge_events = queue.SimpleQueue()
+        self.deadline = 0
+        self.qr = ''
+
+    def save(self, settings):
+        if self.settings_error:
+            raise ActionError(self.settings_error)
+        atomic(self.preferences, protect(json.dumps(settings).encode()))
+        self.settings = settings
+
+    def auth(self):
+        try:
+            return saved_auth(self.state)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ActionError('本机登录设置无法读取，已保留原文件。请核对账号配置。') from None
+
+    def setup(self, fields):
+        if self.settings_error:
+            raise ActionError(self.settings_error)
+        if fields.keys() - {'password'}:
+            raise ActionError('设置格式无效')
+        if 'password' in fields and not self.auth():
+            password = fields.get('password')
+            if not isinstance(password, str) or not password.strip() or not 12 <= len(password) <= 200:
+                raise ActionError('请输入 12 至 200 位本机访问密码，不能全为空格')
+            auth = {'mode': 'password', 'username': 'admin', **password_record(password)}
+            atomic(self.state / 'auth.json', json.dumps({'auth': auth}).encode())
+            if self.gateway:
+                self.gateway.auth.enable_password(auth)
+        if not self.settings.get('setup'):
+            self.save({**self.settings, 'setup': True})
+
+    def configure(self, fields):
+        if self.tunnel:
+            raise ActionError('请先关闭手机外网，再更改入口')
+        if not self.auth():
+            raise ActionError('请先设置本机访问密码')
+        old = self.settings.get('account', {})
+        try:
+            config = account_settings(fields.get('domain'), fields.get('email'), fields.get('token') or old.get('token'))
+        except ValueError as exc:
+            raise ActionError(str(exc)) from None
+        self.save({**self.settings, 'setup': True, 'account': config})
+
+    def start(self, read_only=False, *, backup=False, pairing=False):
+        auth = self.auth()
+        if not auth and (not pairing or read_only):
+            raise ActionError('请先设置本机访问密码')
+        if self.gateway:
+            if self.gateway.read_only != read_only:
+                raise ActionError('请先停止本地桥，再切换模式')
+            if not pairing and self.gateway.auth.config.get('mode') != 'password':
+                raise ActionError('本机登录状态已变化，请重新启动本地桥')
+            return
+        paths = desktop_paths()
+        if not paths:
+            raise ActionError('找不到本机 Codex Desktop 安装')
+        if not desktop_running(paths[0]):
+            raise ActionError('请先打开电脑上的 Codex Desktop')
+        self.state.mkdir(parents=True, exist_ok=True)
+        native = NativeReader(paths[1]) if read_only else Native(paths[1], desktop_shared=desktop_shared)
+        try:
+            server = bind_bridge(lambda port: Gateway(port, self.state, auth, native, read_only=read_only,
+                                                       pairing_only=auth is None),
+                                 self.port, backup)
+        except OSError:
+            native.close()
+            raise ActionError('本地桥端口不可用，请检查已启动的实例' if not backup else
+                              '本机 8791 和 8792 均不可用，请检查端口占用') from None
+        self.gateway = server
+        self.serving = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .15}, daemon=True)
+        self.serving.start()
+
+    def disconnect(self):
+        child, self.tunnel = self.tunnel, None
+        if self.gateway:
+            self.gateway.origins = {k: v for k, v in self.gateway.origins.items() if v.startswith('http://')}
+        self.edge, self.qr = 'off', ''
+        if child:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=4)
+            child.stdout.close()
+
+    def networks(self):
+        try:
+            self.lan_choices = private_networks()
+        except (OSError, subprocess.SubprocessError):
+            raise ActionError('无法读取专用网络，请检查 Windows 网络设置后重试') from None
+
+    def start_lan(self, address):
+        if self.lan:
+            return
+        self.networks()
+        if address not in self.lan_choices:
+            raise ActionError('地址已变化，请重新选择当前专用网络')
+        started_here = not self.gateway
+        self.start(False, backup=True, pairing=True)
+        try:
+            server = bind_bridge(lambda port: LanGateway(self.gateway, address, port), self.port, True)
+        except OSError:
+            if started_here:
+                self.stop()
+            raise ActionError('无法监听该局域网地址，请检查网卡及 8791、8792 端口占用') from None
+        try:
+            self.lan_qr = qr_for(server.url)
+            if not self.settings_error and not self.settings.get('setup'):
+                self.setup({})
+            self.lan_thread = threading.Thread(target=server.serve_forever, args=(.15,), daemon=True)
+            self.lan_thread.start()
+        except Exception:
+            server.server_close()
+            if started_here:
+                self.stop()
+            raise
+        self.lan = server
+
+    def stop_lan(self):
+        if self.lan:
+            self.lan.stopping.set()
+            self.lan.shutdown()
+            self.lan_thread.join()
+            self.lan.server_close()
+            self.lan = self.lan_thread = None
+            self.lan_qr = ''
+
+    def change_firewall(self, address, allow):
+        if not self.lan or address != str(self.lan.interface):
+            raise ActionError('请先开启局域网，核对实际使用的地址')
+        try:
+            firewall(address, self.lan.server_port, allow)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ActionError('防火墙设置未确认。请检查管理员提示和专用网络地址，再重试。') from None
+
+    def stop(self):
+        self.stop_direct()
+        self.stop_lan()
+        self.disconnect()
+        if self.gateway:
+            self.gateway.shutdown()
+            self.serving.join()
+            self.gateway.server_close()
+            self.gateway.native.close()
+            self.gateway = self.serving = None
+
+    def stop_direct(self):
+        if self.direct:
+            self.direct.close()
+            self.direct = None
+
+    def saved_certificate(self, host):
+        try:
+            info = cert_path(self.state, host).stat()
+        except FileNotFoundError:
+            self.cert_cache = None
+            return 0, 'missing'
+        except OSError:
+            return 0, 'unreadable'
+        stamp = (host, info.st_mtime_ns, info.st_size, info.st_ino)
+        if self.cert_cache and self.cert_cache[0] == stamp:
+            expires = self.cert_cache[1]
+            return expires, certificate_state(expires)
+        expires, status = certificate_summary(self.state, host)
+        self.cert_cache = (stamp, expires) if expires else None
+        return expires, status
+
+    def direct_info(self):
+        result = dict(configured=False, unreadable=False, configError='', devicesError='',
+                      active=False, online=False, port=PORT, terms=TERMS, host='', domain='', provider='',
+                      expires=0, certStatus='missing', devices=[], lastSeen=0, degraded=False,
+                      warning='', error='', message='', url='', qr='', code='', seconds=0, readOnly=False,
+                      updated=0, startOnce=os.environ.get('ROAMDECK_DIRECT_ONCE') == '1')
+        try:
+            cfg = read_config(self.state)
+            if self.direct and cfg != self.direct.config:
+                raise DirectError('直连设置与当前入口不一致。')
+        except (OSError, ValueError, KeyError, TypeError):
+            cfg = self.direct.config if self.direct else None
+            reason = '直连设置读取异常，请核对 Windows 账户和原设置文件。'
+            result.update(configured=True, unreadable=True, configError=reason, error=reason,
+                          certStatus='unreadable')
+        if not cfg:
+            return result
+        host = Provider(cfg, self.state).domain
+        result.update(configured=True, host=host, domain=cfg['domain'], provider=cfg['provider'])
+        if self.direct:
+            result.update(self.direct.view())
+        else:
+            try:
+                result.update(Devices(self.state, host, None, inspect_only=True).view())
+            except (OSError, ValueError, KeyError, TypeError):
+                result['devicesError'] = '已授权浏览器记录无法读取，请检查原授权文件。'
+        if result['expires']:
+            result['certStatus'] = certificate_state(result['expires'])
+        else:
+            result['expires'], result['certStatus'] = self.saved_certificate(host)
+        if result['online']:
+            result['warning'] = ' '.join(filter(None, (result['error'], result['configError'])))
+            result['degraded'] = bool(result['warning'])
+        return result
+
+    def direct_action(self, action, fields):
+        try:
+            if action == 'direct_configure':
+                if self.direct:
+                    raise DirectError('请先关闭直连。')
+                old=read_config(self.state)
+                if old and (fields.get('provider')!=old['provider'] or
+                            str(fields.get('domain','')).strip().lower().rstrip('.')!=old['domain']):
+                    if Devices(self.state,Provider(old,self.state).domain,None).view()['devices']:
+                        raise DirectError('更换域名前，请先在已授权的浏览器中撤销旧域名的授权。')
+                configure_direct(self.state, fields)
+            elif action == 'direct_start':
+                if not self.direct:
+                    if not read_config(self.state):
+                        raise DirectError('请先设置直连域名。')
+                    started_here = not self.gateway
+                    self.start(False, backup=True, pairing=True)
+                    try:
+                        direct = Direct(self.state, self.gateway, qr_for)
+                        direct.start()
+                    except Exception:
+                        if started_here:
+                            self.stop()
+                        raise
+                    self.direct = direct
+            elif action == 'direct_stop':
+                self.stop_direct()
+            elif action == 'direct_retry' and self.direct:
+                self.direct.refresh()
+            elif action == 'direct_pair' and self.direct and self.direct.view()['online']:
+                self.direct.auth.pair(fields.get('readOnly',False))
+            elif action == 'direct_cancel' and self.direct:
+                self.direct.auth.cancel()
+            elif action in ('direct_approval','direct_revoke'):
+                cfg = read_config(self.state)
+                if not cfg:
+                    raise DirectError('没有可用的设备设置。')
+                devices = self.direct.auth if self.direct else Devices(self.state,Provider(cfg,self.state).domain,None)
+                if action == 'direct_revoke':
+                    devices.revoke(fields.get('id'))
+                else:
+                    if not self.direct and fields.get('enabled') is not False:
+                        raise DirectError('请先开启直连，再授予命令审批权限。')
+                    devices.command_approval(fields.get('id'),fields.get('enabled'))
+            elif action in ('direct_allow','direct_remove'):
+                if action == 'direct_remove' and self.direct:
+                    raise DirectError('请先关闭直连入口。')
+                ipv6_firewall(action=='direct_allow')
+            elif action == 'direct_terms':
+                os.startfile(TERMS)
+            elif action == 'direct_provider':
+                os.startfile('https://www.duckdns.org/' if fields.get('provider')=='duckdns' else 'https://dynv6.com/keys')
+            else:
+                raise DirectError('当前直连操作不可用，请先确认入口状态。')
+        except DirectError as exc:
+            raise ActionError(str(exc)) from None
+
+    def publish(self):
+        config = self.settings.get('account')
+        if not config:
+            raise ActionError('请先完成 ngrok 首次连接设置')
+        if self.tunnel:
+            return
+        self.start(False)
+        if self.gateway.server_address != NGROK_TARGET:
+            raise ActionError('外网需要本机 8791 端口。请先排除占用并重启本地桥。')
+        domain = config['domain']
+        self.gateway.origins[domain] = 'https://' + domain
+        self.edge, self.deadline = 'connecting', time.monotonic() + 35
+        try:
+            child = subprocess.Popen([sys.executable, '-I', '-B', '-u', str(Path(__file__).with_name('ngrok_link.py'))],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+            self.tunnel = child
+            events = self.edge_events = queue.SimpleQueue()
+            def listen():
+                try:
+                    for line in child.stdout:
+                        state = line.strip()
+                        if state in (b'online', b'reconnecting', b'failed'):
+                            events.put(state.decode('ascii'))
+                except (OSError, ValueError):
+                    pass
+            threading.Thread(target=listen, daemon=True).start()
+            child.stdin.write(json.dumps(config).encode() + b'\n')
+            child.stdin.flush()
+        except OSError:
+            self.disconnect()
+            raise ActionError('无法启动随包 ngrok 连接器') from None
+
+    def update_edge(self):
+        if not self.tunnel:
+            return
+        while not self.edge_events.empty():
+            signal = self.edge_events.get()
+            if signal == 'reconnecting' and self.edge == 'connecting':
+                continue
+            self.edge = signal
+        if (self.edge == 'failed' or self.tunnel.poll() is not None or
+                (self.edge == 'connecting' and time.monotonic() > self.deadline)):
+            self.disconnect()
+            self.edge = 'failed'
+
+    def login_locks(self):
+        # Use the live gateway's lock and session store, never a second writer.
+        if not self.gateway:
+            return []
+        auth = self.gateway.auth
+        with auth.lock:
+            return sorted((row for ip, row in auth.auto_blocks.items()
+                           if ip not in auth.policy['blocklist'] and
+                           (not auth.policy['allowlistEnabled'] or ip in auth.policy['allowlist'])),
+                          key=lambda row: row['blockedAt'], reverse=True)
+
+    def unlock_login(self, fields):
+        if not self.gateway or self.gateway.read_only:
+            raise ActionError('请先以收发模式启动本地桥')
+        auth = self.gateway.auth
+        with auth.lock:
+            row = next((row for row in self.login_locks() if row['id'] == fields.get('id')), None)
+            if not row:
+                raise ActionError('锁定记录已变化，请重新核对')
+            auth.manage({'action': 'unblock', 'ip': row['ip']})
+
+    def status(self):
+        self.update_edge()
+        paths = desktop_paths()
+        desktop = 'missing' if not paths else 'running' if desktop_running(paths[0]) else 'stopped'
+        if self.gateway and desktop == 'running':
+            self.gateway.native.use_executable(paths[1])
+        account = self.settings.get('account', {})
+        url = 'https://' + account['domain'] if self.edge == 'online' else ''
+        if url and not self.qr:
+            self.qr = qr_for(url)
+        auth_error = ''
+        try:
+            auth = self.auth()
+        except ActionError as exc:
+            auth, auth_error = None, str(exc)
+        shared = desktop == 'running' and desktop_shared()
+        starting = self.shared_launcher is not None and self.shared_launcher.poll() is None and not shared
+        direct = self.direct_info()
+        active = [name for name, enabled in (('direct', direct['active']), ('lan', self.lan),
+                                             ('ngrok', self.tunnel)) if enabled]
+        hosted = bool(self.gateway and isinstance(self.gateway.native, Native)
+                      and self.gateway.native.has_hosted_tasks())
+        setup = bool(self.settings.get('setup') or auth or direct['configured'] or account or
+                     self.settings_error or auth_error or self.lan)
+        return {'desktop': desktop, 'shared':shared, 'sharingStarted':starting,
+                'hostedTasks':hosted, 'activeEntries':active,
+                'bridge': 'off' if not self.gateway else 'read' if self.gateway.read_only else 'write',
+                'edge': self.edge, 'url': url, 'qr': self.qr if url else '', 'setup': setup,
+                'locked': self.login_locks(), 'lanChoices': self.lan_choices, 'direct': direct,
+                'localPort': self.gateway.server_port if self.gateway else self.port,
+                'lan': {**self.lan.auth.view(), 'url':self.lan.url, 'qr':self.lan_qr,
+                        'port':self.lan.server_port, 'network':str(self.lan.interface.network),
+                        'address':str(self.lan.interface)} if self.lan else None,
+                'hasLogin': bool(auth), 'hasPassword':bool(auth), 'passwordError':auth_error,
+                'configError':self.settings_error, 'username': auth.get('username', '') if auth else '',
+                'hasNote': (self.state / '首次登录.txt').is_file(),
+                'domain': account.get('domain', ''), 'email': account.get('email', ''), 'configured': bool(account or self.settings_error)}
+
+    def dispatch(self, action, fields):
+        if not isinstance(fields, dict):
+            raise ActionError('设置格式无效')
+        if action == 'setup':
+            self.setup(fields)
+        elif action == 'shared_start':
+            paths = desktop_paths()
+            if fields or not paths or desktop_running(paths[0]):
+                raise ActionError('请先从托盘退出 Codex，再点共享启动。')
+            if self.shared_launcher is None or self.shared_launcher.poll() is not None:
+                # The helper lives as long as Desktop, even if RoamDeck is closed.
+                self.shared_launcher = subprocess.Popen(
+                    [sys.executable, '-I', '-B', str(Path(__file__).with_name('shared_desktop.py'))],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+        elif isinstance(action,str) and action.startswith('direct_'):
+            self.direct_action(action, fields)
+        elif action == 'configure':
+            self.configure(fields)
+        elif action == 'unlock_login':
+            self.unlock_login(fields)
+        elif action == 'lan_networks':
+            self.networks()
+        elif action == 'lan_start':
+            self.start_lan(fields.get('address'))
+        elif action == 'lan_stop':
+            self.stop_lan()
+        elif action in ('lan_allow', 'lan_remove'):
+            self.change_firewall(fields.get('address'), action == 'lan_allow')
+        elif action == 'start':
+            if type(fields.get('readOnly', False)) is not bool:
+                raise ActionError('模式无效')
+            self.start(fields.get('readOnly', False))
+        elif action == 'stop':
+            self.stop()
+        elif action == 'publish':
+            self.publish()
+        elif action == 'disconnect':
+            self.disconnect()
+        elif action == 'dashboard':
+            os.startfile('https://dashboard.ngrok.com/get-started/your-authtoken')
+        elif action == 'local_page' and self.gateway:
+            if not self.auth() or self.gateway.auth.config.get('mode') != 'password':
+                raise ActionError('请先设置本机访问密码')
+            os.startfile(f'http://127.0.0.1:{self.gateway.server_port}/')
+        elif action == 'bridge_note' and (self.state / '首次登录.txt').is_file():
+            os.startfile(str(self.state / '首次登录.txt'))
+        elif action != 'status':
+            raise ActionError('操作不可用')
+        return self.status()
+
+
+def main():
+    host = None
+    try:
+        for line in sys.stdin.buffer:
+            try:
+                if len(line) > 8192:
+                    raise ActionError('设置内容过长')
+                if host is None:
+                    host = Host(Path(os.environ['LOCALAPPDATA']) / 'NekoCodexMobile')
+                request = json.loads(line)
+                value = host.dispatch(request.get('action'), request.get('fields'))
+                reply = {'ok': True, 'value': value}
+            except ActionError as exc:
+                reply = {'ok': False, 'error': str(exc)}
+            except Exception:
+                reply = {'ok': False, 'error': '本机操作失败，请检查程序文件和当前用户的私有设置。'}
+            sys.stdout.buffer.write(json.dumps(reply).encode('ascii') + b'\n')
+            sys.stdout.buffer.flush()
+    finally:
+        if host:
+            host.stop()
+
+
+if __name__ == '__main__':
+    main()

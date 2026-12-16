@@ -1,0 +1,9 @@
+{
+  "name": "Owner only",
+  "decision": "allow",
+  "include": [
+    { "email": { "email": "owner@example.invalid" } }
+  ],
+  "exclude": [],
+  "require": []
+}

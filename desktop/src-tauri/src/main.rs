@@ -1,0 +1,132 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tauri::Manager;
+use windows::Win32::{
+    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+                    DWMWA_COLOR_NONE, DWMWA_TEXT_COLOR},
+    UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+    UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+};
+
+mod tray;
+
+struct Backend {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Backend {
+    fn start(root: &Path) -> Result<Self, String> {
+        let mut child = Command::new(root.join("runtime/python.exe"))
+            .args(["-I", "-B", "-u"])
+            .arg(root.join("bridge/desktop_host.py"))
+            .current_dir(root)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(|_| "无法启动运行环境，请重新安装或完整解压程序。")?;
+        let input = child.stdin.take().ok_or("启动通信失败")?;
+        let output = BufReader::new(child.stdout.take().ok_or("启动通信失败")?);
+        Ok(Self { child, input, output })
+    }
+
+    fn call(&mut self, action: &str, fields: Value) -> Result<Value, String> {
+        let request = json!({"action": action, "fields": fields});
+        serde_json::to_writer(&mut self.input, &request).map_err(|_| "本地服务已断开")?;
+        self.input.write_all(b"\n").and_then(|_| self.input.flush()).map_err(|_| "本地服务已断开")?;
+        let mut line = String::new();
+        self.output.read_line(&mut line).map_err(|_| "读取本地状态失败")?;
+        let reply: Value = serde_json::from_str(&line).map_err(|_| "本地服务未就绪，请重新打开应用。")?;
+        if reply["ok"] == true { Ok(reply["value"].clone()) }
+        else { Err(reply["error"].as_str().unwrap_or("操作未完成").to_owned()) }
+    }
+}
+
+type Host = Arc<Mutex<Option<Backend>>>;
+
+fn request(host: &Host, action: &str, fields: Value) -> Result<Value, String> {
+    let mut slot = host.lock().map_err(|_| "本地服务不可用")?;
+    if slot.is_none() {
+        let exe = std::env::current_exe().map_err(|_| "无法定位程序目录")?;
+        *slot = Some(Backend::start(exe.parent().ok_or("无法定位程序目录")?)?);
+    }
+    let backend = slot.as_mut().ok_or("本地服务不可用")?;
+    let result = backend.call(action, fields);
+    if backend.child.try_wait().ok().flatten().is_some() { *slot = None; }
+    result
+}
+
+#[tauri::command]
+async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, action: String, fields: Value) -> Result<Value, String> {
+    let url = window.url().map_err(|_| "窗口来源不可用")?;
+    let local = matches!((url.scheme(), url.host_str()), ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost")));
+    if window.label() != "main" || !local || !matches!(action.as_str(),
+        "status"|"setup"|"configure"|"start"|"stop"|"publish"|"disconnect"|"dashboard"|"shared_start"|
+        "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
+        "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_approval"|
+        "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry") {
+        return Err("操作不可用".into());
+    }
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || request(&host, &action, fields))
+        .await.map_err(|_| "本地操作未完成")?
+}
+
+fn style_frame(window: &tauri::WebviewWindow) -> windows::core::Result<bool> {
+    let Ok(hwnd) = window.hwnd() else { return Ok(false) };
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // Keep the user's accessibility palette. Only style this window.
+    unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize,
+            Some(std::ptr::addr_of_mut!(contrast).cast()), Default::default())?;
+    }
+    if contrast.dwFlags.contains(HCF_HIGHCONTRASTON) { return Ok(false) }
+    // COLORREF is 0x00BBGGRR. Match --bg and --muted in desk.css.
+    for (attr, color) in [
+        (DWMWA_CAPTION_COLOR, 0x221310u32),
+        (DWMWA_TEXT_COLOR, 0xd1b3a9),
+        (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+    ] {
+        unsafe {
+            DwmSetWindowAttribute(hwnd, attr, std::ptr::addr_of!(color).cast(),
+                                  std::mem::size_of_val(&color) as u32)?;
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn ready(window: tauri::WebviewWindow) -> bool {
+    // Older Windows builds keep their system caption if these attributes aren't supported.
+    let styled = style_frame(&window).unwrap_or(false);
+    // An isolated packaging test can construct the actual WebView without showing a window.
+    if std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() { let _ = window.show(); }
+    styled
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::restore(app)))
+        .manage(Arc::new(Mutex::new(None::<Backend>)))
+        .manage(tray::Closing::default())
+        .setup(|app| { tray::install(app)?; Ok(()) })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    tray::close(window.app_handle(), false);
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![control, ready])
+        .run(tauri::generate_context!()).expect("无法启动漫游终端 · RoamDeck");
+}
