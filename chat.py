@@ -12,6 +12,7 @@ from message_format import display_text, quiet_heartbeat
 from phone_files import MIMES, document_refs, trusted_image, uploaded_reference
 from interactions import desktop_reply
 from preview import DOCUMENTS
+from reports import PRIVATE_NAME
 
 
 class OutsideProject(KeyError):
@@ -120,7 +121,7 @@ def annotated_request(raw):
         return raw, []
 
 
-def present(item, notes=None):
+def present(item, notes=None, file_spans=None):
     """Return display text and attachment descriptors, without opening any file."""
     role = item.get('type', '')
     refs = []
@@ -131,12 +132,20 @@ def present(item, notes=None):
 
     def format_text(raw):
         raw = display_text(raw)
+        # Store positions in the final plain text, never URLs or computer paths.
+        spans = []
+        offset = 0
         def link(m):
+            nonlocal offset
             if m[1] is None:  # Inline code is literal, including Markdown examples.
                 return m[0]
-            label, target = m[1], (m[2] or m[3]).strip()
-            add(label or '附件', target)
-            return label or '附件'
+            label, target = m[1] or '附件', (m[2] or m[3]).strip()
+            if target:
+                start = offset + m.start()
+                spans.append([start,start+len(label),len(refs)])
+                add(label,target)
+            offset += len(label)-len(m[0])
+            return label
 
         def inline(m):
             add('内嵌附件', m[0])
@@ -161,8 +170,13 @@ def present(item, notes=None):
                             fields = dict(re.findall(r'(title|summary)="([^"\n]*)"',line))
                             line = (fields.get('summary') or fields.get('title') or '') + '\n' if line.rstrip().endswith('}') else ''
                     lines[index] = INLINE.sub(link, line)
+                offset += len(line)
             raw = ''.join(lines)
-        return DATA.sub(inline, raw)
+        result = DATA.sub(inline, raw)
+        if file_spans is not None and spans and raw == result:
+            base = sum(len(part)+1 for part in parts)
+            file_spans.extend([a+base,b+base,i] for a,b,i in spans)
+        return result
 
     parts = []
     if role == 'userMessage':
@@ -258,8 +272,8 @@ def page_view(source, *, read_only=False):
             if item['type'] == 'plan' and not read_only and item.get('text'):
                 rows.append({'id':item['id'], 'role':'plan', 'text':DATA.sub('〔附件〕',item['text']), 'files':[]})
                 continue
-            notes = []
-            text, refs = present(item, notes)
+            notes, spans = [], []
+            text, refs = present(item, notes, spans)
             if text or refs or notes:
                 rows.append({'id': item['id'], 'role': 'user' if item['type'] == 'userMessage' else 'codex',
                              'text': text, 'files': [name for name, _ in refs]})
@@ -267,6 +281,8 @@ def page_view(source, *, read_only=False):
                     rows[-1]['annotations'] = notes
                 if refs and not read_only:
                     rows[-1]['fileHints'] = [file_hint(raw) for _, raw in refs]
+                    if spans:
+                        rows[-1]['fileSpans'] = spans
         if counts:
             summary['text'] = ' · '.join(f'{label} {count} 次' for label,count in counts.items())
         if rows:
@@ -297,7 +313,6 @@ def page_view(source, *, read_only=False):
 
 
 LINKED_DOCUMENTS = {'.md','.markdown','.txt','.rst','.csv','.tsv','.html','.htm','.pdf','.docx','.pptx','.xlsx'}
-PRIVATE_NAME = re.compile(r'password|passwd|credentials?|secrets?|tokens?|private[ _-]?key|api[ _-]?key|id_(?:rsa|ed25519)|密码|口令|凭据|密钥|私钥', re.I)
 
 
 def linked_document(path, item, codex_home, project_roots):

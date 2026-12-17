@@ -25,13 +25,21 @@ class Demo:
                     'updatedAt':int(time.time()), 'cwd':str(directory)}
         (directory / '图标 预览 (小).png').write_bytes((ROOT / 'web/icon.png').read_bytes())
         (directory / '检查记录.txt').write_text('OK',encoding='utf-8')
+        (directory / '详情.html').write_text('<h2>复测结果</h2><p>全部通过</p>',encoding='utf-8')
+        (directory / '预览.html').write_text(
+            '<style>body{display:none}</style><script>throw Error("report script ran")</script>'
+            '<h1>测试报告</h1><nav><a href="#photo">跳到截图</a></nav><table><tr><td>结果</td></tr></table>'
+            '<figure id="photo"><a href="图标 预览 (小).png"><img src="图标 预览 (小).png" alt="对照图">'
+            '<svg viewBox="0 0 192 192"><circle cx="95" cy="96" r="40" stroke="#00ff00"/></svg></a></figure>'
+            '<a href="详情.html">详情</a>',encoding='utf-8')
         (directory / '报告.pdf').write_bytes(sample_pdf())
         self.history = []
         self.files, self.sent = [], []
         self.turn('再帮我核对一下手机端，重点看断线恢复和小屏显示。',
                   '## 手机端检查结果\n3 种屏幕宽度下，输入框和发送按钮都能完整显示。\n\n'
                   '| 项目 | 结果 |\n| --- | --- |\n| 断线恢复 | 没有重复发送 |\n| 横屏阅读 | 保留只读标识 |\n\n'
-                  '可以点开[应用图标](图标 预览 (小).png)、[报告](报告.pdf)或[检查记录](检查记录.txt)。')
+                  '可以点开[应用图标](图标 预览 (小).png)、[报告](报告.pdf)或[检查记录](检查记录.txt)。\n\n'
+                  '📎 报告 **[报告](预览.html)** 和 [主档](../outside.blend)')
 
     def turn(self, question, reply):
         now = int(time.time())
@@ -88,7 +96,7 @@ def run(address=None, port=0):
                     subprocess.run(['node',str(Path(__file__).with_suffix('.cjs'))],
                                    input=json.dumps(payload),text=True,check=True,timeout=75)
                     assert dropped == [True]
-                    assert len(demo.files) == 5
+                    assert len(demo.files) == 10
                     assert [text for _,text in demo.sent] == ['测试消息一','测试消息二']
                     assert all(uuid.UUID(op).version == 4 for op,_ in demo.sent)
                     if address:

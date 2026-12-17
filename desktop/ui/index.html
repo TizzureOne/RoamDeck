@@ -313,6 +313,48 @@
 
     <!-- 二级视图：设置与更多工具 -->
     <section id="viewSettings" class="view" hidden aria-label="设置与更多工具">
+      <div class="sub-card" id="updateCard" hidden>
+        <div class="sub-head">
+          <div>
+            <h3>应用更新 <span id="updateVersion"></span></h3>
+            <p id="updateStatus" class="muted-text" role="status"></p>
+          </div>
+          <div class="sub-head-actions">
+            <button id="updateCheck" class="small-btn" type="button">检查更新</button>
+            <button id="updateNext" class="primary small-btn" type="button" hidden>下载更新</button>
+          </div>
+        </div>
+        <progress id="updateProgress" aria-label="安装包下载进度" hidden></progress>
+        <p id="updateNotes" class="muted-text" hidden></p>
+        <p id="updateBlocker" class="caution-text" hidden></p>
+        <p id="updateError" class="error-text" role="alert"></p>
+        <details id="updateOptions">
+          <summary id="updateSummary">更新设置与代理</summary>
+          <form class="inline-form" id="updateForm">
+            <div class="form-row">
+              <label>更新连接方式
+                <select id="updateMode">
+                  <option value="system">跟随系统</option>
+                  <option value="direct">不使用代理</option>
+                  <option value="manual">手动 HTTP 代理</option>
+                </select>
+              </label>
+              <label id="updateAddress" hidden>代理地址和端口
+                <input id="updateProxy" autocomplete="off" maxlength="256" spellcheck="false" placeholder="127.0.0.1:7890">
+              </label>
+            </div>
+            <p class="muted-text">只用于检查和下载更新，不影响手机连接或 Codex。手动代理仅支持免密 HTTP 代理。</p>
+            <div class="form-row">
+              <label class="check-switch">
+                <input type="checkbox" id="updateAuto">
+                <span>启动时自动检查更新</span>
+              </label>
+              <button type="submit" class="small-btn">保存更新设置</button>
+            </div>
+            <p id="updateFormError" class="error-text" role="alert"></p>
+          </form>
+        </details>
+      </div>
       <div class="sub-card">
         <div class="sub-head">
           <div>
@@ -370,7 +412,7 @@
     <div class="foot-left">
       <button id="openToolsBtn" class="textbtn" type="button">更多工具</button>
       <span class="sep">·</span>
-      <span class="ver"><svg aria-hidden="true"><use href="#i-lock"/></svg>v0.24.0</span>
+      <button id="openUpdate" class="ver textbtn" type="button" title="应用更新与代理设置">v0.25.0</button>
     </div>
     <span id="feedback" role="status" aria-live="polite"></span>
   </footer>

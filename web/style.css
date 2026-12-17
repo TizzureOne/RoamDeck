@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.24.0") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.25.0") format("woff");
   font-display: swap;
 }
 :root {
@@ -560,6 +560,15 @@ button.copy[data-done=true] { color: var(--good) }
 .file.photo img { width: 100%; max-height: 17rem; object-fit: contain; border-radius: 8px; background: var(--soft) }
 .file.photo span { flex: 1; text-align: left; padding-left: .28rem }
 .file.photo small { padding-right: .28rem }
+.message .inline-ref:not(.photo) {
+  display: inline; margin: 0; padding: .2rem .05rem; border: 0; border-radius: 4px;
+  color: var(--accent); background: transparent; font-size: inherit; font-weight: 600;
+  white-space: normal; line-height: inherit;
+}
+.inline-ref:not(.photo) span { text-decoration: underline; text-underline-offset: .2em; text-decoration-thickness: 1px }
+.inline-ref:not(.photo) small { margin-left: .35rem; font-size: .74rem; font-weight: 500 }
+.inline-ref:not(.photo):active { background: var(--tint) }
+.message p:has(> .inline-ref:only-child) { line-height: 2 }
 .save-data { display: flex; gap: .6rem; align-items: center; justify-content: space-between; cursor: pointer; border-block: 1px solid var(--line); padding: .75rem .2rem; margin-top: .45rem; font-size: .94rem; color: var(--ink) }
 .save-data small { display: block; margin-top: .12rem; font-weight: 400; color: var(--muted); font-size: .8rem }
 .save-data input { flex: none; appearance: none; border-radius: 2rem; width: 2.8rem; height: 1.62rem; min-height: 0; padding: .18rem; border: none; background: var(--muted); cursor: pointer }
@@ -694,6 +703,30 @@ dialog:not(#viewer)::backdrop { background: #060b2299 }
 #documentBody .table-wrap { max-width: 100%; overscroll-behavior-x: contain }
 #documentBody .table-wrap td,#documentBody .table-wrap th { white-space: pre-wrap; min-width: 6rem; max-width: 22rem }
 #documentBody .table-wrap tr:nth-child(even) { background: var(--bg) }
+#documentBody.report { line-height: 1.7 }
+.report h1,.report h2 { font-size: 1.23rem; line-height: 1.5; text-align: left }
+.report h2 { font-size: 1.1rem }
+.report :is(p,h1,h2,h3,h4,ul,ol,pre,.table-wrap,figure,.report-nav) { margin: .72rem 0 }
+.report .report-section { padding-top: .6rem; margin-top: 1rem; border-top: 1px solid var(--line) }
+.report p { white-space: normal }
+.report pre { white-space: pre-wrap; background: var(--soft); padding: .6rem; border-radius: 8px }
+.report-nav { display: flex; flex-wrap: wrap; gap: .35rem }
+.report-jump { font-size: .86rem; min-height: 40px; padding: .32rem .66rem; border-radius: 10px; color: var(--accent); background: var(--tint); border-color: transparent }
+.report-link { min-height: 40px; padding: .4rem .62rem; margin: .25rem .25rem .25rem 0; text-align: left }
+.report figure { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--soft) }
+.report figcaption,.report-unavailable { display: block; font-size: .86rem; color: var(--muted); padding: .45rem .7rem }
+.report .file.report-photo {
+  width: 100%; max-width: 100%; margin: 0; padding: .6rem .72rem; border: 0;
+  justify-content: space-between; text-align: left; background: var(--tint);
+}
+.report figure .file.report-photo { border-radius: 0 }
+.report .file.report-photo.photo { display: block; padding: 0; overflow: hidden }
+.report .file.report-photo.photo img { display: block; width: 100%; height: auto; max-height: none; border-radius: 0 }
+.report .report-photo.photo > :is(span:not(.report-frame),small) { display: none }
+.report-frame { display: block; position: relative; margin-inline: auto; padding: 0 !important }
+.report-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#pictureFrame { width: fit-content; max-width: 100% }
+#pictureFrame #previewImage { width: auto; max-width: 100% }
 .doc-foot { border-top: 1px solid var(--line); flex-wrap: wrap; gap: .22rem; padding: .4rem .5rem }
 #documentPages button { font-size: 1.6rem }
 #documentPages span { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums }

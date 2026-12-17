@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from approvals import ApprovalBridge, ApprovalOffline
 from chat import Conflict, MissingAttachment, OutsideProject, Receipts, annotated_request, attachment, page_view
 from preview import RestrictedDocument, Unavailable, preview
+from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
 from native import Native, NativeError, NativeReader, NotSent, input_parts
 from sidebar import creation_projects, label, lifecycle, sidebar, work_status
@@ -131,8 +132,11 @@ def attention(app, thread, state, approvals):
         return 'question'
     if hint:
         return 'computer'
-    if any(app.receipts.get(sid, action_key(sid, card['fingerprint'])) == 'missing'
-           for card in desktop_cards(app.codex_home, thread)):
+    for card in desktop_cards(app.codex_home, thread):
+        if app.receipts.get(sid, action_key(sid, card['fingerprint'])) != 'missing':
+            continue
+        if hasattr(app.native, 'steer_source') and app.native.steer_source(sid, card['turn']) == 'shared':
+            return 'question'
         return 'desktop'
     return None
 
@@ -698,9 +702,15 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(UUID, turn) or not re.fullmatch(r'[\w.-]{1,200}', item):
                 raise ValueError('附件编号无效')
             index = int(param('index') or '-1')
-            if 'preview' in query:
-                if (param('preview') != '1' or set(query)-{'turn','item','index','preview','page','sheet'}
-                        or any(len(values) != 1 for values in query.values())):
+            if any(len(values) != 1 for values in query.values()):
+                raise ValueError
+            extra = set(query)-{'turn','item','index'}
+            if 'preview' in query or 'resource' in query:
+                resources = param('resource').split('~') if 'resource' in query else []
+                if (len(resources)>4 or any(not REPORT_KEY.fullmatch(key) for key in resources)
+                        or ('image' in query and (param('image')!='1' or extra != {'image','resource'}))
+                        or ('image' not in query and (param('preview') != '1'
+                            or extra-{'preview','page','sheet','resource'}))):
                     raise ValueError
                 authorize()
                 linked = False
@@ -709,7 +719,9 @@ class Handler(BaseHTTPRequestHandler):
                     _, kind, source = attachment(thread,original,index,app.codex_home,upload_root(),
                                                  preview_roots=lambda:preview_project_roots(app))
                     linked = kind == 'preview-only'
-                    view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'), linked=linked)
+                    view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'),
+                                   linked=linked, resources=resources, image='image' in query,
+                                   allow_files=original.get('type')=='agentMessage')
                 except (OutsideProject, RestrictedDocument):
                     return self.reply(404, {'error':'此文件不在可预览范围内，请在电脑上打开。'})
                 except MissingAttachment:
@@ -720,16 +732,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(403, {'error':'电脑无法读取该文件，请检查文件权限。'})
                 except Unavailable as exc:
                     reason = str(exc)
-                    if linked:
+                    if linked or resources:
                         reason = reason.replace('请下载原件查看','请在电脑上查看')
-                    return self.reply(422, {'error':reason,'previewOnly':linked})
+                    return self.reply(422, {'error':reason,'previewOnly':bool(linked or resources)})
                 authorize()
+                if view['kind'] == 'image':
+                    return self.reply(200,view['image'],view['mime'])
                 if view['kind'] == 'pdf':
                     return self.reply(200,view['image'],'image/png',pages=view['pages'],preview_only=linked)
-                if linked:
+                if linked or resources:
                     view['previewOnly'] = True
                 return self.reply(200,view)
-            descriptor = attachment(thread, app.native.item(sid, turn, item), index, app.codex_home, upload_root())
+            if extra not in (set(),{'image'},{'check'}):
+                raise ValueError
+            try:
+                descriptor = attachment(thread, app.native.item(sid, turn, item), index, app.codex_home, upload_root())
+            except OutsideProject:
+                return self.reply(404,{'error':'文件在当前项目之外，无法从手机下载。请在电脑上打开。'})
+            except MissingAttachment:
+                return self.reply(404,{'error':'电脑上找不到原文件，可能已移动或删除。'})
+            if 'check' in query:
+                if param('check') != '1' or descriptor[1] == 'external':
+                    raise ValueError
+                authorize()
+                return self.reply(200,{'available':True})
             if 'image' in query:
                 if descriptor[1] not in phone_files.MIMES.values() or param('image') != '1':
                     raise KeyError

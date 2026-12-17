@@ -70,12 +70,18 @@ async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, ac
         "status"|"setup"|"configure"|"start"|"stop"|"publish"|"disconnect"|"dashboard"|"shared_start"|
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
         "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_approval"|
-        "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry") {
+        "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry"|
+        "update_check"|"update_download"|"update_configure"|"update_install") {
         return Err("操作不可用".into());
     }
     let host = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || request(&host, &action, fields))
-        .await.map_err(|_| "本地操作未完成")?
+    let installing = action == "update_install";
+    let value = tauri::async_runtime::spawn_blocking(move || request(&host, &action, fields))
+        .await.map_err(|_| "本地操作未完成")??;
+    if installing && value["update"]["state"] == "installing" {
+        window.app_handle().exit(0);
+    }
+    Ok(value)
 }
 
 fn style_frame(window: &tauri::WebviewWindow) -> windows::core::Result<bool> {

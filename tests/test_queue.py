@@ -73,6 +73,27 @@ class NativeTests(unittest.TestCase):
             self.assertFalse(row['editable'])
             self.assertNotIn('secret',repr(row))
 
+    def test_normalized_queue_images_keep_prompt_without_sending_pixels_to_browser(self):
+        image={'type':'image','url':'data:image/png;base64,iVBORw0KGgo=','detail':None}
+        entry=queue_entry({**self.row,'input':[*self.row['input'],image,image,image]})
+        self.assertTrue(entry['editable'])
+        self.assertEqual((entry['attachments'],entry['text']),(3,'原内容'))
+        self.assertNotIn('base64',str(entry))
+        for url in ('https://example.org/example.png','data:text/html;base64,Zm9v'):
+            other=queue_entry({**self.row,'input':[*self.row['input'],dict(image,url=url)]})
+            self.assertFalse(other['editable'])
+
+    def test_shared_desktop_receives_queue_directly_and_no_retry_on_lost_receipt(self):
+        self.native.desktop_shared=lambda:True
+        with patch.object(self.native,'shared_available',return_value=True), \
+             patch.object(self.native.shared,'_call',side_effect=[{'queuedSubmission':self.row},NativeError('lost')]) as shared, \
+             patch.object(self.native,'_call') as private:
+            self.native.enqueue('idle','client-id','原内容')
+            with self.assertRaises(NativeError):
+                self.native.enqueue('idle','another','下一条')
+            self.assertEqual(shared.call_count,2)
+            private.assert_not_called()
+
     def test_guide_partial_failure_never_steers_twice(self):
         page = {'data':[self.row]}
         for outcome in [[page,{'deleted':False}], [page,NativeError('lost')], [{'data':[queued('edited')]}]]:

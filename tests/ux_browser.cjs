@@ -562,6 +562,14 @@ async function desktop(t,overrides={},width=740,height=680) {
       const {action,fields}=request;
       window.actions.push(action);
       if (action==="status" && state.unavailable) throw Error("本地服务已断开");
+      if (action==="update_configure") Object.assign(state.update,fields);
+      if (action==="update_check") Object.assign(state.update,{state:"available",version:"1.2.3",
+        total:2048,notes:"更新说明 <img src=x>，仅作为文字显示。"});
+      if (action==="update_download") Object.assign(state.update,{state:"downloading",received:1024});
+      if (action==="update_install") {
+        if (fields.version!==state.update.version || state.update.blocker) throw Error("未确认版本");
+        state.update.state="installing";
+      }
       if (action==="shared_start") Object.assign(state,state.pauseLaunch?{sharingStarted:true}:{desktop:"running",shared:true});
       if (action==="direct_configure") {
         if (!fields.token || fields.terms!==state.direct.terms) throw Error("需要同意条款并提供令牌");
@@ -627,6 +635,43 @@ const activeDirect={...configuredDirect,active:true,online:true,url:"https://rd.
   message:"HTTPS 直连已开启",qr:"/icon.png",updated:1781200000,lastSeen:1781200000};
 const changeDesktop=(page,fields)=>page.evaluate(fields=>{Object.assign(window.fixture,fields);return poll();},fields);
 const actions=page=>page.evaluate(()=>window.actions.filter(a=>a!=="status"));
+
+const idleUpdate={state:"idle",current:"1.2.2",mode:"system",proxy:"",auto:false,version:"",
+  notes:"",error:"",blocker:"",checked:0,total:0,received:0};
+test("desktop update checks with a dedicated proxy and defers install until idle",async t=>{
+  const page=await desktop(t,{update:idleUpdate},510,555);
+  await page.locator("#openUpdate").click();
+  await page.locator("#updateSummary").click();
+  await page.locator("#updateMode").selectOption("manual");
+  await page.locator("#updateProxy").fill("127.0.0.1:7890");
+  await changeDesktop(page,{});
+  assert.equal(await page.locator("#updateProxy").inputValue(),"127.0.0.1:7890");
+  await page.locator("#updateCheck").click();
+  await page.locator("#updateStatus").filter({hasText:"v1.2.3"}).waitFor();
+  assert.equal(await page.locator("#updateNotes img").count(),0);
+  assert.deepEqual(await actions(page),["update_configure","update_check"]);
+  assert.equal(await page.evaluate(()=>window.fixture.update.proxy),"127.0.0.1:7890");
+  const next=page.locator("#updateNext");
+  await next.click();
+  await page.locator("#updateStatus").filter({hasText:"50%"}).waitFor();
+  const ready={...idleUpdate,state:"ready",version:"1.2.3",blocker:"请退出共享后台"};
+  await changeDesktop(page,{update:ready});
+  assert.ok(await next.isDisabled());
+  assert.ok(await page.locator("#updateBlocker").isVisible());
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  await changeDesktop(page,{update:{...ready,blocker:""}});
+  await next.click();
+  await page.locator("#updateStatus").filter({hasText:"正在打开"}).waitFor();
+  assert.deepEqual(await actions(page),["update_configure","update_check","update_download","update_install"]);
+});
+
+test("desktop update check on launch is opt-in, never an automatic install",async t=>{
+  const page=await desktop(t,{update:{...idleUpdate,auto:true}});
+  await page.waitForFunction(()=>window.actions.includes("update_check"));
+  await changeDesktop(page,{});
+  assert.deepEqual(await actions(page),["update_check"]);
+  assert.match(await page.locator("#openUpdate").innerText(),/有新版/);
+});
 
 test("direct HTTPS device approvals are opt-in, revocable, and unavailable to read-only browsers",async t=>{
   const d={...activeDirect,devices:[

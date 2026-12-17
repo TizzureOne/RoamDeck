@@ -709,6 +709,64 @@ function renderDesktopView(s) {
   el("desktopSharedBtn").disabled = locked;
 }
 
+let checkedOnLaunch = false;
+let savedUpdateKey = "";
+function renderUpdate(u) {
+  el("updateCard").hidden = !u;
+  if (!u) return;
+  const downloading = u.state === "downloading";
+  const ready = u.state === "ready";
+  const checking = u.state === "checking";
+  const locked = !!busy || unavailable || u.state === "installing" || checking || downloading;
+  const percent = Math.floor(100 * u.received / (u.total || 1));
+  const version = "v" + u.version;
+  const messages = {
+    idle: u.checked ? "上次检查于 " + formatDate(u.checked) : "从 GitHub 获取正式版，安装前会校验签名和文件。",
+    checking: "正在检查更新…",
+    current: "已是最新版本 · " + formatRelative(u.checked) + "检查",
+    available: "发现 " + version + " · " + (u.total / 1048576).toFixed(1) + " MB",
+    downloading: "正在下载 " + version + " · " + percent + "%",
+    ready: version + " 已校验，退出应用后将打开安装向导。",
+    installing: "正在打开安装向导…",
+  };
+  write("openUpdate", u.version ? (ready ? "待安装 " : "有新版 ") + version : "v" + u.current);
+  el("openUpdate").toggleAttribute("data-new", !!u.version);
+  write("updateVersion", "当前 v" + u.current);
+  write("updateStatus", messages[u.state] || "");
+  write("updateNotes", u.notes);
+  el("updateNotes").hidden = !u.notes;
+  write("updateBlocker", u.blocker);
+  el("updateBlocker").hidden = !ready || !u.blocker;
+  write("updateError", u.error);
+  el("updateProgress").hidden = !downloading;
+  el("updateProgress").max = u.total || 1;
+  el("updateProgress").value = u.received;
+  el("updateCheck").disabled = locked;
+  write("updateCheck", checking ? "检查中…" : "检查更新");
+  el("updateNext").hidden = !ready && u.state !== "available";
+  el("updateNext").disabled = locked || (ready && !!u.blocker);
+  write("updateNext", ready ? "退出并安装" : "下载更新");
+  const key = JSON.stringify([u.mode, u.proxy, u.auto]);
+  if (savedUpdateKey !== key) {
+    savedUpdateKey = key;
+    el("updateMode").value = u.mode;
+    el("updateProxy").value = u.proxy;
+    el("updateAuto").checked = u.auto;
+    el("updateAddress").hidden = u.mode !== "manual";
+    write("updateSummary", "更新设置与代理 · " + el("updateMode").selectedOptions[0].textContent);
+  }
+  for (const input of el("updateForm").querySelectorAll("button,input,select")) input.disabled = locked;
+}
+
+async function saveUpdate() {
+  const mode = el("updateMode").value;
+  const proxy = mode === "manual" ? el("updateProxy").value.trim() : "";
+  const auto = el("updateAuto").checked;
+  write("updateFormError", "");
+  if (savedUpdateKey === JSON.stringify([mode, proxy, auto])) return true;
+  return act("update_configure", {mode, proxy, auto});
+}
+
 function renderSettingsView(s) {
   const locked = !!busy || unavailable;
   const running = s.bridge !== "off";
@@ -838,6 +896,7 @@ function render(s) {
   }
 
   renderHero(s);
+  renderUpdate(s.update);
   renderHomeRows(s);
   if (currentView === "devices") renderDevicesView(s);
   if (currentView === "channels") renderChannelsView(s);
@@ -868,7 +927,11 @@ async function act(action, fields = {}) {
       try { render(await request("status")); }
       catch (statusErr) { statusFailed(statusErr); return false; }
     }
-    if (currentView === "channels" && editDirectOpen) write("directFormError", msg);
+    if (action === "update_configure") {
+      el("updateOptions").open = true;
+      write("updateFormError", msg);
+    }
+    else if (currentView === "channels" && editDirectOpen) write("directFormError", msg);
     else if (currentView === "channels" && editNgrokOpen) write("ngrokError", msg);
     else if (currentView === "settings" && action === "setup") write("pwdFormError", msg);
     else if (el("pairDialog").open) write("pairMsg", msg);
@@ -940,7 +1003,7 @@ function planPoll() {
   clearTimeout(timer);
   const fast =
     state &&
-    (state.sharingStarted ||
+    (["checking","downloading"].includes(state.update?.state) || state.sharingStarted ||
       prep?.phase === "starting_codex" ||
       prep?.phase === "starting_direct" ||
       ["connecting", "reconnecting"].includes(state.edge) ||
@@ -959,6 +1022,13 @@ async function poll() {
     const fresh = await request("status");
     if (ticket !== revision || busy) return;
     render(fresh);
+    if (!checkedOnLaunch) {
+      checkedOnLaunch = true;
+      const u = fresh.update;
+      if (u?.auto && u.state !== "ready" && Date.now() / 1000 - u.checked >= 86400) {
+        await act("update_check");
+      }
+    }
 
     // 处理外出准备组合流程的推进与超时保护（仅本次点击触发）
     if (prep && prep.phase === "starting_codex") {
@@ -1019,6 +1089,23 @@ el("backBtn").onclick = () => {
 };
 el("openSettings").onclick = () => showView("settings");
 el("openToolsBtn").onclick = () => showView("settings");
+el("openUpdate").onclick = () => showView("settings");
+el("updateMode").onchange = () => {
+  el("updateAddress").hidden = el("updateMode").value !== "manual";
+  write("updateFormError", "");
+};
+el("updateForm").onsubmit = async event => {
+  event.preventDefault();
+  if (await saveUpdate()) feedback("更新设置已保存。");
+};
+el("updateCheck").onclick = async () => {
+  if (await saveUpdate()) await act("update_check");
+};
+el("updateNext").onclick = async () => {
+  const u = state.update;
+  if (u.state === "ready") await act("update_install", {version:u.version});
+  else if (u.state === "available" && await saveUpdate()) await act("update_download");
+};
 el("openChannels").onclick = async () => {
   showView("channels");
   if (state && !state.lan) await act("lan_networks");

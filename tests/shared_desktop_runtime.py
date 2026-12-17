@@ -25,7 +25,8 @@ class Approval(QuestionStub):
 
 class AsyncQuestion(QuestionStub):
     def first_call(self):
-        return ASYNC, {'questions':[{'title':'用哪种配色？','options':['海蓝','松绿']}]}
+        return ASYNC, {'questions':[{'title':'用哪种配色？','options':['海蓝','松绿']},
+                                    {'title':'选哪种材质？','options':['棉','麻']}]}
 
     def hold(self, number):
         if number == 2:
@@ -109,7 +110,8 @@ def actions(mode, package=None):
             if mode == 'shared-steer':
                 assert messages == ['ROAM-INITIAL','ROAM-STEER','ROAM-QUEUE'], messages
             elif mode == 'async':
-                assert desktop_reply(messages[-1]) == [('call_rd_sample','0','用哪种配色？','松绿')]
+                assert desktop_reply(messages[-1]) == [('call_rd_sample','0','用哪种配色？','松绿'),
+                                                       ('call_rd_sample','1','选哪种材质？','丝绸')]
                 assert not desktop_cards(Path(os.environ['CODEX_HOME']),phone.thread(sid),turn)
             elif mode == 'cancel':
                 assert len(calls)==1

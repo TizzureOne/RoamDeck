@@ -766,9 +766,22 @@ class Native(NativeReader):
         raise KeyError('附件消息已不可用')
 
     def enqueue(self, thread_id, operation_id, text):
-        result = self._call('thread/queue/add', {
-            'threadId': thread_id, 'clientUserMessageId': operation_id,
-            'input': input_parts(text),
-        })
+        parts = input_parts(text)
+        with self.lock:
+            # The queue is shared on disk, but only the receiving server wakes
+            # its idle threads. Pick once before writing, never replay on error.
+            client = self
+            if thread_id not in self.live and self.desktop_shared() and self.shared_available():
+                # The shared pipe has an 8 MiB frame limit. A queue receipt can
+                # include all images as base64. Keep large uploads on stdio.
+                try:
+                    size = sum(Path(p['path']).stat().st_size for p in parts if p['type']=='localImage')
+                except OSError:
+                    raise NotSent('附件已失效，请重新选择。') from None
+                if size <= 5*1024*1024:
+                    client = self.shared
+            result = client._call('thread/queue/add', {
+                'threadId': thread_id, 'clientUserMessageId': operation_id, 'input': parts,
+            })
         if result['queuedSubmission'].get('clientUserMessageId') != operation_id:
             raise NativeError('尚未确认提交回执')

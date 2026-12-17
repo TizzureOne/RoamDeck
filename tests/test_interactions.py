@@ -16,6 +16,7 @@ from interactions import (ASYNC, COMMAND, END_REPLY, QUESTION, REPLY, Inbox, ans
                           desktop_approval, desktop_cards, desktop_message, desktop_reply, questions)
 from mobile import attention
 from native import Native, NotSent
+from sidebar import lifecycle, work_status
 
 
 def packet(tid, method=QUESTION, **fields):
@@ -284,9 +285,9 @@ class DesktopTests(unittest.TestCase):
                 worker.join(2)
                 native.close()
 
-    def ask(self):
+    def ask(self,call='call_a'):
         args={'questions':[{'title':'处理方式','options':['A','B']},{'title':'补充说明'}]}
-        self.add('response_item',type='function_call',name=ASYNC,call_id='call_a',
+        self.add('response_item',type='function_call',name=ASYNC,call_id=call,
                  arguments=json.dumps(args),status='completed')
 
     def reply(self):
@@ -294,6 +295,61 @@ class DesktopTests(unittest.TestCase):
                       'question':'处理方式','answer':'B'}])+'\n'+END_REPLY
         self.add('response_item',type='message',role='user',content=[{'type':'input_text','text':raw}])
         return raw
+
+    def test_desktop_questions_survive_large_tool_output_and_clear_on_reply(self):
+        self.row['updatedAt']=int(time.time())
+        self.add('event_msg',type='task_started',turn_id='current')
+        with self.log.open('ab') as out:
+            out.write(b'{"type":"response_item","payload":{"type":"function_call_output","output":"')
+            for _ in range(17):
+                out.write(b'x'*(1024*1024))
+            out.write(b'"}}\n')
+        self.ask()
+        cards=desktop_cards(self.home,self.row,'current',include_call=True)
+        self.assertEqual([len(c['questions']) for c in cards],[2])
+        self.assertEqual(work_status(self.home,self.row),{'workState':'inProgress'})
+        self.assertEqual(lifecycle(self.home,self.row,extended=True)['turn'],'current')
+        app=Mock(codex_home=self.home)
+        app.native.requests.return_value=[]
+        app.native.waiting_flags.return_value=[]
+        app.phone_questions.cards.return_value=[]
+        app.receipts.get.return_value='missing'
+        app.native.steer_source.return_value=None
+        self.assertEqual(attention(app,self.row,'inProgress',False),'desktop')
+        app.native.steer_source.return_value='shared'
+        self.assertEqual(attention(app,self.row,'inProgress',False),'question')
+        app.native.steer_source.assert_called_with(self.tid,'current')
+        answer=desktop_message(cards[0],{'0':'B','1':'补充'})
+        self.add('response_item',type='message',role='user',content=[{'type':'input_text','text':answer}])
+        self.assertFalse(desktop_cards(self.home,self.row))
+        self.assertIsNone(attention(app,self.row,'inProgress',False))
+        self.add('event_msg',type='task_complete',turn_id='current')
+        self.assertEqual(work_status(self.home,self.row),{'workState':'completed'})
+
+    def test_desktop_prompt_index_handles_partial_append_abort_and_rewrite(self):
+        card,=desktop_cards(self.home,self.row,'live')
+        with self.log.open('ab') as out:
+            out.write(b'{"type":"event_msg","payload":{"type":"turn_aborted"')
+        self.assertFalse(desktop_cards(self.home,self.row))
+        with self.log.open('ab') as out:
+            out.write(b',"turn_id":"live"}}\n')
+        self.assertFalse(desktop_cards(self.home,self.row))
+        self.log.write_bytes(b'')
+        self.add('event_msg',type='task_started',turn_id='new')
+        self.add('response_item',type='function_call_output',output='x'*300000)
+        self.ask()
+        self.assertFalse(desktop_cards(self.home,self.row,'live'))
+        replacement,=desktop_cards(self.home,self.row,'new')
+        self.assertNotEqual(replacement['fingerprint'],card['fingerprint'])
+
+    def test_answered_desktop_groups_do_not_consume_pending_limit(self):
+        for i in range(13):
+            if i:
+                self.ask('call_'+str(i))
+            card,=desktop_cards(self.home,self.row,'live',include_call=True)
+            answer=desktop_message(card,{'0':'A','1':'已答'})
+            self.add('response_item',type='message',role='user',content=[{'type':'input_text','text':answer}])
+        self.assertFalse(desktop_cards(self.home,self.row))
 
     def test_only_same_account_turn_and_unanswered_desktop_questions(self):
         card,=desktop_cards(self.home,self.row,'live')

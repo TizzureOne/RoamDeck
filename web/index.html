@@ -9,8 +9,8 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.24.0">
-  <script src="/app.js?v=0.24.0" defer></script>
+  <link rel="stylesheet" href="/style.css?v=0.25.0">
+  <script src="/app.js?v=0.25.0" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -313,6 +313,7 @@
   </dialog>
   <dialog id="documentViewer" aria-labelledby="documentName">
     <div class="doc-head">
+      <button id="documentBack" type="button" class="plain circle" aria-label="返回上级报告" hidden>←</button>
       <span id="documentType"></span>
       <h2 id="documentName"></h2>
       <button id="documentClose" type="button" class="plain circle" aria-label="关闭文档预览" autofocus>×</button>
@@ -342,7 +343,7 @@
       <button type="button" id="closeViewer" class="plain circle" aria-label="关闭图片预览">×</button>
     </div>
     <p id="previewState" role="status"></p>
-    <img id="previewImage" alt="" hidden>
+    <div class="report-frame" id="pictureFrame"><img id="previewImage" alt="" hidden></div>
     <a id="openImage" target="_blank" rel="noopener noreferrer">新窗口查看原图 ↗</a>
   </dialog>
 </body>

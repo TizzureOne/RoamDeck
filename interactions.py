@@ -6,6 +6,7 @@ received a server request may send a result to it.
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import threading
@@ -13,7 +14,7 @@ import time
 from datetime import datetime
 from functools import lru_cache
 
-from sidebar import lifecycle, session_log
+from sidebar import lifecycle, session_log, turn_snapshot
 
 
 QUESTION = 'item/tool/requestUserInput'
@@ -153,33 +154,25 @@ def desktop_reply(raw):
         return []
 
 
-def _scan(stream, size):
-    # Cap each pass and discard an incomplete first record. Ignore unrelated
-    # inputs, tool results, large attachments and reasoning.
-    start = max(0, size - 16 * 1024 * 1024)
-    stream.seek(start)
-    if start:
-        stream.readline(16 * 1024 * 1024)
-    turn, pending = None, {}
-    while stream.tell() < size:
-        line = stream.readline(min(size - stream.tell(), 256 * 1024))
+def _scan(stream, size, snapshot):
+    event, offsets = snapshot
+    turn = event.get('turn')
+    if not turn or event.get('state') != 'inProgress' or not size:
+        return None, {}
+    stream.seek(size-1)
+    if stream.read(1) != b'\n':
+        return None, {}
+    pending = {}
+    for offset in offsets:
+        stream.seek(offset)
+        line = stream.readline(min(size-offset, 262144))
         if not line.endswith(b'\n'):
-            if stream.tell() == size:
-                return None, {}
-            while not line.endswith(b'\n') and stream.tell() < size:
-                line = stream.readline(min(size - stream.tell(), 256 * 1024))
-            continue
-        if not any(word in line for word in (b'task_started', b'task_complete', b'turn_aborted',
-                                              b'request_user_input_async', b'send_user_message_question_reply')):
-            continue
+            return None, {}
         try:
             event = json.loads(line)
             data = event.get('payload') or {}
             kind = data.get('type')
-            if event.get('type') == 'event_msg' and kind in ('task_started', 'task_complete', 'turn_aborted'):
-                turn = data.get('turn_id') if kind == 'task_started' else None
-                pending.clear()
-            if not turn or event.get('type') != 'response_item':
+            if event.get('type') != 'response_item':
                 continue
             if kind == 'function_call' and data.get('name') == ASYNC and data.get('status') in (None, 'completed'):
                 call = _text(data.get('call_id'), 200)
@@ -193,15 +186,17 @@ def _scan(stream, size):
                     for call, key, title, _ in desktop_reply(part.get('text')):
                         if call in pending:
                             pending[call] = [q for q in pending[call] if (q['key'], q['title']) != (key, title)]
+                            if not pending[call]:
+                                del pending[call]
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             continue
     return turn, pending
 
 
-@lru_cache(maxsize=24)
-def _desktop_cards(path, tid, size, modified):
+def _desktop_cards(path, tid):
     with path.open('rb') as stream:
-        turn, pending = _scan(stream, size)
+        stat = os.fstat(stream.fileno())
+        turn, pending = _scan(stream, stat.st_size, turn_snapshot(path, stream, stat))
     return [{'kind': 'desktop', 'turn': turn, 'questions': items, 'call': call,
              'fingerprint': fingerprint('desktop', tid, turn, call, items)}
             for call, items in pending.items() if items]
@@ -211,8 +206,7 @@ def desktop_cards(home, row, turn=None, *, include_call=False):
     try:
         path = session_log(home, row)
         if path:
-            stat = path.stat()
-            cards = _desktop_cards(path, row['id'], stat.st_size, stat.st_mtime_ns)
+            cards = _desktop_cards(path, row['id'])
             return [{k:v for k,v in c.items() if include_call or k != 'call'}
                     for c in cards if turn is None or c['turn'] == turn]
     except (OSError, RuntimeError, ValueError, TypeError):

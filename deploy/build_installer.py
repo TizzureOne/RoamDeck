@@ -12,7 +12,7 @@ PAYLOAD = WORK / 'payload' / f'RoamDeck-v{VERSION}-win-x64'
 COMPILER = WORK / 'compiler' / 'ISCC.exe'
 
 
-def check_payload(path, *, installed=False):
+def check_payload(path, *, installed=False, retained=None):
     """Never include settings, local caches, or other unlisted files."""
     manifest = path/'SHA256SUMS.txt'
     allowed = {manifest}
@@ -28,6 +28,8 @@ def check_payload(path, *, installed=False):
             raise ValueError(f'Unexpected link: {item}')
         if item.is_file() and item not in allowed:
             if installed and item.parent==path and item.name in ('unins000.exe','unins000.dat'):
+                continue
+            if installed and retained and retained.get(item.relative_to(path)) == sha256(item.read_bytes()).hexdigest():
                 continue
             raise ValueError(f'Unexpected file: {item}')
     return sha256(manifest.read_bytes()).hexdigest()

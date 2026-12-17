@@ -9,11 +9,13 @@
 #define WebViewClient "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 #ifdef TestRoot
   #define AppKey "RoamDeck.InstallTest"
+  #define RunningMutex "local.neko.relay.validation-sim"
   #define Destination TestRoot + "\安装目录"
   #define DesktopLinks TestRoot + "\桌面"
   #define MenuLinks TestRoot + "\开始菜单"
 #else
   #define AppKey "RoamDeck.Desktop"
+  #define RunningMutex "local.neko.relay-sim"
   #define Destination "{localappdata}\Programs\RoamDeck"
   #define DesktopLinks "{userdesktop}"
   #define MenuLinks "{userprograms}"
@@ -48,11 +50,7 @@ Compression=lzma2
 SolidCompression=yes
 UninstallDisplayName={#Product}
 UninstallDisplayIcon={app}\RoamDeck.exe
-#ifdef TestRoot
-AppMutex=local.neko.relay.validation-sim
-#else
-AppMutex=local.neko.relay-sim
-#endif
+AppMutex={#RunningMutex}
 SetupMutex={#AppKey}.Installer
 CloseApplications=no
 RestartApplications=no
@@ -86,6 +84,19 @@ Name: "{#DesktopLinks}\{#Product}"; Filename: "{app}\RoamDeck.exe"; WorkingDir: 
 Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"; Description: "打开漫游终端"; Flags: postinstall nowait skipifsilent
 
 [Code]
+{ During in-app handoff the verified installer may start before Tauri exits.
+  Keep both AppMutex and the independent running-process check in force. }
+function InitializeSetup: Boolean;
+var I: Integer;
+begin
+  Result := True;
+  if ExpandConstant('{param:ROAMDECKUPDATE|0}') <> '1' then Exit;
+  for I := 1 to 100 do begin
+    if not CheckForMutexes('{#RunningMutex}') then Exit;
+    Sleep(100);
+  end;
+end;
+
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
   MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin

@@ -254,6 +254,74 @@ class GatewayTests(unittest.TestCase):
             with patch.object(self.fixture,'message',{'type':'agentMessage','text':f'[link]({path})'}):
                 self.assertEqual(phone.request(url)[0],expected)
 
+    def test_links_keep_exact_positions_without_exposing_targets(self):
+        msg={'type':'agentMessage','id':'item_1','text':
+             '📎 报告 **[报告](<folder/same name.html>)** 和 [报告](other.md)\n'
+             '![对照](preview.png)\n`[示例](demo.md)`'}
+        source={'data':[{'id':TURN,'status':'completed','items':[msg]}]}
+        row=page_view(source)['turns'][0]['messages'][0]
+        self.assertEqual([row['text'][a:b] for a,b,_ in row['fileSpans']],row['files'])
+        self.assertEqual(row['fileSpans'][0],[7,9,0])
+        self.assertNotIn('same name',str(row))
+        self.assertNotIn('fileSpans',page_view(source,read_only=True)['turns'][0]['messages'][0])
+
+    def test_report_images_and_nested_links_are_bound_to_parent_and_cannot_escape(self):
+        phone=self.phone()
+        base=self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        doc=self.root/'report-test.html'
+        sub=self.root/'details-test.html'
+        image=self.root/'sample-test.png'
+        pixels=b'\x89PNG\r\n\x1a\nfixture'
+        image.write_bytes(pixels)
+        doc.write_text('<head><style>evil</style></head><h1>报告</h1><a href="#part">目录</a>'
+                       '<img src="sample-test.png" onerror="evil()"><a href="details-test.html#part">详情</a>'
+                       '<script>evil()</script><img src="https://example.org/evil.png"><iframe src="evil"></iframe>'
+                       '<a href="../private.html">1</a><img src="%2e%2e/out.png"><a href="secrets.json">2</a>'
+                       '<a href="file:///C:/secret.txt">3</a><a href="javascript:evil()">4</a>'
+                       '<a href="auth.json">5</a><a href="config.json">6</a>',encoding='utf8')
+        sub.write_text('<p id="part">详情页</p><img src="sample-test.png">',encoding='utf8')
+        msg={'type':'agentMessage','text':'[报告](report-test.html)'}
+        with patch.object(self.fixture,'message',msg):
+            status,data,_=phone.request(base+'&preview=1')
+            self.assertEqual((status,data['kind']),(200,'html'))
+            self.assertNotIn('evil',str(data))
+            self.assertNotIn('sample-test.png',str(data))
+            self.assertIn('目录',str(data))
+            image_ref,doc_ref=data['resources']
+            url=base+'&resource='+image_ref['key']+'&image=1'
+            self.assertEqual(Phone(phone.port).request(url)[0],401)
+            with closing(http.client.HTTPConnection('127.0.0.1', phone.port)) as conn:
+                conn.request('GET',url,headers=phone.headers)
+                response=conn.getresponse()
+                self.assertEqual((response.status,response.getheader('Content-Type'),response.read()),(200,'image/png',pixels))
+            nested=base+'&resource='+doc_ref['key']+'&preview=1'
+            status,child,_=phone.request(nested)
+            self.assertEqual(status,200)
+            self.assertTrue(child['previewOnly'])
+            self.assertIn('详情页',str(child))
+            self.assertEqual(phone.request(base+'&resource=../other.png&image=1')[0],400)
+            self.assertEqual(phone.request(nested+'&path=other.html')[0],400)
+            self.assertEqual(phone.request(url+'&preview=1')[0],400)
+            self.assertEqual(phone.request(base+'&resource='+doc_ref['key'])[0],400)
+            alias=self.root/'alias-test.png'
+            alias.hardlink_to(image)
+            self.assertEqual(phone.request(url)[0],404)
+            doc.write_text('<a href="other.html">文件已改变</a>',encoding='utf8')
+            self.assertEqual(phone.request(nested)[0],404)
+
+    def test_html_from_another_project_is_static_without_neighbor_access(self):
+        phone=self.phone()
+        base=self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        with tempfile.TemporaryDirectory(dir=Path.cwd(),prefix='preview-check-') as other:
+            doc=Path(other)/'report.html'
+            doc.write_text('<h1>正文</h1><img src="photo.png"><a href="data.json">数据</a>',encoding='utf8')
+            msg={'type':'agentMessage','text':f'[报告](<{doc.as_posix()}>)'}
+            with patch.object(self.fixture,'message',msg),patch('mobile.preview_project_roots',return_value=[Path(other)]):
+                status,data,_=phone.request(base+'&preview=1')
+                self.assertEqual((status,data['kind'],data['previewOnly'],data['resources']),(200,'html',True,[]))
+                self.assertEqual(phone.request(base+'&check=1')[0],404)
+                self.assertEqual(phone.request(base+'&image=1&resource='+'0'*16+'.0')[0],404)
+
     def test_linked_preview_restricts_source_scope_and_download(self):
         phone = self.phone()
         url = self.path+'/file?turn='+TURN+'&item=item_1&index=0'

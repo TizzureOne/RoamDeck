@@ -10,6 +10,9 @@ import threading
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
+from phone_files import MIMES, signature
+from reports import Report
+
 
 TEXT = {'.txt','.md','.markdown','.log','.csv','.tsv','.json','.toml','.yaml','.yml',
         '.xml','.html','.htm','.css','.js','.ts','.py','.rs','.sql','.ps1','.ini','.rst'}
@@ -217,23 +220,43 @@ class RestrictedDocument(Unavailable):
     pass
 
 
-def check_linked(path):
+def check_linked(path, root=None):
     # Check the original path and each component, not only the resolved destination.
-    if path.resolve(strict=True) != path:
-        raise RestrictedDocument
-    for part in (path, *path.parents):
+    for part in reversed((path, *path.parents)):
+        if root is not None and part != root and root not in part.parents:
+            continue
         info = part.lstat()
         flags = getattr(info, 'st_file_attributes', 0)
         if (stat.S_ISLNK(info.st_mode) or flags & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or (part.parent != part and flags & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM))):
             raise RestrictedDocument
+    if path.resolve(strict=True) != path:
+        raise RestrictedDocument
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise RestrictedDocument
     return info
 
 
-def preview(path, page=1, sheet=1, *, linked=False):
+def read_file(path, limit, *, linked=False, root=None):
+    original = check_linked(path,root) if linked or root is not None else None
+    with path.open('rb') as source:
+        opened = os.fstat(source.fileno())
+        if original and (not os.path.samestat(original,opened) or opened.st_nlink != 1):
+            raise RestrictedDocument
+        check(opened.st_size <= limit)
+        data = source.read(limit+1)
+    check(len(data) <= limit)
+    return data
+
+
+def html_report(data, allow_files):
+    text = read_text(data)
+    check(text.count('<') <= 30000)
+    return Report(text,allow_files)
+
+
+def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, allow_files=False):
     if not isinstance(path,Path) or path.suffix.lower() not in DOCUMENTS:
         raise Unavailable('此附件暂不支持预览。')
     if not (1 <= page <= 100000 and 1 <= sheet <= 2048):
@@ -241,16 +264,34 @@ def preview(path, page=1, sheet=1, *, linked=False):
     if not SLOTS.acquire(blocking=False):
         raise Unavailable('电脑正在处理其他预览，请稍后重试。')
     try:
-        ext = path.suffix.lower()
-        limit = (32 if ext == '.pdf' else 16 if ext in OFFICE else 2)*1024*1024
-        original = check_linked(path) if linked else None
-        with path.open('rb') as source:
-            opened = os.fstat(source.fileno())
-            if linked and (not os.path.samestat(original,opened) or opened.st_nlink != 1):
+        # Resolve every hop from the stored report. Browser input only selects
+        # a versioned reference; it never names a file on the computer.
+        root = path.parent if resources else None
+        if resources and (linked or not allow_files or len(resources)>4):
+            raise RestrictedDocument
+        for key in resources:
+            if path.suffix.lower() not in ('.htm','.html'):
                 raise RestrictedDocument
-            check(opened.st_size <= limit)
-            data = source.read(limit+1)
-        check(len(data) <= limit)
+            report = html_report(read_file(path,2*1024*1024,root=root),True)
+            relative = next((p for p,i in report.paths.items() if report.view['resources'][i]['key']==key),None)
+            if relative is None:
+                raise RestrictedDocument
+            path = path.parent / relative
+        ext = path.suffix.lower()
+        if image:
+            if not resources or ext not in MIMES:
+                raise RestrictedDocument
+            data = read_file(path,32*1024*1024,root=root)
+            if not signature(ext,data):
+                raise RestrictedDocument
+            return {'kind':'image','mime':MIMES[ext],'image':data}
+        if ext not in DOCUMENTS:
+            raise RestrictedDocument
+        limit = (32 if ext == '.pdf' else 16 if ext in OFFICE else 2)*1024*1024
+        data = read_file(path,limit,linked=linked,root=root)
+        if ext in ('.html','.htm'):
+            check(page == 1)
+            return html_report(data,allow_files and not linked and len(resources)<4).view
         if ext == '.pdf':
             return pdf_page(data,page)
         if ext in OFFICE:

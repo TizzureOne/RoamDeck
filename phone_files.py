@@ -165,14 +165,23 @@ def queued_files(parts):
             return '', '', 0
         prefix = header + sep
     paths = [Path(raw) for _,raw in docs]
+    images = 0
     for part in parts[1:]:
+        # Codex queue/add and queue/list may inline a localImage. Never return
+        # its pixels, or treat external image URLs as editable phone inputs.
+        if part.get('type') == 'image':
+            url = part.get('url')
+            if not isinstance(url,str) or not re.fullmatch(r'data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}',url):
+                return '', '', 0
+            images += 1
+            continue
         if part.get('type') != 'localImage' or not part.get('path'):
             return '', '', 0
         paths.append(Path(part['path']))
-    if (not 1 <= len(paths) <= 4 or any(p.parent.parent.name != FOLDER
+    if (not 1 <= len(paths)+images <= 4 or any(p.parent.parent.name != FOLDER
             or not ID.fullmatch(p.parent.name) for p in paths)):
         return '', '', 0
-    return prefix, text, len(paths)
+    return prefix, text, len(paths)+images
 
 
 def uploaded_reference(root, item, raw):

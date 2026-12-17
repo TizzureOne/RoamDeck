@@ -111,7 +111,7 @@ def exercise(shared):
     with isolated() as (exe, project):
         daemon = None
         owner = SharedReader(exe) if shared else Native(exe)
-        phone = Native(exe)
+        phone = Native(exe,desktop_shared=lambda:shared)
         try:
             if shared:
                 daemon = subprocess.Popen([exe,'app-server','--listen','unix://'],
@@ -181,6 +181,24 @@ def exercise(shared):
             else:
                 assert messages==[['ROAM-INITIAL'],['ROAM-SECOND'],['ROAM-EDITED']]
             assert not desktop_queue()
+            if shared:
+                # An idle desktop has no queue consumer in the phone's stdio
+                # reader. The shared receiver should start exactly one turn.
+                from phone_files import save_upload, with_uploads
+                folder = project/'phone-files'
+                png = (root/'web/icon.png').read_bytes()
+                photos = [save_upload(folder,'demo',f'{i}.png',png) for i in range(3)]
+                phone.enqueue(tid,op(),with_uploads(folder,'demo',photos,'ROAM-PHOTOS'))
+                until = time.monotonic()+8
+                while time.monotonic()<until:
+                    latest = owner.turns(tid)['data']
+                    if len(latest)==3 and latest[0]['status']=='completed':
+                        break
+                    time.sleep(.1)
+                assert len(latest)==3 and latest[0]['status']=='completed' and not desktop_queue()
+                prompt, = [x['content'] for x in latest[0]['items'] if x['type']=='userMessage']
+                assert prompt[0]['text']=='ROAM-PHOTOS' and [i['type'] for i in prompt[1:]]==['image']*3
+                print('PASS shared idle desktop consumed three screenshots once')
         finally:
             finish.set()
             phone.close()

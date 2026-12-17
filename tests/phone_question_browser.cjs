@@ -151,6 +151,9 @@ async function run() {
     }
     if (mode !== "shared-steer") await page.locator('[data-filter="attention"]').tap();
     if (await page.locator("#byRecent").isVisible()) await page.locator("#byRecent").tap();
+    if (mode==="async") {
+      await page.locator('[data-thread="'+sid+'"] .attention-mobile').filter({hasText:"可回答"}).waitFor();
+    }
     await page.locator('[data-thread="'+sid+'"]').tap();
     if (mode === "shared-steer") {
       await page.locator("#steer").waitFor();
@@ -199,6 +202,12 @@ async function run() {
       await page.locator("#actionFields textarea").fill("九点");
     } else {
       await page.locator("#actionFields label").filter({hasText:"松绿"}).tap();
+      if (mode==="async") {
+        assert.ok(await submit.isDisabled());
+        const second=page.locator("#actionFields fieldset").nth(1);
+        await second.getByText("自己填写").tap();
+        await second.locator("textarea").fill("丝绸");
+      }
       if (mode==="desktop") {
         assert.ok(!(await page.locator('[data-mode="native"]').count()));
         await page.locator("#actionFields textarea:visible").fill("无");
@@ -208,7 +217,7 @@ async function run() {
     const result={native:"原请求已结束",desktop:"回答已排队。桌面原卡仍需单独处理。",async:"已将回答发给当前任务。",phone:"电脑上的提问工具已收到回答。"};
     await page.getByText(result[mode]).waitFor();
     assert.equal(submissions.length,1);
-    const expected={phone:{"0":["山路","湖边"],"1":"九点"},native:{style:"松绿"},async:{"0":"松绿"},desktop:{"0":"松绿","1":"无"}};
+    const expected={phone:{"0":["山路","湖边"],"1":"九点"},native:{style:"松绿"},async:{"0":"松绿","1":"丝绸"},desktop:{"0":"松绿","1":"无"}};
     assert.deepEqual(submissions[0].values,expected[mode]);
     assert.deepEqual(errors,[]);
     console.log("PASS mobile browser on IPv6 TLS fixture: pair, trust, reload, pending filter, touch, one submission",mode);

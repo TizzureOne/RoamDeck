@@ -23,6 +23,7 @@ from direct_settings import DirectError, TERMS, PORT, read_config, configure as 
 from lan import LanGateway, firewall, private_networks
 from native import Native, NativeReader
 from ngrok_link import account_settings
+from updates import Updater, UpdateError
 from vendor.bridge_auth import password_record
 from windows_runtime import desktop_paths, desktop_running, desktop_shared, protect
 
@@ -65,6 +66,7 @@ def qr_for(url):
 class Host:
     def __init__(self, state, port=8791):
         self.state, self.port = state, port
+        self.updater = Updater(state, atomic)
         self.preferences = state / 'desktop-settings.bin'
         self.settings = {}
         self.settings_error = ''
@@ -442,7 +444,15 @@ class Host:
                       and self.gateway.native.has_hosted_tasks())
         setup = bool(self.settings.get('setup') or auth or direct['configured'] or account or
                      self.settings_error or auth_error or self.lan)
+        blocker = ''
+        if hosted:
+            blocker = '请先等漫游终端托管的任务完成。'
+        elif shared or starting:
+            blocker = '请等任务完成，再从托盘退出共享启动的 Codex。'
+        elif active or self.gateway:
+            blocker = '请先在下方「本机预览与连接控制」停止全部连接。'
         return {'desktop': desktop, 'shared':shared, 'sharingStarted':starting,
+                'update':{**self.updater.view(), 'blocker':blocker},
                 'hostedTasks':hosted, 'activeEntries':active,
                 'bridge': 'off' if not self.gateway else 'read' if self.gateway.read_only else 'write',
                 'edge': self.edge, 'url': url, 'qr': self.qr if url else '', 'setup': setup,
@@ -459,7 +469,23 @@ class Host:
     def dispatch(self, action, fields):
         if not isinstance(fields, dict):
             raise ActionError('设置格式无效')
-        if action == 'setup':
+        if self.updater.state == 'installing' and action != 'status':
+            raise ActionError('安装程序已启动。')
+        if action in ('update_check','update_download','update_configure','update_install'):
+            try:
+                snapshot = self.status() if action == 'update_install' else None
+                blocker = snapshot['update']['blocker'] if snapshot else ''
+                if snapshot and not blocker and desktop_shared():
+                    blocker = '共享后台仍在运行，请等它退出后再安装。'
+                self.updater.action(action, fields, blocker)
+                if snapshot:
+                    snapshot['update']['state'] = 'installing'
+                    return snapshot
+            except UpdateError as exc:
+                raise ActionError(str(exc)) from None
+            except OSError:
+                raise ActionError('无法保存更新设置，请检查磁盘和当前用户权限。') from None
+        elif action == 'setup':
             self.setup(fields)
         elif action == 'shared_start':
             paths = desktop_paths()

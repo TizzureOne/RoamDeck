@@ -1,8 +1,12 @@
 """Read-only projection of the local Codex sidebar. Never serve paths or raw settings."""
+import hashlib
 import json
+import os
 import re
 import sqlite3
+import threading
 import time
+from functools import lru_cache
 
 from message_format import quiet_heartbeat
 from pathlib import Path
@@ -168,50 +172,107 @@ def session_log(home, row):
     return None
 
 
-def lifecycle(home, row, *, extended=False):
-    """Read only lifecycle boundaries from this account's local log.
+_STATES = {'task_started':'inProgress', 'task_complete':'completed', 'turn_aborted':'interrupted'}
 
-    The stdio reader is independent of Desktop. Its unloaded turns can look
-    interrupted even when the desktop is still working on them.
-    """
-    path = session_log(home, row)
-    if not path:
-        return {}
-    with path.open('rb') as stream:
-        # Bound the read even when image-heavy transcripts are hundreds of MB.
-        size = stream.seek(0, 2)
-        # A long task can produce a lot of tool output between start and end.
-        # Check the short tail first; scan further back only for recent work.
-        limit = 16 * 1024 * 1024 if extended or time.time() - (row.get('updatedAt') or 0) < 900 else 262144
-        event = {}
-        edge = size
-        while edge > max(0, size-limit) and not event:
-            start = max(0, edge - 262144)
-            stream.seek(start)
-            block = stream.read(min(size-start,262144+4096))
-            edge = start
-            index = max(block.rfind(b'"type":"event_msg","payload":{"type":"'+tag+b'"')
-                        for tag in (b'task_started', b'task_complete', b'turn_aborted'))
-            if index < 0:
-                continue
-            offset = block.rfind(b'\n',0,index)+1
-            if start and not offset:
-                edge = min(size, start+128)
-                continue
-            stream.seek(start+offset)
+
+def _recent_lines(stream, size, minimum):
+    """Yield complete JSONL rows newest first without buffering large attachments."""
+    edge, suffix = size, None
+    while edge > minimum:
+        start = max(minimum, edge - 262144)
+        stream.seek(start)
+        block = stream.read(edge-start)
+        if len(block) != edge-start:
+            raise OSError('session log changed during read')
+        parts = block.split(b'\n')
+        offset = edge
+        for i in range(len(parts)-1, -1, -1):
+            part = parts[i]
+            offset -= len(part)
+            if suffix is not None:
+                suffix = part + suffix if len(part) + len(suffix) <= 2*1024*1024 else None
+                if suffix and (i or start == minimum):
+                    yield offset, suffix
+            if i:
+                suffix = b''
+                offset -= 1
+        edge = start
+
+
+def _read_turn(stream, size, minimum, previous=None):
+    """Stop at the newest boundary. Keep offsets only, never raw answers or tool output."""
+    questions = []
+    for offset, line in _recent_lines(stream, size, minimum):
+        if b'"event_msg"' in line and any(tag in line for tag in (
+                b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
             try:
-                record = json.loads(stream.readline(2*1024*1024))
-            except ValueError:
-                continue
-            payload = record.get('payload', {})
-            if record.get('type') == 'event_msg' and payload.get('type') in (
-                    'task_started','task_complete','turn_aborted'):
-                state = {'task_started':'inProgress','task_complete':'completed',
-                         'turn_aborted':'interrupted'}[payload['type']]
+                record = json.loads(line)
+                payload = record.get('payload') or {}
+                if record.get('type') != 'event_msg' or payload.get('type') not in _STATES:
+                    continue
+                state = _STATES[payload['type']]
                 event = {'state':state, 'turn':payload.get('turn_id')}
                 if state == 'completed' and quiet_heartbeat(payload.get('last_agent_message')):
                     event['silent'] = True
-        return event
+                return event, tuple(reversed(questions)) if state == 'inProgress' else ()
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                continue
+        if (len(line) < 262144 and b'"response_item"' in line and
+                (b'request_user_input_async' in line or b'send_user_message_question_reply' in line)):
+            questions.append(offset)
+    if previous and previous[0].get('state') == 'inProgress':
+        return previous[0], previous[1] + tuple(reversed(questions))
+    return previous or ({}, ())
+
+
+class _TurnIndex:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.end = 0
+        self.snapshot = None
+
+    def read(self, stream, size, modified, recent):
+        with self.lock:
+            if self.end and self.end == size and self.modified == modified:
+                return self.snapshot
+            minimum = 0 if recent else max(0, size-262144)
+            previous = None
+            if 0 < self.end < size and self.end >= minimum:
+                stream.seek(max(0, self.end-128))
+                if hashlib.sha256(stream.read(min(self.end, 128))).digest() == self.anchor:
+                    minimum, previous = self.end, self.snapshot
+            if minimum and not previous:
+                stream.seek(minimum-1)
+                stream.readline(size-minimum+1)
+                minimum = stream.tell()
+            result = _read_turn(stream, size, minimum, previous)
+            # Reuse an append-only prefix only at a complete record boundary.
+            stream.seek(max(0, size-128))
+            anchor = stream.read(min(size, 128))
+            if anchor.endswith(b'\n') and (previous or not minimum or result[0]):
+                self.end, self.modified = size, modified
+                self.anchor, self.snapshot = hashlib.sha256(anchor).digest(), result
+            return result
+
+
+@lru_cache(maxsize=64)
+def _index(path, inode):
+    return _TurnIndex()
+
+
+def turn_snapshot(path, stream, stat, *, recent=True):
+    return _index(path, stat.st_ino).read(stream, stat.st_size, stat.st_mtime_ns, recent)
+
+
+def lifecycle(home, row, *, extended=False):
+    """Unloaded desktop turns can look interrupted even when still working."""
+    path = session_log(home, row)
+    if not path:
+        return {}
+    recent = extended or time.time() - (row.get('updatedAt') or 0) < 900
+    with path.open('rb') as stream:
+        event, _ = turn_snapshot(path, stream, os.fstat(stream.fileno()), recent=recent)
+        return event.copy()
 
 
 def work_status(home, row, turn=None):

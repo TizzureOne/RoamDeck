@@ -517,14 +517,16 @@ let saving = true;
 try { saving = localStorage.getItem(saverKey) !== "off"; } catch {}
 const onWifi = () => connection?.type === "wifi" && !connection.saveData;
 const autoPhotos = () => !document.hidden && globalThis.navigator?.onLine !== false && (!saving || onWifi());
-const photoObserver = globalThis.IntersectionObserver && new IntersectionObserver(entries => {
+const observePictures = root => globalThis.IntersectionObserver && new IntersectionObserver(entries => {
   for (const entry of entries) {
     const photo = photos.get(entry.target);
     if (!photo) continue;
     photo.visible = entry.isIntersecting;
     if (photo.visible) loadPhoto(photo);
   }
-}, {root:$("history")});
+}, {root});
+const photoObserver = observePictures($("history"));
+const reportObserver = observePictures($("documentScroll"));
 
 function loadPhoto(photo) {
   if (!autoPhotos() || !photo.visible || photo.url || photo.request || photo.failed || !photo.link.isConnected) return;
@@ -542,9 +544,13 @@ function loadPhoto(photo) {
       image.alt = ""; image.decoding = "async";
       image.onload = () => {
         if (!link.isConnected || !photo.url) return;
-        const near = atBottom();
+        const near = !photo.report && atBottom();
         link.classList.add("photo");
-        link.prepend(image);
+        if (photo.overlay) {
+          const frame = node("span","","report-frame");
+          frame.append(image,reportRings(photo.overlay));
+          link.prepend(frame);
+        } else link.prepend(image);
         info.textContent = "点按放大";
         if (near) toBottom();
       };
@@ -566,7 +572,7 @@ function loadPhoto(photo) {
 function prunePhotos(all = false) {
   for (const [link,photo] of photos) {
     if (!all && link.isConnected) continue;
-    photoObserver?.unobserve(link);
+    (photo.report ? reportObserver : photoObserver)?.unobserve(link);
     photo.controller?.abort();
     if (photo.url) URL.revokeObjectURL(photo.url);
     photos.delete(link);
@@ -1298,7 +1304,7 @@ function richText(body, text, interactive = true) {
       const prompt = body.lastElementChild;
       if (interactive && !readOnly && prompt?.matches("p,h3,h4") && /(?:[?？]|请选择[：:]?|选项[：:])$/.test(prompt.textContent.trim())
           && list.children.length >= 2 && list.children.length <= 8
-          && [...list.children].every(li => li.textContent.length <= 120)) {
+          && [...list.children].every(li => li.textContent.length <= 120 && !li.textContent.includes("\uE000"))) {
         const hint = node("small","点选填入草稿，确认后再发送","choice-hint");
         body.append(hint);
         for (const li of list.children) {
@@ -1335,6 +1341,7 @@ function closeDocument() {
   documentView = null;
   if ($("documentViewer").open) $("documentViewer").close();
   $("documentBody").replaceChildren();
+  prunePhotos();
   $("documentSheet").replaceChildren();
   $("documentName").textContent = $("documentState").textContent = "";
   $("documentDownload").removeAttribute("href");
@@ -1352,6 +1359,70 @@ function previewTable(rows) {
   return wrap;
 }
 
+function reportRings(overlay) {
+  const shape = tag => document.createElementNS("http://www.w3.org/2000/svg",tag);
+  const svg = shape("svg");
+  svg.setAttribute("viewBox",overlay.box);
+  svg.setAttribute("aria-hidden","true");
+  for (const [cx,cy,rx,ry,stroke] of overlay.rings) {
+    const circle = shape("ellipse");
+    for (const [name,value] of Object.entries({cx,cy,rx,ry,stroke,fill:"none","stroke-width":4}))
+      circle.setAttribute(name,value);
+    svg.append(circle);
+  }
+  return svg;
+}
+
+// Construct only known report elements. No innerHTML, document styles, event
+// handlers, browser-supplied paths or requests to external resource hosts.
+function renderReport(body,data,view) {
+  const anchors = new Map();
+  const allowed = new Set("p h1 h2 h3 h4 h5 h6 strong b em i u small mark span ul ol li code pre blockquote figure figcaption table thead tbody tfoot caption tr th td hr br details summary".split(" "));
+  const jump = id => {
+    const target = anchors.get(id);
+    if (target) target.scrollIntoView({block:"start"});
+  };
+  function build(part) {
+    if (typeof part === "string") return document.createTextNode(part);
+    const {tag,children} = part;
+    let el;
+    const ref = data.resources[part.ref];
+    if ((tag==="img" || tag==="a") && ref && !children.some(child=>child.tag==="img")) {
+      const url = new URL(view.href), parent = url.searchParams.get("resource");
+      url.searchParams.set("resource",parent ? parent+"~"+ref.key : ref.key);
+      const label = tag==="img" ? part.alt || "查看图片" : children.map(build).map(n=>n.textContent).join("").trim() || "打开附件";
+      el = attachmentLink(url.href,label,{...ref,jump:part.jump},true);
+      if (tag==="img") {
+        el.classList.add("report-photo");
+        if (part.overlay) photos.get(el).overlay = part.overlay;
+      } else el.classList.add("report-link");
+    } else if (tag==="img") {
+      el = node("span",part.alt ? part.alt+" · 需在电脑查看" : "图片需在电脑查看","report-unavailable");
+    } else {
+      if (tag==="a" && part.jump) {
+        el = node("button","","report-jump");
+        el.type = "button";
+        el.onclick = ()=>jump(part.jump);
+      } else {
+        el = node(allowed.has(tag) ? tag : tag==="a" ? "span" : "div");
+        if (tag==="nav" || tag==="section") el.className = "report-"+tag;
+        if (part.colspan) el.colSpan = part.colspan;
+        if (part.rowspan) el.rowSpan = part.rowspan;
+      }
+      for (const child of children) el.append(build(child));
+      if (tag==="table") {
+        const wrap = node("div","","table-wrap");
+        wrap.append(el); el = wrap;
+      }
+    }
+    if (part.anchor) anchors.set(part.anchor,el);
+    return el;
+  }
+  body.classList.add("report");
+  for (const part of data.children) body.append(build(part));
+  if (view.jump) jump(view.jump);
+}
+
 async function documentPage(page, sheet = documentView.sheet) {
   const view = documentView;
   view.request?.abort();
@@ -1360,6 +1431,7 @@ async function documentPage(page, sheet = documentView.sheet) {
   const active = () => documentView === view && request === view.request;
   const body = $("documentBody"), status = $("documentState"), sheets = $("documentSheet");
   body.replaceChildren();
+  prunePhotos();
   body.className = "message";
   $("documentScroll").scrollTo(0,0);
   $("documentTools").hidden = $("documentPages").hidden = $("documentZoom").hidden = true;
@@ -1374,7 +1446,7 @@ async function documentPage(page, sheet = documentView.sheet) {
     url.searchParams.set("sheet",String(sheet));
     const {value:data} = await api(url.pathname+url.search,{previewSignal:request.signal});
     if (!active()) return;
-    $("documentDownload").hidden = data.previewOnly === true;
+    $("documentDownload").hidden = !!view.previous || data.previewOnly === true;
     if (data.kind === "pdf") {
       const image = await createImageBitmap(data.image);
       try {
@@ -1389,6 +1461,8 @@ async function documentPage(page, sheet = documentView.sheet) {
         body.append(canvas);
         $("documentZoom").hidden = false;
       } finally { image.close(); }
+    } else if (data.kind === "html") {
+      renderReport(body,data,view);
     } else if (data.kind === "markdown") {
       try { richText(body,data.text,false); }
       catch { body.classList.add("plain-text"); body.textContent = data.text; }
@@ -1403,7 +1477,8 @@ async function documentPage(page, sheet = documentView.sheet) {
       body.classList.add("plain-text");
       body.textContent = data.text;
     }
-    const note = data.previewOnly ? "项目外引用 · 仅供预览" :
+    const note = data.interactive ? "静态预览 · 报告自带的交互脚本仅在电脑上运行" :
+      data.previewOnly && !view.previous ? "项目外引用 · 仅供预览" :
       data.kind === "word" || data.kind === "slide" ? "正文预览 · 图片和原排版请查看原件" :
       data.sheets ? "显示单元格保存的值，横滑可查看更多列" : "";
     $("documentNote").textContent = note;
@@ -1419,10 +1494,14 @@ async function documentPage(page, sheet = documentView.sheet) {
     $("documentPrev").disabled = page <= 1;
     $("documentNext").disabled = page >= data.pages;
     $("documentPages").hidden = data.pages <= 1;
+    if (view.top != null) {
+      $("documentScroll").scrollTop = view.top;
+      delete view.top;
+    }
     status.textContent = body.childNodes.length ? "" : "本页没有可预览的文字。";
   } catch (err) {
     if (!active()) return;
-    $("documentDownload").hidden = err.status !== 422 || err.previewOnly;
+    $("documentDownload").hidden = !!view.previous || err.status !== 422 || err.previewOnly;
     status.textContent = request.signal.aborted ? "预览超时，请检查连接后重试。" :
       [403,404,422].includes(err.status) ? err.message :
       err.status === 503 ? "电脑暂时无法读取会话，请稍后重试。" :
@@ -1432,17 +1511,28 @@ async function documentPage(page, sheet = documentView.sheet) {
   } finally { clearTimeout(timeout); }
 }
 
-function previewDocument(link, label, format) {
-  closeDocument();
-  documentView = {href:link.href, page:1, sheet:1};
-  $("documentType").textContent=format;
-  $("documentName").textContent=label;
-  $("documentDownload").href=link.href;
-  $("documentViewer").showModal();
-  documentPage(1);
+function showDocument(view) {
+  documentView?.request?.abort();
+  documentView = view;
+  $("documentBack").hidden = !view.previous;
+  $("documentType").textContent = view.format;
+  $("documentName").textContent = view.label;
+  $("documentDownload").href = view.href;
+  if (!$("documentViewer").open) $("documentViewer").showModal();
+  documentPage(view.page);
 }
+function previewDocument(link,label,format,nested=false,jump) {
+  const previous = nested ? documentView : null;
+  if (previous) previous.top = $("documentScroll").scrollTop;
+  showDocument({href:link.href,label,format,page:1,sheet:1,previous,jump});
+}
+$("documentBack").onclick = () => { if (documentView?.previous) showDocument(documentView.previous); };
 $("documentClose").onclick = closeDocument;
-$("documentViewer").oncancel = closeDocument;
+$("documentViewer").oncancel = event => {
+  event.preventDefault();
+  if (documentView?.previous) showDocument(documentView.previous);
+  else closeDocument();
+};
 $("documentPrev").onclick = () => documentPage(documentView.page-1);
 $("documentNext").onclick = () => documentPage(documentView.page+1);
 $("documentSheet").onchange = event => documentPage(1,Number(event.target.value));
@@ -1451,37 +1541,130 @@ $("documentZoom").onclick = () => {
 };
 
 function closePreview() {
+  closePicture();
   closeDocument();
+}
+function closePicture() {
   const dialog = $("viewer");
   if (dialog.open) dialog.close();
   const img = $("previewImage");
   img.onload = img.onerror = null;
   img.removeAttribute?.("src");
+  $("pictureFrame").querySelector?.("svg")?.remove();
   $("openImage").removeAttribute?.("href");
   $("previewName").textContent = img.alt = "";
 }
 async function previewImage(link, name) {
   const img = $("previewImage");
+  const photo = photos.get(link);
   $("previewName").textContent = img.alt = name;
   $("previewState").textContent = "正在读取图片…";
   img.hidden = true;
-  img.onload = () => { img.hidden = false; $("previewState").textContent = ""; };
+  $("openImage").hidden = true;
+  img.onload = () => {
+    img.hidden = false;
+    if (photo?.overlay) $("pictureFrame").append(reportRings(photo.overlay));
+    $("openImage").hidden = false;
+    $("previewState").textContent = "";
+  };
   img.onerror = () => { $("previewState").textContent = "图片暂时无法显示。原图可能已移动、超出可读范围或格式不受支持。"; };
-  $("openImage").href = link.href;
+  const original = photo?.report ? link.href+"&image=1" : link.href;
+  $("openImage").href = original;
   $("viewer").showModal();
   $("closeViewer").focus({preventScroll:true});
-  const photo = photos.get(link);
   if (photo?.request) await photo.request;
-  if ($("viewer").open && $("openImage").href === link.href) img.src = photo?.url || link.href+"&image=1";
+  if ($("viewer").open && $("openImage").href === original) img.src = photo?.url || link.href+"&image=1";
 }
-$("closeViewer").onclick = closePreview;
-$("viewer").oncancel = closePreview;
+$("closeViewer").onclick = closePicture;
+$("viewer").oncancel = closePicture;
 
 function messageText(msg) {
   if (!msg.annotations?.length) return msg.text;
   const parts = msg.annotations.map(({quote,comment}) =>
     [quote && "> "+quote.replaceAll("\n","\n> "),comment].filter(Boolean).join("\n"));
   return [...parts,msg.text].filter(Boolean).join("\n\n");
+}
+
+async function downloadFile(link) {
+  if (link.ariaBusy === "true") return;
+  link.ariaBusy = "true";
+  const current = group, info = link.lastElementChild;
+  info.textContent = "正在检查…";
+  try {
+    const {value} = await api(link.href+"&check=1");
+    if (current !== group || !link.isConnected || value.available !== true) return;
+    // Stream the original through the browser download manager, not a new tab.
+    const download = node("a");
+    download.href = link.href;
+    download.download = "";
+    download.click();
+    info.textContent = "下载";
+    notice();
+  } catch (err) {
+    if (current !== group || !link.isConnected) return;
+    info.textContent = err.status === 404 ? "暂不可用" : "重试";
+    notice(err.message,err.status === 404 ? null : ()=>downloadFile(link));
+  } finally { link.ariaBusy = "false"; }
+}
+
+function attachmentLink(href,label,hint,report = false) {
+  if (readOnly || hint?.kind === "unavailable")
+    return node("span",label + (readOnly ? "" : " · 请在电脑查看"),"file");
+  const link = node("a","","file");
+  link.append(node("span",label));
+  const info = hint?.kind === "link" ? hint.host + " ↗" : hint?.kind === "document" ?
+    hint.format+" 预览" : hint?.kind === "image" ? "点按查看" : "下载";
+  link.append(node("small",info));
+  link.href = href;
+  link.rel = "noopener noreferrer";
+  if (hint?.kind === "link") link.target = "_blank";
+  else if (hint?.kind === "image") {
+    photos.set(link,{link,info:link.lastElementChild,report});
+    (report ? reportObserver : photoObserver)?.observe(link);
+    link.onclick = event => {
+      if (!$("viewer").showModal) return;
+      event.preventDefault();
+      previewImage(link,label);
+    };
+  } else if (hint?.kind === "document") {
+    link.onclick = event => {
+      if (!$("documentViewer").showModal) return;
+      event.preventDefault();
+      previewDocument(link,label,hint.format,report,hint.jump);
+    };
+  } else {
+    link.onclick = event => { event.preventDefault(); downloadFile(link); };
+  }
+  return link;
+}
+
+// Use exact ranges supplied by the bridge. A repeated label or a code example
+// must never inherit a different file's action. Offsets count Unicode characters.
+function markFiles(msg) {
+  if (readOnly || !msg.fileSpans?.length || messageText(msg).includes("\uE000")) return msg.text;
+  const text = Array.from(msg.text), parts = [];
+  let cursor = 0;
+  for (const [start,end,index] of msg.fileSpans) {
+    if (start<cursor || start>=end || end>text.length || !msg.files[index]) return msg.text;
+    parts.push(text.slice(cursor,start).join(""),"\uE000"+index+"\uE001");
+    cursor=end;
+  }
+  return parts.join("")+text.slice(cursor).join("");
+}
+
+function insertFiles(body,files) {
+  const walk = document.createTreeWalker(body,NodeFilter.SHOW_TEXT);
+  const marked = [];
+  while (walk.nextNode()) if (walk.currentNode.data.includes("\uE000")) marked.push(walk.currentNode);
+  for (const text of marked) {
+    const pieces = text.data.split(/\uE000(\d+)\uE001/);
+    text.replaceWith(...pieces.map((value,i)=>{
+      if (i%2===0) return value;
+      const link = files[Number(value)];
+      link.classList.add("inline-ref");
+      return link;
+    }));
+  }
 }
 
 function messageCard(turn, msg) {
@@ -1495,8 +1678,13 @@ function messageCard(turn, msg) {
   if (!own && msg.at) header.append(messageTime(msg.at,own));
   if (!own && msg.text) header.append(copyButton(msg.text,"复制"));
   card.append(header);
+  const files = msg.files.map((label,index) => {
+    const params = new URLSearchParams({turn:turn.id, item:msg.id, index:String(index)});
+    return attachmentLink("/api/threads/" + sid + "/file?" + params,label,msg.fileHints?.[index]);
+  });
   if (msg.text || msg.annotations?.length) {
     const body = node("div","","message");
+    const marked = markFiles(msg);
     if (own && msg.annotations?.length) {
       msg.annotations.forEach(({quote,comment},index) => {
         const note = node("div","","annotation");
@@ -1505,40 +1693,13 @@ function messageCard(turn, msg) {
         if (comment) note.append(node("div",comment,"comment"));
         body.append(note);
       });
-      if (msg.text) body.append(node("div",msg.text));
-    } else if (own || plan) body.textContent = msg.text;
-    else richText(body,msg.text);
+      if (msg.text) body.append(node("div",marked));
+    } else if (own || plan) body.textContent = marked;
+    else richText(body,marked);
+    if (marked !== msg.text) insertFiles(body,files);
     card.append(body);
   }
-  msg.files.forEach((label,index) => {
-    const hint = msg.fileHints?.[index];
-    if (readOnly || hint?.kind === "unavailable") {
-      card.append(node("span",label + (readOnly ? "" : " · 请在电脑查看"),"file")); return;
-    }
-    const link = node("a","","file");
-    link.append(node("span",label));
-    if (hint) {
-      const info = hint.kind === "link" ? hint.host + " ↗" : hint.kind === "document" ?
-        hint.format+" 预览" : hint.kind === "image" ? "点按查看" : "下载";
-      link.append(node("small",info));
-    }
-    const params = new URLSearchParams({turn:turn.id, item:msg.id, index:String(index)});
-    link.href = "/api/threads/" + sid + "/file?" + params;
-    link.target = "_blank"; link.rel = "noopener noreferrer";
-    if (hint?.kind === "document") link.onclick = event => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || !$("documentViewer").showModal) return;
-      event.preventDefault(); previewDocument(link,label,hint.format);
-    };
-    if (hint?.kind === "image") {
-      photos.set(link,{link,info:link.lastElementChild});
-      photoObserver?.observe(link);
-      link.onclick = event => {
-        if (event.ctrlKey || event.metaKey || event.shiftKey || !$("viewer").showModal) return;
-        event.preventDefault(); previewImage(link,label);
-      };
-    }
-    card.append(link);
-  });
+  for (const file of files) if (!file.parentNode) card.append(file);
   return card;
 }
 
@@ -1562,6 +1723,7 @@ function renderTurns(animate = false) {
       keep.add(key);
       if (!old || old.msg.role !== msg.role || old.msg.at !== msg.at || old.msg.text !== msg.text ||
           JSON.stringify(old.msg.annotations) !== JSON.stringify(msg.annotations) ||
+          JSON.stringify(old.msg.fileSpans) !== JSON.stringify(msg.fileSpans) ||
           JSON.stringify(old.msg.files) !== JSON.stringify(msg.files) ||
           JSON.stringify(old.msg.fileHints) !== JSON.stringify(msg.fileHints)) {
         const card = messageCard(turn, msg);
@@ -2473,8 +2635,8 @@ function showQueue(page,running) {
   $("queue").hidden = !page.queued;
   $("queueToggle").hidden = readOnly || !items.length;
   $("awaken").hidden = readOnly || !page.queued || running;
-  $("queueText").textContent = items.length ? (running ? "排队中 · " : "等电脑接收 · ") + items.length + (page.queueOrder===null ? "+" : "") :
-    running ? "有后续消息正在排队。" : "已排队，等待桌面接收。";
+  $("queueText").textContent = items.length ? (running ? "排队中 · " : "已排队，等待启动 · ") + items.length + (page.queueOrder===null ? "+" : "") :
+    running ? "有后续消息正在排队。" : "已排队，等待启动。";
   if (!page.queued) queueFolded = false;
   foldQueue();
   if (queuePanel && !queueBusy.has(sid)) {
@@ -2539,8 +2701,9 @@ function showHead(page) {
   $("continuous").hidden = !page.continuous;
   const currentRow = threads.get(sid);
   const pending = page.actions || [];
+  const sharedReply = canSteer && page.steerSource === "shared";
   const attention = pending.some(c => c.kind === "command") ? "command" : page.desktopApproval ? "computer" :
-    pending.length ? pending[0].kind === "desktop" ? "desktop" : "question" : null;
+    pending.length ? pending[0].kind === "desktop" && !sharedReply ? "desktop" : "question" : null;
   const state = {id:sid,attention,silent:!!latest?.silent,workState:latest?.status === "interrupted" && !latest.ended ? undefined : latest?.status};
   if (trackedState) notifyChanges(new Map([[sid,trackedState]]),[state]);
   trackedState = state;
@@ -2553,8 +2716,8 @@ function showHead(page) {
   lastActivity = latest?.activityAt || threads.get(sid)?.updatedAt || 0;
   lastStatus = page.queued && !running ? "queued" : uncertain ? "unconfirmed" : latest?.status || "";
   showQueue(page,running);
-  showActionRows(readOnly ? [] : (page.actions || []).map(row =>
-    row.kind === "desktop" && canSteer && page.steerSource === "shared" ? {...row,sharedReply:true} : row));
+  showActionRows(readOnly ? [] : pending.map(row =>
+    row.kind === "desktop" && sharedReply ? {...row,sharedReply:true} : row));
   const last = renderTurns(!first);
   if (near) toBottom();
   else {
