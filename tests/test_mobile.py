@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import http.client
 import json
@@ -321,6 +322,33 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual((status,data['kind'],data['previewOnly'],data['resources']),(200,'html',True,[]))
                 self.assertEqual(phone.request(base+'&check=1')[0],404)
                 self.assertEqual(phone.request(base+'&image=1&resource='+'0'*16+'.0')[0],404)
+
+    def test_report_video_requires_the_exact_authorized_media_reference(self):
+        phone=self.phone()
+        base=self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        movie=b'\0\0\0\x18ftypmp42'+b'\0'*16
+        (self.root/'sample.mp4').write_bytes(movie)
+        (self.root/'fake.mp4').write_bytes(b'<html>not a video</html>')
+        (self.root/'clips.html').write_text(
+            '<video><source src="sample.mp4"></video><a href="fake.mp4">broken</a>'
+            '<video src="data:video/mp4;base64,'+base64.b64encode(movie).decode()+'"></video>'
+            '<video src="../other.mp4"></video><video src="https://example.org/clip.mp4"></video>',
+            encoding='utf8')
+        with patch.object(self.fixture,'message',{'type':'agentMessage','text':'[clips](clips.html)'}):
+            status,result,_=phone.request(base+'&preview=1')
+            self.assertEqual(status,200)
+            self.assertEqual([r['kind'] for r in result['resources']],['video']*3)
+            first,bad,last=[base+'&resource='+r['key'] for r in result['resources']]
+            self.assertEqual(Phone(phone.port).request(first+'&video=1')[0],401)
+            self.assertEqual(phone.request(first+'&video=1&image=1')[0],400)
+            self.assertEqual(phone.request(first+'&video=1&path=sample.mp4')[0],400)
+            self.assertEqual(phone.request(first+'&image=1')[0],404)
+            self.assertEqual(phone.request(bad+'&video=1')[0],404)
+            for url in (first,last):
+                with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',url+'&video=1',headers=phone.headers)
+                    response=conn.getresponse()
+                    self.assertEqual((response.status,response.getheader('Content-Type'),response.read()),(200,'video/mp4',movie))
 
     def test_linked_preview_restricts_source_scope_and_download(self):
         phone = self.phone()

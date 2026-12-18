@@ -1,5 +1,8 @@
 """On-demand, local attachment views. Only the existing attachment resolver supplies paths."""
+import base64
 import csv
+from functools import lru_cache
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -10,8 +13,8 @@ import threading
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-from phone_files import MIMES, signature
-from reports import Report
+from phone_files import signature
+from reports import Embedded, MEDIA, Report, media_index
 
 
 TEXT = {'.txt','.md','.markdown','.log','.csv','.tsv','.json','.toml','.yaml','.yml',
@@ -238,11 +241,12 @@ def check_linked(path, root=None):
     return info
 
 
-def read_file(path, limit, *, linked=False, root=None):
+def read_file(path, limit, *, linked=False, root=None, expected=None):
     original = check_linked(path,root) if linked or root is not None else None
     with path.open('rb') as source:
         opened = os.fstat(source.fileno())
-        if original and (not os.path.samestat(original,opened) or opened.st_nlink != 1):
+        if ((original and (not os.path.samestat(original,opened) or opened.st_nlink != 1))
+                or (expected and file_id(opened) != expected)):
             raise RestrictedDocument
         check(opened.st_size <= limit)
         data = source.read(limit+1)
@@ -250,18 +254,60 @@ def read_file(path, limit, *, linked=False, root=None):
     return data
 
 
-def html_report(data, allow_files):
+def file_id(info):
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+
+
+@lru_cache(maxsize=4)
+def indexed_report(path, identity, allow_files):
+    # A report can contain hundreds of large embedded images. Cache only the
+    # bounded structure and offsets. The caller checks access on every request.
+    data = read_file(path,64*1024*1024,expected=identity)
+    if file_id(path.stat()) != identity:
+        raise RestrictedDocument
+    version = hashlib.sha256(data).hexdigest()[:16]
+    data, media = media_index(data,version)
+    check(len(data)<=2*1024*1024)
     text = read_text(data)
     check(text.count('<') <= 30000)
-    return Report(text,allow_files)
+    return Report(text,allow_files,version,media)
 
 
-def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, allow_files=False):
+def html_report(path, allow_files, root=None, linked=False):
+    info = check_linked(path,root) if linked or root is not None else path.stat()
+    return indexed_report(path,file_id(info),allow_files)
+
+
+def read_media(path, embedded, root, video):
+    ext = (embedded or path).suffix.lower()
+    if ext not in MEDIA or video != (ext=='.mp4'):
+        raise RestrictedDocument
+    limit = 32*1024*1024
+    if embedded:
+        info = check_linked(path,root)
+        check(embedded.length<=((limit+2)//3)*4)
+        with path.open('rb') as source:
+            if not os.path.samestat(info,os.fstat(source.fileno())):
+                raise RestrictedDocument
+            source.seek(embedded.offset)
+            encoded = source.read(embedded.length)
+        if hashlib.sha256(encoded).digest() != embedded.digest:
+            raise RestrictedDocument
+        data = base64.b64decode(encoded.replace(b'\r',b'').replace(b'\n',b''),validate=True)
+        check(len(data)<=limit)
+    else:
+        data = read_file(path,limit,root=root)
+    if not (data[4:8]==b'ftyp' and len(data)>=16 if video else signature(ext,data)):
+        raise RestrictedDocument
+    return {'kind':'video' if video else 'image','mime':MEDIA[ext],'image':data}
+
+
+def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, video=False, allow_files=False):
     if not isinstance(path,Path) or path.suffix.lower() not in DOCUMENTS:
         raise Unavailable('此附件暂不支持预览。')
     if not (1 <= page <= 100000 and 1 <= sheet <= 2048):
         raise Unavailable('请选择有效页码或工作表。')
-    if not SLOTS.acquire(blocking=False):
+    if not SLOTS.acquire(timeout=2 if resources else 0):
         raise Unavailable('电脑正在处理其他预览，请稍后重试。')
     try:
         # Resolve every hop from the stored report. Browser input only selects
@@ -269,29 +315,30 @@ def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, a
         root = path.parent if resources else None
         if resources and (linked or not allow_files or len(resources)>4):
             raise RestrictedDocument
+        embedded = None
         for key in resources:
-            if path.suffix.lower() not in ('.htm','.html'):
+            if embedded or path.suffix.lower() not in ('.htm','.html'):
                 raise RestrictedDocument
-            report = html_report(read_file(path,2*1024*1024,root=root),True)
+            report = html_report(path,True,root)
             relative = next((p for p,i in report.paths.items() if report.view['resources'][i]['key']==key),None)
             if relative is None:
                 raise RestrictedDocument
-            path = path.parent / relative
+            if isinstance(relative,Embedded):
+                embedded = relative
+            else:
+                path = path.parent / relative
+        if image or video:
+            if not resources or (image and video):
+                raise RestrictedDocument
+            return read_media(path,embedded,root,video)
         ext = path.suffix.lower()
-        if image:
-            if not resources or ext not in MIMES:
-                raise RestrictedDocument
-            data = read_file(path,32*1024*1024,root=root)
-            if not signature(ext,data):
-                raise RestrictedDocument
-            return {'kind':'image','mime':MIMES[ext],'image':data}
-        if ext not in DOCUMENTS:
+        if embedded or ext not in DOCUMENTS:
             raise RestrictedDocument
-        limit = (32 if ext == '.pdf' else 16 if ext in OFFICE else 2)*1024*1024
-        data = read_file(path,limit,linked=linked,root=root)
         if ext in ('.html','.htm'):
             check(page == 1)
-            return html_report(data,allow_files and not linked and len(resources)<4).view
+            return html_report(path,allow_files and not linked and len(resources)<4,root,linked).view.copy()
+        limit = (32 if ext == '.pdf' else 16 if ext in OFFICE else 2)*1024*1024
+        data = read_file(path,limit,linked=linked,root=root)
         if ext == '.pdf':
             return pdf_page(data,page)
         if ext in OFFICE:

@@ -1364,13 +1364,155 @@ function reportRings(overlay) {
   const svg = shape("svg");
   svg.setAttribute("viewBox",overlay.box);
   svg.setAttribute("aria-hidden","true");
-  for (const [cx,cy,rx,ry,stroke] of overlay.rings) {
+  for (const [cx,cy,rx,ry,stroke,angle] of overlay.rings) {
     const circle = shape("ellipse");
     for (const [name,value] of Object.entries({cx,cy,rx,ry,stroke,fill:"none","stroke-width":4}))
       circle.setAttribute(name,value);
+    if (angle) circle.setAttribute("transform","rotate("+angle+" "+cx+" "+cy+")");
     svg.append(circle);
   }
+  for (const [d,stroke] of overlay.lines || []) {
+    const path = shape("path");
+    for (const [name,value] of Object.entries({d,stroke,fill:"none","stroke-width":4}))
+      path.setAttribute(name,value);
+    svg.append(path);
+  }
   return svg;
+}
+
+function reportResource(view,ref) {
+  const url = new URL(view.href), parent = url.searchParams.get("resource");
+  url.searchParams.set("resource",parent ? parent+"~"+ref.key : ref.key);
+  return url.href;
+}
+
+async function reportBlob(view,ref,signal) {
+  const url = reportResource(view,ref)+(ref.kind==="video" ? "&video=1" : "&image=1");
+  const response = await fetch(url,{signal,cache:"no-store",redirect:"error",credentials:"same-origin"});
+  const type = response.headers.get("Content-Type");
+  if (!response.ok || !(ref.kind==="video" ? type==="video/mp4" : /^image\/(png|jpeg|webp|gif)$/i.test(type)))
+    throw Error();
+  return response.blob();
+}
+
+function reportMovie(view,ref,title,poster) {
+  const box = node("div","","report-movie"), play = node("button","播放视频 · "+title);
+  const signal = view.request.signal;
+  box.append(play);
+  if (poster) box.prepend(poster);
+  play.onclick = async () => {
+    play.disabled = true;
+    play.textContent = "正在加载视频…";
+    try {
+      const blob = await reportBlob(view,ref,signal);
+      if (signal.aborted || !box.isConnected) return;
+      const video = node("video");
+      video.controls = video.playsInline = true;
+      video.setAttribute("aria-label",title);
+      const url = URL.createObjectURL(blob);
+      signal.addEventListener("abort",()=>URL.revokeObjectURL(url),{once:true});
+      video.onerror = () => {
+        URL.revokeObjectURL(url);
+        play.textContent = "手机无法播放此视频，请在电脑查看";
+        box.replaceChildren(play);
+      };
+      video.src = url;
+      box.replaceChildren(video);
+      prunePhotos();
+      video.play().catch(()=>{});
+    } catch {
+      play.disabled = false;
+      play.textContent = "视频加载失败，点按重试";
+    }
+  };
+  return box;
+}
+
+function reportComparison(view,data,part) {
+  const box = node("div","","report-comparison"), select = (name,labels) => {
+    const menu = node("select");
+    menu.setAttribute("aria-label",name);
+    labels.forEach((label,i)=>menu.add(new Option(label,i)));
+    menu.onchange = load;
+    return menu;
+  };
+  const size = select("选择规格",part.sizes), angle = select("选择视角",part.views);
+  size.selectedIndex = part.active;
+  const control = node("div","","compare-options"), stage = node("div","","compare-stage");
+  const action = node("button","加载对比图","primary"), slider = node("input"), modes = node("div","","compare-modes");
+  const originals = node("div","","compare-modes");
+  slider.type = "range"; slider.value = "50";
+  slider.setAttribute("aria-label",part.labels[0]+"画面占比");
+  function split(value) {
+    slider.value = value;
+    stage.style.setProperty("--split",slider.value+"%");
+    [...modes.children].forEach((btn,i)=>btn.ariaPressed=String(Number(slider.value)===100-i*50));
+  }
+  function drag(event) {
+    const rect = stage.getBoundingClientRect();
+    split(100*(event.clientX-rect.left)/rect.width);
+  }
+  stage.onpointerdown = e => { stage.setPointerCapture(e.pointerId); drag(e); };
+  stage.onpointermove = e => { if (stage.hasPointerCapture(e.pointerId)) drag(e); };
+  slider.oninput = ()=>split(slider.value);
+  for (const [i,text] of [part.labels[0],"左右对照",part.labels[1]].entries()) {
+    const btn = node("button",text);
+    btn.onclick = ()=>split(100-i*50);
+    modes.append(btn);
+  }
+  let controller, urls = [];
+  function clear() {
+    controller?.abort();
+    controller = null;
+    urls.forEach(url=>URL.revokeObjectURL(url));
+    urls = [];
+    stage.replaceChildren();
+    originals.replaceChildren();
+    stage.hidden = slider.hidden = modes.hidden = true;
+  }
+  async function load() {
+    clear();
+    const request = controller = new AbortController();
+    const timeout = setTimeout(()=>request.abort(),30000);
+    action.hidden = false;
+    action.disabled = true;
+    action.textContent = "正在读取两张图…";
+    try {
+      const pair = part.pairs[size.selectedIndex][angle.selectedIndex];
+      const blobs = await Promise.all(pair.map(i=>reportBlob(view,data.resources[i],request.signal)));
+      if (request.signal.aborted) throw Error();
+      const images = blobs.map((blob,i)=>{
+        const image = node("img");
+        image.alt = part.labels[i]; image.draggable = false;
+        image.src = URL.createObjectURL(blob);
+        urls.push(image.src);
+        return image;
+      });
+      await Promise.all(images.map(image=>image.decode()));
+      if (request.signal.aborted) throw Error();
+      stage.append(images[1],images[0]);
+      for (const [i,ref] of pair.entries()) {
+        const original = node("button",part.labels[i]+"原图","plain");
+        original.onclick = ()=>previewImage({href:reportResource(view,data.resources[ref])},part.labels[i],urls[i]);
+        originals.append(original);
+      }
+      action.hidden = true;
+      stage.hidden = slider.hidden = modes.hidden = false;
+      split(slider.value);
+    } catch {
+      if (request!==controller) return;
+      clear();
+      action.disabled = false;
+      action.textContent = "对比图加载失败，点按重试";
+    } finally { clearTimeout(timeout); }
+  }
+  control.append(size,angle);
+  box.append(control,action,stage,slider,modes,originals);
+  action.onclick = load;
+  view.request.signal.addEventListener("abort",clear,{once:true});
+  clear();
+  if (autoPhotos()) load();
+  return box;
 }
 
 // Construct only known report elements. No innerHTML, document styles, event
@@ -1380,18 +1522,43 @@ function renderReport(body,data,view) {
   const allowed = new Set("p h1 h2 h3 h4 h5 h6 strong b em i u small mark span ul ol li code pre blockquote figure figcaption table thead tbody tfoot caption tr th td hr br details summary".split(" "));
   const jump = id => {
     const target = anchors.get(id);
-    if (target) target.scrollIntoView({block:"start"});
+    if (!target && id==="top") $("documentScroll").scrollTop = 0;
+    if (!target) return;
+    for (let p=target.parentElement; p && p!==body; p=p.parentElement) {
+      if (p.tagName==="DETAILS") p.open = true;
+      if (p.hidden && p.showPanel) p.showPanel();
+    }
+    target.scrollIntoView({block:"start"});
   };
   function build(part) {
     if (typeof part === "string") return document.createTextNode(part);
     const {tag,children} = part;
     let el;
     const ref = data.resources[part.ref];
-    if ((tag==="img" || tag==="a") && ref && !children.some(child=>child.tag==="img")) {
-      const url = new URL(view.href), parent = url.searchParams.get("resource");
-      url.searchParams.set("resource",parent ? parent+"~"+ref.key : ref.key);
+    if (data.comparison && ((tag==="a" && part.anchor && !part.jump && !ref) ||
+        (tag==="nav" && children.some(n=>n.tag==="label") && !children.some(n=>n.tag==="a"))))
+      return document.createTextNode("");
+    if (tag==="tabs") {
+      el = node("div","","report-tabs");
+      const bar = node("div","","report-nav"), panels = children.map(build);
+      for (const [i,panel] of panels.entries()) {
+        const button = node("button",part.labels[i],"report-jump");
+        panel.showPanel = button.onclick = () => {
+          panels.forEach((p,j)=>{p.hidden = j!==i; bar.children[j].ariaPressed = String(i===j);});
+        };
+        bar.append(button);
+      }
+      el.append(bar,...panels);
+      panels[part.active].showPanel();
+    } else if (tag==="compare") {
+      el = reportComparison(view,data,part);
+    } else if (ref?.kind==="video") {
+      const label = children.filter(s=>typeof s==="string").join("").trim() || "MP4";
+      el = reportMovie(view,ref,label,part.poster==null ? null :
+        build({tag:"img",ref:part.poster,alt:"视频封面",children:[]}));
+    } else if ((tag==="img" || tag==="a") && ref && !children.some(child=>child.tag==="img")) {
       const label = tag==="img" ? part.alt || "查看图片" : children.map(build).map(n=>n.textContent).join("").trim() || "打开附件";
-      el = attachmentLink(url.href,label,{...ref,jump:part.jump},true);
+      el = attachmentLink(reportResource(view,ref),label,{...ref,jump:part.jump},true);
       if (tag==="img") {
         el.classList.add("report-photo");
         if (part.overlay) photos.get(el).overlay = part.overlay;
@@ -1477,7 +1644,7 @@ async function documentPage(page, sheet = documentView.sheet) {
       body.classList.add("plain-text");
       body.textContent = data.text;
     }
-    const note = data.interactive ? "静态预览 · 报告自带的交互脚本仅在电脑上运行" :
+    const note = data.interactive ? "支持部分交互 · 未运行报告脚本" :
       data.previewOnly && !view.previous ? "项目外引用 · 仅供预览" :
       data.kind === "word" || data.kind === "slide" ? "正文预览 · 图片和原排版请查看原件" :
       data.sheets ? "显示单元格保存的值，横滑可查看更多列" : "";
@@ -1551,10 +1718,11 @@ function closePicture() {
   img.onload = img.onerror = null;
   img.removeAttribute?.("src");
   $("pictureFrame").querySelector?.("svg")?.remove();
+  $("toggleOverlay").hidden = true;
   $("openImage").removeAttribute?.("href");
   $("previewName").textContent = img.alt = "";
 }
-async function previewImage(link, name) {
+async function previewImage(link, name, local) {
   const img = $("previewImage");
   const photo = photos.get(link);
   $("previewName").textContent = img.alt = name;
@@ -1563,17 +1731,25 @@ async function previewImage(link, name) {
   $("openImage").hidden = true;
   img.onload = () => {
     img.hidden = false;
-    if (photo?.overlay) $("pictureFrame").append(reportRings(photo.overlay));
+    if (photo?.overlay) {
+      const overlay = reportRings(photo.overlay), toggle = $("toggleOverlay");
+      $("pictureFrame").append(overlay);
+      toggle.hidden = false;
+      toggle.textContent = "隐藏标注";
+      toggle.onclick = () => {
+        toggle.textContent = overlay.toggleAttribute("hidden") ? "显示标注" : "隐藏标注";
+      };
+    }
     $("openImage").hidden = false;
     $("previewState").textContent = "";
   };
   img.onerror = () => { $("previewState").textContent = "图片暂时无法显示。原图可能已移动、超出可读范围或格式不受支持。"; };
-  const original = photo?.report ? link.href+"&image=1" : link.href;
+  const original = photo?.report || local ? link.href+"&image=1" : link.href;
   $("openImage").href = original;
   $("viewer").showModal();
   $("closeViewer").focus({preventScroll:true});
   if (photo?.request) await photo.request;
-  if ($("viewer").open && $("openImage").href === original) img.src = photo?.url || link.href+"&image=1";
+  if ($("viewer").open && $("openImage").href === original) img.src = local || photo?.url || link.href+"&image=1";
 }
 $("closeViewer").onclick = closePicture;
 $("viewer").oncancel = closePicture;

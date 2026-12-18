@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 
-VERSION = '0.25.0'
+VERSION = '0.25.2'
 PUBLIC_KEY = '5c85894cba27654c780d0e3c165e290c4108a20794e44b613b303441fc39726c'
 RELEASES = 'https://github.com/TizzureOne/RoamDeck/releases'
 FEED = RELEASES + '/latest/download/roamdeck-update.json'

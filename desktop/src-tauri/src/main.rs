@@ -119,12 +119,31 @@ fn ready(window: tauri::WebviewWindow) -> bool {
     styled
 }
 
+fn can_restore_direct(status: &Value) -> bool {
+    let direct = &status["direct"];
+    status["desktop"] == "running"
+        && direct["configured"] == true && direct["active"] == false
+        && direct["configError"] == "" && direct["devicesError"] == ""
+        && matches!(direct["certStatus"].as_str(), Some("valid" | "expiring"))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::restore(app)))
         .manage(Arc::new(Mutex::new(None::<Backend>)))
         .manage(tray::Closing::default())
-        .setup(|app| { tray::install(app)?; Ok(()) })
+        .setup(|app| {
+            tray::install(app)?;
+            // Only the original process launch can opt in. Never replay on
+            // a webview reload, a second shortcut launch or a backend restart.
+            if std::env::args_os().skip(1).eq(["--restore-direct-once"]) {
+                let host = app.state::<Host>();
+                if request(&host, "status", json!({})).as_ref().is_ok_and(can_restore_direct) {
+                    let _ = request(&host, "direct_start", json!({}));
+                }
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
@@ -135,4 +154,29 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![control, ready])
         .run(tauri::generate_context!()).expect("无法启动漫游终端 · RoamDeck");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_only_reuses_a_ready_configuration() {
+        let mut status = json!({"desktop":"running", "direct":{
+            "configured":true, "active":false, "configError":"", "devicesError":"", "certStatus":"valid"
+        }});
+        assert!(can_restore_direct(&status));
+        for (field, value) in [
+            ("configured", json!(false)), ("active", json!(true)),
+            ("configError", json!("error")), ("devicesError", json!("error")),
+            ("certStatus", json!("expired")), ("certStatus", json!("missing"))
+        ] {
+            let mut blocked = status.clone();
+            blocked["direct"][field] = value;
+            assert!(!can_restore_direct(&blocked));
+        }
+        status["desktop"] = json!("stopped");
+        assert!(!can_restore_direct(&status));
+        assert!(!can_restore_direct(&Value::Null));
+    }
 }

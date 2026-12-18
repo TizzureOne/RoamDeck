@@ -329,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
         if tag and self.headers.get('If-None-Match') == tag:
             status, body = 304, b''
         compress = (len(body) > 750 and 'gzip' in self.headers.get('Accept-Encoding', '')
-                    and not content_type.startswith(('font/', 'image/')))
+                    and not content_type.startswith(('font/', 'image/', 'video/')))
         if compress:
             body = gzip.compress(body, compresslevel=3, mtime=0)
         self.send_response(status)
@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Content-Security-Policy',
-                         "default-src 'self'; img-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+                         "default-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if tag:
             self.send_header('ETag', tag)
         if compress:
@@ -707,9 +707,10 @@ class Handler(BaseHTTPRequestHandler):
             extra = set(query)-{'turn','item','index'}
             if 'preview' in query or 'resource' in query:
                 resources = param('resource').split('~') if 'resource' in query else []
+                media = 'video' if 'video' in query else 'image' if 'image' in query else None
                 if (len(resources)>4 or any(not REPORT_KEY.fullmatch(key) for key in resources)
-                        or ('image' in query and (param('image')!='1' or extra != {'image','resource'}))
-                        or ('image' not in query and (param('preview') != '1'
+                        or (media and (param(media)!='1' or extra != {media,'resource'}))
+                        or (not media and (param('preview') != '1'
                             or extra-{'preview','page','sheet','resource'}))):
                     raise ValueError
                 authorize()
@@ -720,7 +721,7 @@ class Handler(BaseHTTPRequestHandler):
                                                  preview_roots=lambda:preview_project_roots(app))
                     linked = kind == 'preview-only'
                     view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'),
-                                   linked=linked, resources=resources, image='image' in query,
+                                   linked=linked, resources=resources, image=media=='image', video=media=='video',
                                    allow_files=original.get('type')=='agentMessage')
                 except (OutsideProject, RestrictedDocument):
                     return self.reply(404, {'error':'此文件不在可预览范围内，请在电脑上打开。'})
@@ -736,7 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                         reason = reason.replace('请下载原件查看','请在电脑上查看')
                     return self.reply(422, {'error':reason,'previewOnly':bool(linked or resources)})
                 authorize()
-                if view['kind'] == 'image':
+                if view['kind'] in ('image','video'):
                     return self.reply(200,view['image'],view['mime'])
                 if view['kind'] == 'pdf':
                     return self.reply(200,view['image'],'image/png',pages=view['pages'],preview_only=linked)

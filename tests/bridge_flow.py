@@ -1,5 +1,6 @@
 """Exercise the full local web stack with a generated Desktop thread, never a live one."""
 import argparse
+import base64
 import json
 import secrets
 import subprocess
@@ -26,12 +27,24 @@ class Demo:
         (directory / '图标 预览 (小).png').write_bytes((ROOT / 'web/icon.png').read_bytes())
         (directory / '检查记录.txt').write_text('OK',encoding='utf-8')
         (directory / '详情.html').write_text('<h2>复测结果</h2><p>全部通过</p>',encoding='utf-8')
+        pixels=(ROOT/'web/icon.png').read_bytes()
+        encoded=base64.b64encode(pixels).decode()
+        (directory/'shots').mkdir()
+        for layer in ('a','b'):
+            (directory/'shots'/f'1_{layer}_front.png').write_bytes(pixels)
         (directory / '预览.html').write_text(
             '<style>body{display:none}</style><script>throw Error("report script ran")</script>'
             '<h1>测试报告</h1><nav><a href="#photo">跳到截图</a></nav><table><tr><td>结果</td></tr></table>'
             '<figure id="photo"><a href="图标 预览 (小).png"><img src="图标 预览 (小).png" alt="对照图">'
             '<svg viewBox="0 0 192 192"><circle cx="95" cy="96" r="40" stroke="#00ff00"/></svg></a></figure>'
-            '<a href="详情.html">详情</a>',encoding='utf-8')
+            '<a href="详情.html">详情</a>'
+            '<div><input type="radio" id="one" checked><label for="one">一</label>'
+            '<input type="radio" id="two"><label for="two">二</label><div>首屏</div>'
+            f'<div><button><img src="data:image/png;base64,{encoded}" alt="细节"></button></div></div>'
+            '<button data-size="1">1</button><figure><img id="x"><img id="y"></figure><input type="range">'
+            '<script>z=b.dataset.size;cam.add(new Option("正面","front"));'
+            'for(const [v,id] of [["a","x"],["b","y"]]) img.src="shots/"+z+"_"+v+"_"+cam.value+".png"</script>',
+            encoding='utf-8')
         (directory / '报告.pdf').write_bytes(sample_pdf())
         self.history = []
         self.files, self.sent = [], []
@@ -96,7 +109,7 @@ def run(address=None, port=0):
                     subprocess.run(['node',str(Path(__file__).with_suffix('.cjs'))],
                                    input=json.dumps(payload),text=True,check=True,timeout=75)
                     assert dropped == [True]
-                    assert len(demo.files) == 10
+                    assert len(demo.files) == 13
                     assert [text for _,text in demo.sent] == ['测试消息一','测试消息二']
                     assert all(uuid.UUID(op).version == 4 for op,_ in demo.sent)
                     if address:

@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-NAME = 'RoamDeck-v0.25.0-win-x64'
+NAME = 'RoamDeck-v0.25.2-win-x64'
 EXE = 'RoamDeck.exe'
 UI_FONT = Path('C:/Windows/Fonts/SourceHanSansCN-Regular.otf')
 BASE_ZIP_SHA256 = 'e139957ab6fa53cdd7543e70b09369bc49cb267871c18463df2a11eb5c9a4b68'

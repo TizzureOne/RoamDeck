@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.25.0") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.25.2") format("woff");
   font-display: swap;
 }
 :root {
@@ -725,6 +725,25 @@ dialog:not(#viewer)::backdrop { background: #060b2299 }
 .report .report-photo.photo > :is(span:not(.report-frame),small) { display: none }
 .report-frame { display: block; position: relative; margin-inline: auto; padding: 0 !important }
 .report-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+.report details { margin: .5rem 0; border-radius: 12px; padding: 0 .7rem; background: var(--soft) }
+.report summary { cursor: pointer; padding: .65rem 0; color: var(--accent); font-weight: 550 }
+.report-tabs { margin-block: .9rem }
+.report-tabs .report-jump,.compare-modes button { font-size: .85rem; padding: .36rem .58rem }
+.report-tabs button[aria-pressed=true],.compare-modes button[aria-pressed=true] {
+  color: var(--on-accent); background: var(--accent); border-color: transparent
+}
+.report-movie,.report-comparison { display: grid; gap: .55rem; margin: .8rem 0; min-width: 0; grid-template-columns: minmax(0,1fr) }
+.report-movie video { width: 100%; max-height: 60dvh; border-radius: 12px; background: #111 }
+.report-movie button { color: var(--accent); background: var(--tint) }
+.compare-options,.compare-modes { display: flex; align-items: center; gap: .4rem }
+.compare-options select { min-height: 44px; max-width: 40%; border: 1px solid var(--border); border-radius: 10px; padding: .45rem; background: var(--surface) }
+.compare-options select:last-child { flex: 1; max-width: none }
+.compare-modes button { flex: 1 }
+.report-comparison input { width: 100%; margin: 0; height: 36px; accent-color: var(--accent) }
+.compare-stage { position: relative; border-radius: 12px; overflow: hidden; touch-action: pan-y; cursor: ew-resize; user-select: none }
+.compare-stage img { display: block; width: 100%; pointer-events: none }
+.compare-stage img + img { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--split)) 0 0) }
+.compare-stage::after { content: ""; position: absolute; inset: 0 auto 0 var(--split); width: 2px; background: white; box-shadow: 0 0 3px #0009 }
 #pictureFrame { width: fit-content; max-width: 100% }
 #pictureFrame #previewImage { width: auto; max-width: 100% }
 .doc-foot { border-top: 1px solid var(--line); flex-wrap: wrap; gap: .22rem; padding: .4rem .5rem }

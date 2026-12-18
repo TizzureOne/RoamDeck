@@ -1,3 +1,4 @@
+import base64
 import os
 from pathlib import Path
 import struct
@@ -5,7 +6,7 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from preview import Unavailable, preview
+from preview import RestrictedDocument, Unavailable, preview
 
 
 def sample_pdf():
@@ -30,7 +31,8 @@ def sample_pdf():
 
 class DocumentTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        # Linked previews reject hidden ancestors such as Windows AppData.
+        tmp = tempfile.TemporaryDirectory(dir=Path.cwd(),prefix='preview-check-')
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
 
@@ -61,6 +63,72 @@ class DocumentTests(unittest.TestCase):
         csv = self.folder/'示例.csv'
         csv.write_bytes('产品,说明\n手机,"A,B"\n'.encode('gb18030'))
         self.assertEqual(preview(csv)['rows'],[['产品','说明'],['手机','A,B']])
+
+    def test_large_report_indexes_button_photos_without_sending_data_or_scripts(self):
+        doc=self.folder/'book.html'
+        pixels=b'\x89PNG\r\n\x1a\n'+b'p'*(2*1024*1024)
+        content=base64.b64encode(pixels).decode()
+        doc.write_text('<div><input type="radio" id="x"><label for="x">A</label>'
+                       '<input type="radio" checked id="y"><label for="y">B</label>'
+                       '<div>One</div><div><button onclick="danger()">'
+                       f'<img src="data:image/png;base64,{content}" alt="Example">'
+                       '<svg viewBox="0 0 100 80"><g stroke="#ace123"><ellipse cx="1" cy="2" rx="3" ry="4"/>'
+                       '<path d="M1 2 L3 4"/><path d="url(danger)"/></g></svg></button></div></div>'
+                       '<dialog><img src="unused.png"></dialog><script>danger()</script>',encoding='utf8')
+        result=preview(doc,allow_files=True)
+        self.assertLess(len(str(result)),1200)
+        self.assertNotIn('danger',str(result))
+        self.assertNotIn('base64',str(result))
+        tabs=result['children'][0]
+        self.assertEqual((tabs['tag'],tabs['active'],tabs['labels']),('tabs',1,['A','B']))
+        image=tabs['children'][1]['children'][0]
+        self.assertEqual(len(image['overlay']['rings']),1)
+        self.assertEqual(image['overlay']['lines'],[['M1 2 L3 4','#ace123']])
+        [ref]=result['resources']
+        key=[ref['key']]
+        self.assertEqual(preview(doc,resources=key,image=True,allow_files=True)['image'],pixels)
+        self.assertEqual(preview(doc,linked=True,allow_files=True)['resources'],[])
+        self.assertEqual(preview(doc)['resources'],[])
+        for options in ({'allow_files':True}, {'image':True}, {'video':True,'allow_files':True},
+                        {'image':True,'allow_files':True,'linked':True}):
+            with self.assertRaises(RestrictedDocument):
+                preview(doc,resources=key,**options)
+        doc.write_text('<img src="data:image/png;base64,AAAA">',encoding='utf8')
+        bogus=preview(doc,allow_files=True)['resources'][0]['key']
+        for k in (ref['key'],bogus):
+            with self.assertRaises(RestrictedDocument):
+                preview(doc,resources=[k],image=True,allow_files=True)
+        doc.write_text('a'*(2*1024*1024+1))
+        with self.assertRaises(Unavailable):
+            preview(doc,allow_files=True)
+
+    def test_relative_comparison_declares_finite_pairs_not_directory_contents(self):
+        doc=self.folder/'compare.html'
+        folder=self.folder/'pictures'
+        folder.mkdir()
+        template=('<button data-n="2" aria-pressed="true">2</button>'
+                  '<figure><img id="a" alt="A"><img id="b" alt="B"></figure><input type="range">'
+                  '<script>z=button.dataset.n;\n'
+                  'for(const [k,label] of [["top","Top"]]){\n'
+                  'for(const [s,name] of [["L","Left"],["R","Right"]])'
+                  'camera.add(new Option(name+" "+label,s+"_"+k))}\n'
+                  'camera.add(new Option("Bottom","base"));'
+                  'for(const [v,id] of [["before","a"],["after","b"]]) '
+                  'image.src="pictures/"+z+"_"+v+"_"+camera.value+".png"</script>')
+        doc.write_text(template,encoding='utf8')
+        (folder/'unlisted.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+        (folder/'2_after_R_top.png').write_bytes(b'\x89PNG\r\n\x1a\ncorrect')
+        data=preview(doc,allow_files=True)
+        self.assertNotIn('pictures',str(data))
+        self.assertEqual(len(data['resources']),6)
+        compare=next(c for c in data['children'] if isinstance(c,dict) and c['tag']=='compare')
+        self.assertEqual(compare['views'],['Left Top','Right Top','Bottom'])
+        key=data['resources'][compare['pairs'][0][1][1]]['key']
+        self.assertTrue(preview(doc,resources=[key],image=True,allow_files=True)['image'].endswith(b'correct'))
+        self.assertEqual(preview(doc,linked=True,allow_files=True)['resources'],[])
+        for target in ('../','//bad/','password/','private.key/','file:///'):
+            doc.write_text(template.replace('pictures/',target),encoding='utf8')
+            self.assertEqual(preview(doc,allow_files=True)['resources'],[])
 
     def test_office_text_order_table_and_sheet_navigation(self):
         doc=self.archive('docx',{'word/document.xml':'''<document xmlns="w"><body>
