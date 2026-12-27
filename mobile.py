@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import phone_files
+import turn_edits
 from message_format import display_text, FILES
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from approvals import ApprovalBridge, ApprovalOffline
-from chat import Conflict, MissingAttachment, OutsideProject, Receipts, annotated_request, attachment, page_view
+from chat import Conflict, MissingAttachment, OutsideProject, Receipts, annotated_request, attachment, attachment_root, compaction_message, file_change, page_view, public_summary
 from preview import RestrictedDocument, Unavailable, preview
 from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
@@ -33,12 +34,24 @@ from vendor.bridge_auth import Auth, LoginRejected, password_record
 ROOT = Path(__file__).resolve().parent
 STATIC = {'/': ('index.html', 'text/html; charset=utf-8'),
           '/icon.png': ('icon.png', 'image/png'),
+          '/icon-512.png': ('icon-512.png', 'image/png'),
+          '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json; charset=utf-8'),
+          '/report-frame.html': ('report-frame.html', 'text/html; charset=utf-8'),
           '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+          '/katex/katex.min.js': ('katex/katex.min.js', 'text/javascript; charset=utf-8'),
+          '/katex/katex.min.css': ('katex/katex.min.css', 'text/css; charset=utf-8'),
           '/notify.js': ('notify.js', 'text/javascript; charset=utf-8'),
           '/style.css': ('style.css', 'text/css; charset=utf-8'),
           '/ui.woff': ('ui.woff', 'font/woff')}
+for font in (ROOT / 'web/katex/fonts').glob('KaTeX_*.woff2'):
+    if re.fullmatch(r'KaTeX_[A-Za-z0-9-]+\.woff2', font.name):
+        STATIC['/katex/fonts/' + font.name] = ('katex/fonts/' + font.name, 'font/woff2')
+REPORT_POLICY = ("default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob: data:; "
+                 "img-src blob: data:; media-src blob: data:; font-src blob: data:; connect-src 'none'; "
+                 "worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+                 "frame-ancestors 'self'; sandbox allow-scripts")
 UUID = r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
-THREAD = re.compile(rf'/api/threads/({UUID})(?:/(send|open|receipt|file|requests|decide|guide|queue|respond|interrupt|rename))?')
+THREAD = re.compile(rf'/api/threads/({UUID})(?:/(send|open|receipt|file|changes|summary|undo|requests|decide|guide|queue|respond|interrupt|rename))?')
 READ_THREAD = re.compile(rf'/api/threads/{UUID}')
 
 
@@ -177,8 +190,9 @@ def thread_title(row):
 
 def thread_row(row):
     result = {'id': row['id'], 'title': thread_title(row)}
-    if type(row.get('updatedAt')) is int and row['updatedAt'] > 0:
-        result['updatedAt'] = row['updatedAt']
+    for field in ('updatedAt','createdAt'):
+        if type(row.get(field)) is int and row[field]>0:
+            result[field] = row[field]
     return result
 
 
@@ -196,6 +210,72 @@ def checked_selection(native, choice):
                 and choice['tier'] in [None]+[tier['id'] for tier in option['tiers']]):
             return choice
     raise ValueError('所选组合已不可用')
+
+
+def undo_id(sid,turn):
+    return str(uuid.uuid5(uuid.UUID(sid),'undo:'+turn))
+
+
+def undo_request(app,thread,session_key,body,authorize):
+    sid = thread['id']
+    turn,ticket = body.get('turn'),body.get('ticket')
+    if (set(body) not in ({'turn'},{'turn','ticket'}) or not isinstance(turn,str)
+            or not re.fullmatch(UUID,turn) or 'ticket' in body and
+            (not isinstance(ticket,str) or not re.fullmatch(r'[0-9a-f]{32}',ticket))):
+        raise ValueError
+    key = undo_id(sid,turn)
+    with app.native.lock:
+        authorize()
+        history = app.native.turns(sid,None)['data']
+        if (not history or history[0]['id']!=turn or history[0]['status']!='completed'
+                or not finished_turn(history[0]) or app.native.waiting(sid)
+                or work_status(app.codex_home,thread,history[0]).get('workState')=='inProgress'):
+            raise Conflict('只可撤销最近已完成的一轮，请先等当前任务和队列结束。')
+        if app.receipts.get(sid,key)!='missing':
+            raise Conflict('撤销已提交，请刷新会话确认结果。')
+        checks = app.receipts.undo_checks
+        now = time.monotonic()
+        for owner in list(checks):
+            if checks[owner][0]<now:
+                del checks[owner]
+        if ticket:
+            prior = checks.pop(session_key,None)
+            if not prior or prior[1:3]!=(key,ticket):
+                raise Conflict('确认已失效，请重新核对文件。')
+        try:
+            files = turn_edits.plan(thread['cwd'],history[0])
+        except (ValueError,OSError):
+            raise Conflict('存在冲突或无法逐行核对的文件，整轮未撤销。') from None
+        fingerprint = turn_edits.fingerprint(files)
+        authorize()
+        if not ticket:
+            ticket = uuid.uuid4().hex
+            checks[session_key] = (now+120,key,ticket,fingerprint)
+            return {'ticket':ticket,'files':[file.summary() for file in files]}
+        if fingerprint!=prior[3]:
+            raise Conflict('确认期间文件已变化，整轮未撤销。')
+
+        def recheck():
+            latest = app.native.turns(sid,None)['data']
+            current = app.native.thread(sid)
+            if (not latest or latest[0]['id']!=turn or latest[0].get('status')!='completed'
+                    or current.get('cwd')!=thread.get('cwd') or app.native.waiting(sid)
+                    or work_status(app.codex_home,current,latest[0]).get('workState')=='inProgress'):
+                raise NotSent('任务或队列已变化，整轮未撤销。')
+            authorize()
+
+        def restore():
+            try:
+                turn_edits.apply_plan(files,recheck)
+            except NativeError:
+                raise NotSent('无法确认任务状态，整轮未撤销。') from None
+            except (ValueError,OSError):
+                raise NotSent('有文件已变化或不可写，整轮未撤销。') from None
+            except RuntimeError as err:
+                raise Conflict(str(err)) from None
+
+        status = app.receipts.submit(sid,key,['undo',turn,fingerprint],restore)
+        return {'status':status}
 
 
 def finished_turn(turn):
@@ -292,6 +372,8 @@ class Gateway(ThreadingHTTPServer):
             result.update(readOnly=session['readOnly'], deviceUntil=session['expires'],
                           trusted=session['remember'], quota=bool(result.get('quota') and not session['readOnly']),
                           commandApproval=self.auth.can_approve(session))
+        if result.get('quota') and hasattr(self.native, 'quota_overview'):
+            result['quotaOverview'] = True
         return result
 
 
@@ -314,7 +396,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, data, content_type='application/json; charset=utf-8', *,
-              cache='no-store', cookie=None, etag=False, base=None, pages=None, preview_only=False):
+              cache='no-store', cookie=None, etag=False, base=None, pages=None, preview_only=False,
+              report_frame=False, frame_origin=None, asset_type=None):
         if status >= 400 and self.command == 'GET' and 'text/html' in self.headers.get('Accept', ''):
             match = THREAD.fullmatch(self.path.partition('?')[0])
             if match and match[2] == 'file':
@@ -329,20 +412,33 @@ class Handler(BaseHTTPRequestHandler):
         if tag and self.headers.get('If-None-Match') == tag:
             status, body = 304, b''
         compress = (len(body) > 750 and 'gzip' in self.headers.get('Accept-Encoding', '')
-                    and not content_type.startswith(('font/', 'image/', 'video/')))
+                    and not content_type.startswith(('font/', 'image/', 'video/')) and not asset_type)
         if compress:
             body = gzip.compress(body, compresslevel=3, mtime=0)
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Cache-Control', cache)
+        if asset_type:
+            self.send_header('X-Report-Type',asset_type)
         if pages is not None:
             self.send_header('X-Preview-Pages', str(pages))
         if preview_only:
             self.send_header('X-Preview-Only', '1')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy',
-                         "default-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if report_frame:
+            policy = REPORT_POLICY
+            self.send_header('X-DNS-Prefetch-Control','off')
+            self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=(), payment=(), '
+                             'usb=(), display-capture=(), clipboard-read=(), clipboard-write=()')
+        else:
+            # Constrain navigations of the child itself, including same-site API URLs.
+            # Use the validated origin, never the incoming Host header.
+            frame = frame_origin+'/report-frame.html' if frame_origin else "'none'"
+            policy = ("default-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; "
+                      "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+                      "manifest-src 'self'; frame-src "+frame)
+        self.send_header('Content-Security-Policy',policy)
         if tag:
             self.send_header('ETag', tag)
         if compress:
@@ -424,7 +520,8 @@ class Handler(BaseHTTPRequestHandler):
                 content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-lan="true">', 1)
             if path == '/' and getattr(app, 'direct', False):
                 content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-direct="true">', 1)
-            return self.reply(200, content, kind, etag=True, cache=cache)
+            return self.reply(200, content, kind, etag=True, cache=cache, report_frame=path=='/report-frame.html',
+                              frame_origin=origin if path=='/' else None)
         jar = SimpleCookie()
         jar.load(self.headers.get('Cookie', ''))
         morsel = jar.get(app.cookie_name)
@@ -483,15 +580,81 @@ class Handler(BaseHTTPRequestHandler):
         if write and path == '/api/attachments' and not url.query:
             return self.upload(upload_root(),local_key,authorize)
 
-        def message(body, text):
-            if 'attachments' not in body:
-                return text
-            return phone_files.with_uploads(upload_root(),local_key,body['attachments'],text or '请查看附件。')
+        def catalog(thread=None, project=None):
+            if not hasattr(app.native,'skills'):
+                raise NotSent('电脑端暂不支持选择技能。')
+            standalone = project == 'standalone'
+            if thread is not None:
+                cwd = thread.get('cwd')
+            elif standalone:
+                # The fresh directory does not exist yet. Allow global skills only.
+                cwd = Path.home()
+            else:
+                try:
+                    _, (_, _, roots, index) = new_thread_choices(app)[project]
+                    cwd = roots[index]
+                except (IndexError, KeyError, ValueError, NativeError, OSError):
+                    raise NotSent('项目或目录已变化，请重新选择。') from None
+            options = app.native.skills(cwd,standalone=standalone)
+            authorize()
+            return options
+
+        def message(body, text, *, thread=None, project=None):
+            skills = []
+            if 'skills' in body:
+                ids = body['skills']
+                if (not isinstance(ids,list) or not ids or
+                        not all(isinstance(k,str) and re.fullmatch('[a-f0-9]{64}',k) for k in ids)
+                        or len(set(ids))!=len(ids)):
+                    raise ValueError
+                if 'steer' in body:
+                    raise NotSent('技能需要在新一轮载入，请选择排队。')
+                options = catalog(thread,project)
+                if any(k not in options for k in ids):
+                    raise NotSent('所选技能已停用或不属于当前项目。请移除后重新选择。')
+                skills = [options[k][1] for k in ids]
+                text = (phone_files.skill_prefix(skills)+' '+text.strip()).strip()
+                if len(text)>16000:
+                    raise NotSent('包含技能名称后超过 16000 字，请缩短消息。')
+            if 'attachments' in body:
+                text = phone_files.with_uploads(upload_root(),local_key,body['attachments'],text or '请查看附件。')
+            return [*input_parts(text),*skills] if skills else text
+
+        if not write and path == '/api/skills' and not read_only:
+            tid, ref = param('thread'), param('projectKey')
+            if tid and query == {'thread':[tid]} and re.fullmatch(UUID,tid):
+                options = catalog(thread=app.native.thread(tid))
+            elif ref and query == {'projectKey':[ref]} and re.fullmatch(r'standalone|[a-f0-9]{64}',ref):
+                options = catalog(project=ref)
+            else:
+                raise ValueError
+            return self.reply(200,{'skills':[row for row,_ in options.values()]})
 
         if not write and path == '/api/models' and not read_only:
             return self.reply(200, {'models':app.native.model_options()})
-        if not write and path == '/api/quota' and not read_only:
-            return self.reply(200, app.native.quota())
+        if path in ('/api/quota', '/api/quota/overview'):
+            overview = path == '/api/quota/overview'
+            if write or self.path not in (path, path + '?refresh=1'):
+                return self.reply(400, {'error':'额度请求无效'})
+            def allowed(device):
+                flags = app.session_view(device)
+                return (not flags['readOnly'] and flags.get('quota')
+                        and (not overview or flags.get('quotaOverview')))
+            if not allowed(session):
+                return self.reply(403, {'error':'此设备无权查看额度'})
+            fetch = app.native.quota_overview if overview else app.native.quota
+            try:
+                result = fetch(refresh=True) if url.query else fetch()
+            except (NativeError, OSError, KeyError, ValueError, TypeError, AttributeError):
+                result = None
+            fresh = app.auth.get(token, client)
+            if not fresh:
+                return self.reply(401, {'error':'请登录'})
+            if not allowed(fresh):
+                return self.reply(403, {'error':'此设备无权查看额度'})
+            if result is None or app.stopping.is_set():
+                return self.reply(503, {'error':'额度暂时不可用'})
+            return self.reply(200, result)
         if path == '/api/threads/new' and not read_only:
             if not hasattr(app.native, 'new_on_desktop'):
                 raise NotSent('该连接暂不支持新建会话。')
@@ -509,13 +672,13 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.body()
                 key, ref, text = body.get('id'),body.get('projectKey'),body.get('text')
                 live = body.get('live','selection' in body)
-                if (url.query or set(body) - {'id','projectKey','text','live','selection','attachments'} or type(live) is not bool
+                if (url.query or set(body) - {'id','projectKey','text','live','selection','attachments','skills'} or type(live) is not bool
                         or ('selection' in body and not live)
                         or not isinstance(key,str) or not re.fullmatch(UUID,key)
                         or not isinstance(ref,str) or not re.fullmatch(r'standalone|[a-f0-9]{64}',ref)
-                        or not isinstance(text,str) or len(text.strip()) > 16000 or (not text.strip() and not body.get('attachments'))):
+                        or not isinstance(text,str) or len(text.strip()) > 16000 or not (text.strip() or body.get('attachments') or body.get('skills'))):
                     raise ValueError('新会话需要选择项目或独立会话，并输入 1 到 16000 字。')
-                content = message(body,text.strip())
+                content = message(body,text.strip(),project=ref)
                 payload = ['new-live' if live else 'new',ref,content]
                 choice = None
                 if 'selection' in body:
@@ -587,8 +750,11 @@ class Handler(BaseHTTPRequestHandler):
             authorize()
         if not write and not action:
             cursor = param('cursor')
-            history = app.native.turns(sid, cursor)
-            page = page_view(history, read_only=read_only)
+            known = None
+            if not cursor and self.headers.get('A-IM') == 'roamdeck' and hasattr(app.native, 'poll_turns'):
+                known = app.updates.known_head((local_key, sid), self.headers.get('If-None-Match'))
+            history = app.native.poll_turns(sid, known) if known else app.native.turns(sid, cursor)
+            page = page_view(history, read_only=read_only, cwd=thread.get('cwd'))
             if not cursor:
                 page['title'] = thread_title(thread)
                 if not read_only and thread.get('model'):
@@ -601,14 +767,26 @@ class Handler(BaseHTTPRequestHandler):
                 if page['turns']:
                     current = page['turns'][0]
                     activity = work_status(app.codex_home, thread, current)
+                    if current.get('changes') and not read_only:
+                        previous = app.receipts.get(sid,undo_id(sid,current['id']))
+                        if previous=='accepted':
+                            current['undone'] = True
+                        elif (previous=='missing' and not page['queued'] and finished_turn(history['data'][0])
+                              and activity.get('workState')!='inProgress'):
+                            current['canUndo'] = True
                     if (not read_only and not page['queued'] and hasattr(app.native,'start_selected')
                             and finished_turn(history['data'][0]) and activity.get('workState') != 'inProgress'):
                         page['canStartLive'] = True
                     if activity.get('continuous'):
                         page['continuous'] = True
-                    if current['status'] == 'interrupted' and not current.get('ended') and activity.get('workState'):
-                        current['status'] = activity['workState']
-                        current['ended'] = current['status'] != 'inProgress'
+                    # A replay can leave a tool running after the matching turn ended.
+                    observed = activity.get('workState')
+                    if ((current['status'] == 'interrupted' and not current.get('ended') and observed)
+                            or (current['status'] == 'inProgress' and observed in ('completed','interrupted'))):
+                        current['status'] = observed
+                        current['ended'] = observed != 'inProgress'
+                        if activity.get('silent'):
+                            current['silent'] = True
                     source, computer = None, False
                     if (not read_only and hasattr(app.native,'steer_source')
                             and (current['status'] == 'inProgress' or
@@ -622,6 +800,19 @@ class Handler(BaseHTTPRequestHandler):
                         page['steerSource'] = source or 'desktop'
                         if source == 'shared' and hasattr(app.native, 'join_requests'):
                             computer = app.native.join_requests(sid, current['id'], approvals=approvals) == 'computer'
+                    if (not current.get('silent') and not current.get('ended')
+                            and current['status'] in ('inProgress','interrupted') and hasattr(app.native, 'compaction')):
+                        event = app.native.compaction(sid, current['id'])
+                        if event:
+                            marker = compaction_message(*event)
+                            messages = current['messages']
+                            for index, message in enumerate(messages):
+                                if message['role'] == 'compaction' and message['id'] == marker['id']:
+                                    if message['state'] == 'inProgress':
+                                        messages[index] = marker
+                                    break
+                            else:
+                                messages.append(marker)
                     if not read_only and (current['status'] == 'inProgress' or
                             (current['status'] == 'interrupted' and not current.get('ended'))):
                         cards = action_cards(app, thread, current['id'], approvals)
@@ -697,6 +888,39 @@ class Handler(BaseHTTPRequestHandler):
 
             state = app.receipts.submit(sid, key, ['respond', fp, turn, mode, values], respond)
             return self.reply(200, {'status':state})
+        if write and action == 'undo':
+            if url.query:
+                raise ValueError
+            result = undo_request(app,thread,(app.scope,local_key),self.body(),authorize)
+            return self.reply(200,result)
+        if action == 'summary':
+            turn, item = param('turn') or '', param('item') or ''
+            if (write or set(query)!={'turn','item'} or any(len(v)!=1 for v in query.values())
+                    or not re.fullmatch(UUID,turn) or not re.fullmatch(r'[\w.-]{1,200}',item)):
+                raise ValueError
+            authorize()
+            summary = public_summary(app.native.item(sid,turn,item))
+            if not summary:
+                return self.reply(404,{'error':'这一步没有可读的思考摘要。'})
+            if len(summary)>32768:
+                return self.reply(422,{'error':'这段摘要过长，请在电脑上查看。'})
+            authorize()
+            return self.reply(200,{'summary':summary})
+        if action == 'changes':
+            turn, item = param('turn') or '', param('item') or ''
+            if (write or set(query) != {'turn','item','index'} or any(len(v)!=1 for v in query.values())
+                    or not re.fullmatch(UUID,turn) or not re.fullmatch(r'[\w.-]{1,200}',item)
+                    or not re.fullmatch(r'[0-9]{1,6}',param('index') or '')):
+                raise ValueError
+            authorize()
+            original = app.native.item(sid,turn,item)
+            change = file_change(thread.get('cwd'),original,int(param('index')))
+            if not change:
+                return self.reply(404,{'error':'这项修改已不可用。'})
+            if len(change['diff'])>256*1024 or change['diff'].count('\n')>5000:
+                return self.reply(422,{'error':'本次差异过长，请在电脑上查看。'})
+            authorize()
+            return self.reply(200,change)
         if not write and action == 'file':
             turn, item = param('turn') or '', param('item') or ''
             if not re.fullmatch(UUID, turn) or not re.fullmatch(r'[\w.-]{1,200}', item):
@@ -708,21 +932,36 @@ class Handler(BaseHTTPRequestHandler):
             if 'preview' in query or 'resource' in query:
                 resources = param('resource').split('~') if 'resource' in query else []
                 media = 'video' if 'video' in query else 'image' if 'image' in query else None
+                layout,asset = param('layout'),param('asset')
+                version = param('dynamic')
+                names = self.headers.get_all('X-Report-Path',[])
+                if (names or version) and (extra!={'preview','dynamic'} or not re.fullmatch(r'[0-9a-f]{16}',version or '')
+                        or len(names)!=1 or not 0<len(names[0])<=6144 or not names[0].isascii()):
+                    raise ValueError
                 if (len(resources)>4 or any(not REPORT_KEY.fullmatch(key) for key in resources)
                         or (media and (param(media)!='1' or extra != {media,'resource'}))
-                        or (not media and (param('preview') != '1'
-                            or extra-{'preview','page','sheet','resource'}))):
+                        or (not media and (param('preview')!='1'
+                            or extra-{'preview','page','sheet','resource','layout','asset','dynamic'}))
+                        or (layout is not None and layout!='1')
+                        or (asset is not None and (not REPORT_KEY.fullmatch(asset)
+                            or extra-{'preview','resource','asset'}))):
                     raise ValueError
                 authorize()
-                linked = False
+                linked = only = False
                 try:
                     original = app.native.item(sid,turn,item)
                     _, kind, source = attachment(thread,original,index,app.codex_home,upload_root(),
                                                  preview_roots=lambda:preview_project_roots(app))
                     linked = kind == 'preview-only'
+                    only = linked or kind=='preview-report' or bool(resources)
+                    agent = original.get('type')=='agentMessage'
+                    if (asset and not agent) or (version and (not agent or only or read_only)):
+                        raise RestrictedDocument
                     view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'),
                                    linked=linked, resources=resources, image=media=='image', video=media=='video',
-                                   allow_files=original.get('type')=='agentMessage')
+                                   allow_files=agent,layout=bool(layout and agent),asset=asset,
+                                   project_root=attachment_root(thread) if agent and not linked and kind!='preview-report' else None,
+                                   dynamic=(version,unquote(names[0],errors='strict')) if version else None)
                 except (OutsideProject, RestrictedDocument):
                     return self.reply(404, {'error':'此文件不在可预览范围内，请在电脑上打开。'})
                 except MissingAttachment:
@@ -733,15 +972,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(403, {'error':'电脑无法读取该文件，请检查文件权限。'})
                 except Unavailable as exc:
                     reason = str(exc)
-                    if linked or resources:
+                    if only or layout or asset or version:
                         reason = reason.replace('请下载原件查看','请在电脑上查看')
-                    return self.reply(422, {'error':reason,'previewOnly':bool(linked or resources)})
+                    return self.reply(422, {'error':reason,'previewOnly':only})
                 authorize()
+                if view['kind']=='asset':
+                    return self.reply(200,view['data'],'application/octet-stream',preview_only=True,
+                                      asset_type=view.get('mime'))
                 if view['kind'] in ('image','video'):
                     return self.reply(200,view['image'],view['mime'])
                 if view['kind'] == 'pdf':
                     return self.reply(200,view['image'],'image/png',pages=view['pages'],preview_only=linked)
-                if linked or resources:
+                if only:
                     view['previewOnly'] = True
                 return self.reply(200,view)
             if extra not in (set(),{'image'},{'check'}):
@@ -797,12 +1039,12 @@ class Handler(BaseHTTPRequestHandler):
             body = self.body()
             op, text = body.get('id'), body.get('text')
             if (not isinstance(op, str) or not re.fullmatch(UUID, op) or not isinstance(text, str)
-                    or len(text.strip()) > 16000 or (not text.strip() and not body.get('attachments'))):
+                    or len(text.strip()) > 16000 or not (text.strip() or body.get('attachments') or body.get('skills'))):
                 raise ValueError('请输入 1 至 16000 字和有效的提交编号')
-            if ((set(body)-{'id','text','attachments'}) not in (set(),{'steer'},{'selection'},{'liveAfter'},{'queueOnly'})
+            if ((set(body)-{'id','text','attachments','skills'}) not in (set(),{'steer'},{'selection'},{'liveAfter'},{'queueOnly'})
                     or ('queueOnly' in body and body['queueOnly'] is not True)):
                 raise ValueError('发送方式无效')
-            text = message(body,text)
+            text = message(body,text,thread=thread)
             if 'steer' in body:
                 turn = body['steer']
                 if not isinstance(turn,str) or not 0 < len(turn) <= 160:

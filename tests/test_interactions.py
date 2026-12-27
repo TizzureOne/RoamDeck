@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from chat import present
+from chat import page_view, present
 from desktop_smoke import Gateway, Phone, password_record
 from interactions import (ASYNC, COMMAND, END_REPLY, QUESTION, REPLY, Inbox, answers_for,
                           desktop_approval, desktop_cards, desktop_message, desktop_reply, questions)
@@ -350,6 +350,24 @@ class DesktopTests(unittest.TestCase):
             answer=desktop_message(card,{'0':'A','1':'已答'})
             self.add('response_item',type='message',role='user',content=[{'type':'input_text','text':answer}])
         self.assertFalse(desktop_cards(self.home,self.row))
+
+    def test_replies_have_question_answer_pairs_but_no_request_ids(self):
+        card,=desktop_cards(self.home,self.row,'live',include_call=True)
+        raw=desktop_message(card,{'0':'B','1':'具体说明\n第二行'})
+        def view(*texts, read_only=False):
+            item={'type':'userMessage','id':'r','content':[{'type':'text','text':s} for s in texts]}
+            turn={'id':'t','status':'completed','items':[item]}
+            return page_view({'data':[turn],'nextCursor':None},read_only=read_only)['turns'][0]['messages'][0]
+        row=view(raw)
+        self.assertEqual(row['role'],'user')
+        self.assertEqual(row['questionReplies'],[{'question':'处理方式','answer':'B'},
+                                                  {'question':'补充说明','answer':'具体说明\n第二行'}])
+        self.assertEqual(row,view(raw,read_only=True))
+        self.assertNotIn('questionItemId',repr(row))
+        self.assertNotIn(card['call'],repr(row))
+        self.assertNotIn('questionReplies',view(row['text']))
+        self.assertNotIn('questionReplies',view(raw,'另外再说一句'))
+        self.assertNotIn('questionReplies',view(raw[:-4]))
 
     def test_only_same_account_turn_and_unanswered_desktop_questions(self):
         card,=desktop_cards(self.home,self.row,'live')

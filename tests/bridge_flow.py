@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 from desktop_smoke import Gateway, password_record
 from mobile import Handler, ROOT
+from chat import annotated_request
+from interactions import desktop_message
 sys.path.insert(0, str(ROOT / 'desktop'))
 from lan import LanGateway, private_networks
 from test_preview import sample_pdf
@@ -33,7 +35,8 @@ class Demo:
         for layer in ('a','b'):
             (directory/'shots'/f'1_{layer}_front.png').write_bytes(pixels)
         (directory / '预览.html').write_text(
-            '<style>body{display:none}</style><script>throw Error("report script ran")</script>'
+            '<style>body{visibility:hidden}</style><script>document.addEventListener("DOMContentLoaded",()=>{'
+            'document.body.style.visibility="visible";document.body.dataset.interactive="ready";});</script>'
             '<h1>测试报告</h1><nav><a href="#photo">跳到截图</a></nav><table><tr><td>结果</td></tr></table>'
             '<figure id="photo"><a href="图标 预览 (小).png"><img src="图标 预览 (小).png" alt="对照图">'
             '<svg viewBox="0 0 192 192"><circle cx="95" cy="96" r="40" stroke="#00ff00"/></svg></a></figure>'
@@ -42,12 +45,16 @@ class Demo:
             '<input type="radio" id="two"><label for="two">二</label><div>首屏</div>'
             f'<div><button><img src="data:image/png;base64,{encoded}" alt="细节"></button></div></div>'
             '<button data-size="1">1</button><figure><img id="x"><img id="y"></figure><input type="range">'
-            '<script>z=b.dataset.size;cam.add(new Option("正面","front"));'
+            '<script type="text/plain">z=b.dataset.size;cam.add(new Option("正面","front"));'
             'for(const [v,id] of [["a","x"],["b","y"]]) img.src="shots/"+z+"_"+v+"_"+cam.value+".png"</script>',
             encoding='utf-8')
         (directory / '报告.pdf').write_bytes(sample_pdf())
         self.history = []
         self.files, self.sent = [], []
+        card = {'call':'fixture', 'questions':[{'key':'0','title':'要检查什么？','other':True}]}
+        self.turn(desktop_message(card, {'0':r'检查 \(g=0\) 的排版'}),
+                  r'\[\begin{aligned}V &= g \\ H &= 1-g &&\text{（说明）}\end{aligned}\]'
+                  '\n\n' r'\[\boxed{V+H=1}\]')
         self.turn('再帮我核对一下手机端，重点看断线恢复和小屏显示。',
                   '## 手机端检查结果\n3 种屏幕宽度下，输入框和发送按钮都能完整显示。\n\n'
                   '| 项目 | 结果 |\n| --- | --- |\n| 断线恢复 | 没有重复发送 |\n| 横屏阅读 | 保留只读标识 |\n\n'
@@ -110,7 +117,8 @@ def run(address=None, port=0):
                                    input=json.dumps(payload),text=True,check=True,timeout=75)
                     assert dropped == [True]
                     assert len(demo.files) == 13
-                    assert [text for _,text in demo.sent] == ['测试消息一','测试消息二']
+                    assert [annotated_request(text) for _,text in demo.sent] == [
+                        ('测试消息一',[]), ('测试消息二',[{'quote':'测试回信 1','comment':'请检查这句。'}])]
                     assert all(uuid.UUID(op).version == 4 for op,_ in demo.sent)
                     if address:
                         assert server.auth.code != password

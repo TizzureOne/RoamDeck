@@ -12,7 +12,7 @@ from message_format import display_text, quiet_heartbeat
 from phone_files import MIMES, document_refs, trusted_image, uploaded_reference
 from interactions import desktop_reply
 from preview import DOCUMENTS
-from reports import PRIVATE_NAME
+from reports import PRIVATE_NAME, protected_part
 
 
 class OutsideProject(KeyError):
@@ -31,6 +31,7 @@ class Receipts:
     """Only this gateway's receipts. Never opens a Codex database."""
 
     def __init__(self, directory):
+        self.undo_checks = {}
         self.path = directory / 'receipts.sqlite'
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS receipts '
@@ -121,7 +122,7 @@ def annotated_request(raw):
         return raw, []
 
 
-def present(item, notes=None, file_spans=None):
+def present(item, notes=None, file_spans=None, question_replies=None):
     """Return display text and attachment descriptors, without opening any file."""
     role = item.get('type', '')
     refs = []
@@ -188,6 +189,8 @@ def present(item, notes=None, file_spans=None):
                 refs.extend(document_refs(raw))
                 replies = desktop_reply(raw)
                 if replies:
+                    if question_replies is not None:
+                        question_replies.extend({'question': q, 'answer': a} for _, _, q, a in replies)
                     parts.append('\n\n'.join(q + '\n我的回答是 ' + a for _, _, q, a in replies))
                 else:
                     parts.append(format_text(raw))
@@ -213,7 +216,8 @@ def ref_path(raw):
         raw = uri.path
     # Markdown references to a source line still open the original file.
     raw = re.sub(r'#L\d+(?:-L?\d+)?$', '', raw)
-    return re.sub(r':\d+(?::\d+)?$', '', unquote(raw))
+    raw = unquote(raw)
+    return re.sub(r'(?i)(\.html?)[?#].*$',r'\1',re.sub(r':\d+(?::\d+)?$', '', raw))
 
 
 def external_url(raw):
@@ -232,11 +236,17 @@ def external_url(raw):
     return authority, quote(target, safe="/:?#[]@!$&'()*+,;=%")
 
 
+def computer_link(raw):
+    host = (urlsplit(raw).hostname or '').rstrip('.').lower()
+    return host in ('localhost','::1','0.0.0.0') or bool(re.fullmatch(r'127(?:\.\d{1,3}){1,3}',host))
+
+
 def file_hint(raw):
     """Classify a label without opening any local or remote resource."""
     try:
         if raw.startswith(('https://', 'http://')):
-            return {'kind':'link', 'host':external_url(raw)[0]}
+            host = external_url(raw)[0]
+            return {'kind':'computer'} if computer_link(raw) else {'kind':'link','host':host}
         if raw[:5].lower() == 'data:':
             image = raw[5:64].partition(';')[0].lower() in MIMES.values()
         else:
@@ -255,36 +265,173 @@ ACTIVITY_TYPES = {
 }
 
 
-def page_view(source, *, read_only=False):
+def change_name(cwd, raw):
+    """Display only project-relative labels. Never open a path from a patch."""
+    if not cwd or not isinstance(raw,str) or not raw or len(raw)>1024:
+        return None
+    root, path = Path(str(cwd).removeprefix('\\\\?\\')), Path(raw.removeprefix('\\\\?\\'))
+    if (not root.is_absolute() or root in (root.parent,Path.home())
+            or str(root).startswith(('\\\\','//')) or path.anchor and not path.is_absolute()):
+        return None
+    try:
+        local = (root / path).relative_to(root)
+    except ValueError:
+        return None
+    if not local.parts or local.suffix.lower() in ('.key','.pem','.pfx','.p12','.kdbx','.jks'):
+        return None
+    if any((p.startswith('.') and p != '.work') or p.endswith((' ','.')) or PRIVATE_NAME.search(p)
+           or re.search(r'[:\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]',p) for p in local.parts):
+        return None
+    return local.as_posix()
+
+
+def file_change(cwd, item, index):
+    """Read native patch data only, never command output or the working tree."""
+    changes = item.get('changes') or []
+    if (item.get('type') != 'fileChange' or item.get('status') != 'completed'
+            or not 0 <= index < len(changes)):
+        return None
+    change = changes[index]
+    kind = change.get('kind') or {}
+    action = kind.get('type')
+    move = kind.get('move_path') or kind.get('movePath')
+    name = change_name(cwd,change.get('path'))
+    if move and name:
+        name = change_name(cwd,move)
+    diff = change.get('diff')
+    if not name or action not in ('add','delete','update') or not isinstance(diff,str) or '\0' in diff:
+        return None
+    # Updates contain unified hunks. Added/deleted files may carry the whole text.
+    start = re.search(r'(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@',diff)
+    if start and (action == 'update' or not start.start() or diff.startswith(('--- ','diff --git '))):
+        lines = diff[start.start():].splitlines()
+    elif action in ('add','delete'):
+        prefix = '+' if action == 'add' else '-'
+        lines = [prefix+line for line in diff.splitlines()]
+    elif move and not diff:
+        lines = []
+    else:
+        return None
+    return {'name':name,'kind':'move' if move else action,'plus':sum(line.startswith('+') for line in lines),
+            'minus':sum(line.startswith('-') for line in lines),'diff':'\n'.join(lines)}
+
+
+def change_summary(items, cwd):
+    files = {}
+    for item in items:
+        if (item['type'] != 'fileChange' or item.get('status') != 'completed'
+                or not re.fullmatch(r'[\w.-]{1,200}',item.get('id',''))):
+            continue
+        for index in range(len(item.get('changes') or [])):
+            edit = file_change(cwd,item,index)
+            if not edit:
+                continue
+            key = Path(edit['name'])
+            row = files.setdefault(key,{'name':edit['name'],'refs':[],'plus':0,'minus':0})
+            row['refs'].append([item['id'],index])
+            row['plus'] += edit['plus']
+            row['minus'] += edit['minus']
+    return list(files.values())
+
+
+STEP_KINDS = {
+    'reasoning':'thinking', 'commandExecution':'command', 'fileChange':'edit', 'webSearch':'web',
+    'mcpToolCall':'tool', 'dynamicToolCall':'tool', 'collabAgentToolCall':'collaborate',
+}
+
+
+def public_summary(item):
+    # App Server separates the readable summary from the private content blocks.
+    parts = item.get('summary')
+    if item.get('type')!='reasoning' or not isinstance(parts,list):
+        return ''
+    return DATA.sub('〔附件〕','\n\n'.join(p.strip() for p in parts if isinstance(p,str) and p.strip()))
+
+
+def activity_step(item):
+    kind = STEP_KINDS[item['type']]
+    step = {'kind':kind}
+    if kind=='thinking':
+        if re.fullmatch(r'[\w.-]{1,200}',item.get('id','')) and public_summary(item):
+            step['summary'] = item['id']
+    elif kind=='command':
+        actions = {a.get('type') for a in item.get('commandActions') or [] if isinstance(a,dict)}
+        if len(actions)==1 and actions <= {'read','listFiles','search'}:
+            step['kind'] = actions.pop()
+    state = item.get('status')
+    if state in ('completed','inProgress','failed','declined','cancelled','interrupted'):
+        step['state'] = state
+    ms = item.get('durationMs')
+    if type(ms) is int and 0<=ms<2**53:
+        step['ms'] = ms
+    return step
+
+
+def compaction_message(item_id, state):
+    label = {'inProgress': '正在压缩上下文…', 'completed': '上下文已压缩',
+             'failed': '上下文压缩失败', 'interrupted': '上下文压缩已中断'}[state]
+    return {'id': item_id, 'role': 'compaction', 'state': state, 'text': label, 'files': []}
+
+
+def page_view(source, *, read_only=False, cwd=None):
     turns = []
     for turn in source['data']:
         rows = []
-        counts = {}
+        counts, steps = {}, []
         for item in turn['items']:
-            # Only send category totals, never tool arguments, output or reasoning.
-            activity = ACTIVITY_TYPES.get(item['type'])
-            if activity and not read_only:
-                if not counts:
+            if item['type'] == 'contextCompaction':
+                # A historical checkpoint may have no timestamps. An explicit
+                # completion remains valid even when later work in this turn fails.
+                state = item.get('status')
+                if state not in ('failed', 'interrupted', 'completed'):
+                    if item.get('completedAtMs') or turn['status'] == 'completed':
+                        state = 'completed'
+                    elif turn.get('completedAt') or turn['status'] == 'failed':
+                        state = 'failed' if turn['status'] == 'failed' else 'interrupted'
+                    elif state == 'inProgress' or item.get('startedAtMs'):
+                        state = 'inProgress'
+                    else:
+                        state = 'completed'
+                rows.append(compaction_message(item['id'], state))
+                continue
+            # Keep the timeline lightweight. No arguments, logs, raw reasoning,
+            # search queries or summary text in the synchronized transcript.
+            if item['type'] in STEP_KINDS and not read_only:
+                if not steps:
                     summary = {'id':item['id'], 'role':'activity', 'files':[]}
                     rows.append(summary)
-                counts[activity] = counts.get(activity,0) + 1
+                activity = ACTIVITY_TYPES.get(item['type'])
+                if activity:
+                    counts[activity] = counts.get(activity,0) + 1
+                steps.append(activity_step(item))
                 continue
             if item['type'] == 'plan' and not read_only and item.get('text'):
                 rows.append({'id':item['id'], 'role':'plan', 'text':DATA.sub('〔附件〕',item['text']), 'files':[]})
                 continue
-            notes, spans = [], []
-            text, refs = present(item, notes, spans)
+            notes, spans, replies = [], [], []
+            text, refs = present(item, notes, spans, replies)
             if text or refs or notes:
                 rows.append({'id': item['id'], 'role': 'user' if item['type'] == 'userMessage' else 'codex',
                              'text': text, 'files': [name for name, _ in refs]})
                 if notes:
                     rows[-1]['annotations'] = notes
+                # Only a complete reply gets special treatment. Never hide a user's
+                # additional text, or promote a similarly worded draft to an answer.
+                if replies and not notes and text == '\n\n'.join(
+                        r['question'] + '\n我的回答是 ' + r['answer'] for r in replies):
+                    rows[-1]['questionReplies'] = replies
                 if refs and not read_only:
                     rows[-1]['fileHints'] = [file_hint(raw) for _, raw in refs]
                     if spans:
                         rows[-1]['fileSpans'] = spans
-        if counts:
-            summary['text'] = ' · '.join(f'{label} {count} 次' for label,count in counts.items())
+        if steps:
+            summary['text'] = ' · '.join(f'{label} {count} 次' for label,count in counts.items()) or '思考'
+            summary['steps'] = steps[-100:]
+            if len(steps)>100:
+                summary['earlier'] = len(steps)-100
+            start,end = turn.get('startedAt'),turn.get('completedAt')
+            if type(start) is int and type(end) is int and 0<start<=end:
+                summary['seconds'] = end-start
         if rows:
             start, end = turn.get('startedAt'), turn.get('completedAt')
             if rows[0]['role'] == 'user' and type(start) is int and start > 0:
@@ -308,6 +455,10 @@ def page_view(source, *, read_only=False):
                     view['activityAt'] = stamp
                 if last.get('status') == 'inProgress':
                     view['status'] = 'inProgress'
+        if cwd and not read_only and turn['status']=='completed' and not view.get('silent'):
+            edits = change_summary(turn['items'],cwd)
+            if edits:
+                view['changes'] = edits
         turns.append(view)
     return {'turns': turns, 'next': source.get('nextCursor')}
 
@@ -328,6 +479,15 @@ def linked_document(path, item, codex_home, project_roots):
                for root in project_roots())
 
 
+def attachment_root(thread):
+    cwd = thread['cwd']
+    extended = '\\\\?\\'
+    root = Path(cwd[4:] if cwd.startswith(extended) and re.match(r'^[A-Za-z]:[/\\]', cwd[4:]) else cwd)
+    if not root.is_absolute() or str(root).startswith(('//', '\\\\')) or '..' in root.parts:
+        raise ValueError('此工程附件请在桌面查看')
+    return root
+
+
 def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=None):
     refs = present(item)[1]
     if not 0 <= index < len(refs):
@@ -340,6 +500,8 @@ def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=N
             raise ValueError('此内嵌附件请在桌面查看')
         return name, mime, base64.b64decode(match[2], validate=True)
     if raw.startswith(('http://', 'https://')):
+        if computer_link(raw):
+            raise OutsideProject('这个链接只能在电脑上打开。')
         return name, 'external', external_url(raw)[1]
     path = ref_path(raw)
     extended = '\\\\?\\'
@@ -349,19 +511,34 @@ def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=N
         path = path[1:]
     if path.startswith(('//', '\\\\')) or ':' in re.sub(r'^[A-Za-z]:[/\\]', '', path):
         raise ValueError('此附件请在桌面查看')
-    cwd = thread['cwd']
-    root = Path(cwd[4:] if cwd.startswith(extended) and re.match(r'^[A-Za-z]:[/\\]', cwd[4:]) else cwd)
-    if not root.is_absolute() or str(root).startswith(('//', '\\\\')):
-        raise ValueError('此工程附件请在桌面查看')
+    root = attachment_root(thread)
+    html = Path(path).suffix.lower() in ('.html','.htm')
+    if html:
+        if '..' in Path(path).parts or protected_part(Path(path).name):
+            raise OutsideProject('此报告不在可预览范围内。')
+        # A relative Codex visualization reference is scoped to the current
+        # thread by the same dated and undated checks as an absolute link.
+        match = re.fullmatch(r'(?:~/)?\.codex/visualizations/(.+)',path.replace('\\','/'),re.I)
+        if match and item.get('type')=='agentMessage':
+            path = str(codex_home/'visualizations'/match[1])
     roots = [root.resolve(), (codex_home / 'visualizations' / thread['id']).resolve(),
              (codex_home / 'generated_images' / thread['id']).resolve()]
-    resolved = (root / path).resolve()
+    original = root / path
+    resolved = original.resolve()
+    if html and original != resolved:
+        raise OutsideProject('报告路径包含重定向，请在电脑上查看。')
     relative = next((resolved.relative_to(r) for r in roots if r in resolved.parents), None)
     visuals = (codex_home / 'visualizations').resolve()
-    if relative is None and visuals in resolved.parents:
+    if visuals in resolved.parents and (relative is None or html):
         dated = resolved.relative_to(visuals)
-        if re.match(r'^\d{4}/\d{2}/\d{2}/' + re.escape(thread['id']) + '/', dated.as_posix()):
+        if re.match(r'^(?:\d{4}/\d{2}/\d{2}/)?'+re.escape(thread['id'])+'/',dated.as_posix()):
             relative = dated
+        elif html:
+            raise OutsideProject('报告属于其他会话。')
+    if (html and relative and preview_roots is not None and item.get('type')=='agentMessage'
+            and relative.parts[0]=='.work' and len(relative.parts)>1 and root.resolve() in resolved.parents
+            and not any(p.startswith('.') or protected_part(p) for p in relative.parts[1:])):
+        return name, 'preview-report', original
     outside = (relative is None or any(p.startswith('.') for p in relative.parts)
                or resolved == codex_home / 'AGENTS.md')
     if outside and preview_roots is not None and linked_document(Path(path),item,codex_home,preview_roots):

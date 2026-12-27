@@ -317,6 +317,7 @@ class Inbox:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.pending = {}
+        self.compactions = {}
         self.closed = False
         self.latest_turn = None
 
@@ -324,6 +325,7 @@ class Inbox:
         with self.lock:
             self.closed = True
             self.pending.clear()
+            self.compactions.clear()
             self.changed.notify_all()
 
     def _prune(self):
@@ -340,6 +342,18 @@ class Inbox:
         with self.lock:
             if self.closed:
                 return
+            if method in ('item/started', 'item/completed'):
+                item, turn = data.get('item'), data.get('turnId')
+                if (isinstance(item, dict) and item.get('type') == 'contextCompaction'
+                        and isinstance(turn, str) and turn and isinstance(item.get('id'), str) and item['id']):
+                    # An open compaction is absent from thread/turns/list. Keep only
+                    # its identity and phase, never the replacement context.
+                    key = (tid, turn)
+                    state = 'completed' if method == 'item/completed' else 'inProgress'
+                    self.compactions[key] = (item['id'], state)
+                    if len(self.compactions) > 64:
+                        self.compactions.pop(next(iter(self.compactions)))
+                return
             if method == 'serverRequest/resolved':
                 key = data.get('requestId')
                 if type(key) in (str, int) and key in self.pending and self.pending[key]['thread'] == tid:
@@ -348,6 +362,10 @@ class Inbox:
             if method in ('turn/started', 'turn/completed', 'thread/closed'):
                 turn = data.get('turn') or {}
                 current = turn.get('id') if isinstance(turn, dict) else None
+                for key in list(self.compactions):
+                    if key[0] == tid and (method == 'thread/closed' or
+                            (current and (key[1] == current) == (method == 'turn/completed'))):
+                        del self.compactions[key]
                 # A dedicated turn reader owns one thread. Ignore a late completion
                 # of its previous turn after a queued follow-up has already begun.
                 if method == 'thread/closed' or (isinstance(current, str) and current and

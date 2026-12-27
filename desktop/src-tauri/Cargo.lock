@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "roamdeck"
-version = "0.25.2"
+version = "0.26.2"
 dependencies = [
  "serde_json",
  "tauri",

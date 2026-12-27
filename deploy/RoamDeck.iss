@@ -13,12 +13,16 @@
   #define Destination TestRoot + "\安装目录"
   #define DesktopLinks TestRoot + "\桌面"
   #define MenuLinks TestRoot + "\开始菜单"
+  #define StartupKey "Software\RoamDeck.InstallTest.Launch"
+  #define StartupPrefs TestRoot + "\startup.bin"
 #else
   #define AppKey "RoamDeck.Desktop"
   #define RunningMutex "local.neko.relay-sim"
   #define Destination "{localappdata}\Programs\RoamDeck"
   #define DesktopLinks "{userdesktop}"
   #define MenuLinks "{userprograms}"
+  #define StartupKey "Software\Microsoft\Windows\CurrentVersion\Run"
+  #define StartupPrefs "{localappdata}\NekoCodexMobile\startup.bin"
 #endif
 
 [Setup]
@@ -171,4 +175,16 @@ begin
   Problem := BusyMessage(ExpandConstant('{app}'));
   Result := Problem = '';
   if not Result then SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+end;
+
+{ Never touch sign-in settings during upgrade or repair. Remove only our
+  own exact command during uninstall. Preserve passwords, TLS and devices. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var Command: String;
+begin
+  if CurUninstallStep <> usPostUninstall then Exit;
+  if RegQueryStringValue(HKCU, '{#StartupKey}', 'RoamDeck', Command) and
+     (CompareText(Command, ExpandConstant('"{app}\RoamDeck.exe" --autostart')) = 0) then
+    RegDeleteValue(HKCU, '{#StartupKey}', 'RoamDeck');
+  DeleteFile(ExpandConstant('{#StartupPrefs}'));
 end;

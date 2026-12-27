@@ -173,7 +173,7 @@ class DirectTests(unittest.TestCase):
             self.assertEqual(opened,[(ip,'old'),(new,'old')])
             self.assertEqual(run.provider.last_sync(ip),0)
             self.assertGreater(run.provider.last_sync(new),0)
-            discover.assert_called_with('nic',new)
+            discover.assert_called_with('nic',new,timeout=60)
             discover.side_effect=DirectError('offline')
             with self.assertRaises(DirectError):
                 run._tick()
@@ -186,6 +186,45 @@ class DirectTests(unittest.TestCase):
             run.close()
             self.assertIsNone(run.auth.get(cookie))
             self.assertIsNotNone(Devices(self.state,DOMAIN,self.parent).get(cookie))
+
+    def test_slow_discovery_never_extends_live_address_check_deadline(self):
+        run=self.service()
+        run.nic,run.address='nic','2400:1234::1'
+        run.server=Mock()
+        run.thread=Mock()
+        run.checked_at=100
+        with patch('direct.time.monotonic', return_value=160), patch('direct.discover',side_effect=DirectError('timeout')) as probe:
+            with self.assertRaises(DirectError): run._tick()
+            probe.assert_called_once_with('nic','2400:1234::1',timeout=18)
+            self.assertIsNone(run.server)
+        run.server=Mock()
+        run.thread=Mock()
+        def after_gap(nic, address, *, timeout):
+            self.assertIsNone(run.server)
+            self.assertEqual(timeout,60)
+            raise DirectError('offline')
+        with patch('direct.time.monotonic',return_value=190), patch('direct.discover',side_effect=after_gap):
+            with self.assertRaises(DirectError): run._tick()
+
+    def test_refresh_cadence_includes_probe_time_and_retries_once_after_loss(self):
+        run=self.service()
+        run.server=Mock()
+        run.thread=Mock()
+        def lose():
+            run.address=None
+            run.server=None
+            raise DirectError('offline')
+        with patch.object(run,'_tick',return_value=None) as tick, patch.object(run.retry,'wait',side_effect=lambda _:run.stop.set()) as wait:
+            with patch('direct.time.monotonic',side_effect=[10,60]):
+                run.run()
+            wait.assert_called_once_with(10)
+            run.stop.clear()
+            tick.side_effect=lose
+            run.run()
+            wait.assert_called_with(5)
+            run.stop.clear()
+            run.run()
+            wait.assert_called_with(60)
 
     def test_failed_renewal_keeps_valid_listener_and_status_until_retry(self):
         run=self.service()
@@ -352,6 +391,10 @@ class DirectTests(unittest.TestCase):
                 response=conn.getresponse()
                 return response.status,response.read(),response.headers
         self.assertIn(b'data-direct="true"',call('/')[1])
+        quota_paths=('/api/quota','/api/quota/overview')
+        root.native.quota.return_value=root.native.quota_overview.return_value={'windows':[]}
+        for path in quota_paths:
+            self.assertEqual(call(path)[0],401)
         self.assertEqual(call('/api/auth')[0],401)
         self.assertEqual(call('/api/threads')[0],401)
         self.assertEqual(call('/api/threads/00000000-0000-0000-0000-000000000000/file')[0],401)
@@ -368,6 +411,9 @@ class DirectTests(unittest.TestCase):
         cookie=hdr['Set-Cookie'].split(';')[0]
         csrf=json.loads(data)['csrf']
         self.assertEqual(call('/api/threads',cookie=cookie)[0],200)
+        self.assertTrue(json.loads(data)['quotaOverview'])
+        for path in quota_paths:
+            self.assertEqual(call(path,cookie=cookie)[0],200)
         self.assertEqual(call('/api/attachments',b'no',cookie,'wrong')[0],403)
         self.assertEqual(call('/api/attachments',b'x'*150000,cookie,csrf)[0],200)
         self.assertEqual(call('/api/logout',{},cookie,'wrong')[0],403)
@@ -381,6 +427,8 @@ class DirectTests(unittest.TestCase):
         self.book.revoke(ident)
         self.assertEqual(call('/api/auth',cookie=cookie)[0],401)
         self.assertEqual(call('/api/threads',cookie=cookie)[0],401)
+        for path in quota_paths:
+            self.assertEqual(call(path,cookie=cookie)[0],401)
         self.book.pair(True)
         login.update(password=self.book.code,remember=False)
         status,data,hdr=call('/api/login',login)
@@ -390,6 +438,11 @@ class DirectTests(unittest.TestCase):
         cookie=hdr['Set-Cookie'].split(';')[0]
         csrf=json.loads(data)['csrf']
         self.assertEqual(call('/api/models',cookie=cookie)[0],403)
+        self.assertFalse(json.loads(data).get('quotaOverview'))
+        for path in quota_paths:
+            self.assertEqual(call(path,cookie=cookie)[0],403)
+        root.native.quota.assert_called_once()
+        root.native.quota_overview.assert_called_once()
         self.assertEqual(call('/api/attachments',b'no',cookie,csrf)[0],403)
         self.assertEqual(call('/api/threads/00000000-0000-0000-0000-000000000000/file?preview=1',cookie=cookie)[0],403)
         self.assertEqual(call('/api/threads/new',cookie=cookie)[0],403)

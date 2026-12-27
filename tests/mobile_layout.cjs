@@ -46,8 +46,9 @@ async function checkMode(browser, test, readOnly) {
     await page.getByText("如需审批，请在电脑的 Codex 中处理。", {exact: true}).waitFor();
     assert.equal(await page.locator("#compose").isVisible(), !readOnly);
     assert.equal(await page.locator("#approvalLogin").isVisible(), false);
-    const heading = (await page.locator("h1").innerText()).replace(/\s+/g, " ");
-    assert.equal(heading, readOnly ? "漫游终端 · 只读 RoamDeck" : "漫游终端 RoamDeck");
+    assert.ok(await page.locator("#title").isVisible());
+    assert.equal(await page.locator("#chatReadOnly").isVisible(), readOnly);
+    assert.equal(await page.locator("#openDrawer").isVisible(), true);
     for (const width of [320, 360, 412]) {
       await page.setViewportSize({width, height: 740});
       const dimensions = await page.evaluate(async () => {

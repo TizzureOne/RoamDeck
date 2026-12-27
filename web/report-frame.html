@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob: data:; img-src blob: data:; media-src blob: data:; font-src blob: data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>报告预览</title>
+</head>
+<body>
+<script>
+"use strict";
+// This static boot page runs at an opaque origin, with its own response CSP.
+// Hand over exactly one private port, before any report code is parsed.
+window.addEventListener("message",function connect(event) {
+  if (parent===window || event.source!==parent || event.data!=="roamdeck-report" || event.ports.length!==1) return;
+  window.removeEventListener("message",connect);
+  const port=event.ports[0], send=port.postMessage.bind(port);
+  const policy=document.querySelector("[http-equiv]").outerHTML;
+  const urls=new Map(), pending=new Map(), unavailable=new Set();
+  let shown=false, auto=false, assets=[], observer;
+  const create=URL.createObjectURL.bind(URL);
+  // WebRTC is not covered by connect-src. Reports don't need peer connections.
+  for (const key of ["RTCPeerConnection","webkitRTCPeerConnection","mozRTCPeerConnection"])
+    Object.defineProperty(window,key,{value:undefined,writable:false,configurable:false});
+
+  // Keep in-flight images separate from the bounded frame cache. A warmed
+  // image must already have its Blob URL when the report calls decode().
+  const assigned=new WeakMap(), recent=new Map();
+  let bytes=0, dynamic=false;
+  function relative(value) {
+    if (!dynamic || typeof value!=="string" || value.length>2048) return;
+    const id=value.split(/[?#]/,1)[0].replace(/^(?:\.\/)+/,"");
+    if (!/^\/|[\\:\x00-\x1f]/.test(id) && /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mp3|woff2?|[ot]tf)$/i.test(id)) return id;
+  }
+  function remember(id,blob) {
+    urls.set(id,create(blob));
+    if (typeof id!=="string") return;
+    recent.set(id,blob.size);
+    bytes+=blob.size;
+    while (recent.size>256 || bytes>128*1024*1024) {
+      const [old,size]=recent.entries().next().value;
+      bytes-=size;
+      recent.delete(old);
+      URL.revokeObjectURL(urls.get(old));
+      urls.delete(old);
+    }
+  }
+  function assign(el,value,write) {
+    const id=relative(value);
+    assigned.delete(el);
+    delete el.dataset.rdAsset;
+    delete el.dataset.rdFailed;
+    if (!id) return write(value);
+    const apply=url=>{
+      write(url);
+      if (el.localName==="source" && el.parentElement?.matches("video,audio")) el.parentElement.load();
+    };
+    if (urls.has(id)) {
+      const size=recent.get(id);
+      recent.delete(id);
+      recent.set(id,size);
+      return apply(urls.get(id));
+    }
+    const item={id};
+    assigned.set(el,item);
+    item.ready=request(id).then(url=>{
+      if (assigned.get(el)!==item) return false;
+      assigned.delete(el);
+      if (url) apply(url);
+      else el.dispatchEvent(new Event("error"));
+      return !!url;
+    });
+  }
+  function installMedia() {
+    const attr=Element.prototype.setAttribute, attrNS=Element.prototype.setAttributeNS;
+    const image=HTMLImageElement.prototype, decode=image.decode;
+    const isMedia=(el,name)=>name==="src" && /^(img|audio|video|source)$/.test(el.localName) ||
+      el.localName==="image" && (name==="href" || name==="xlink:href");
+    for (const proto of [image,HTMLMediaElement.prototype,HTMLSourceElement.prototype]) {
+      const src=Object.getOwnPropertyDescriptor(proto,"src");
+      Object.defineProperty(proto,"src",{...src,
+        get(){return assigned.get(this)?.id || src.get.call(this);},
+        set(value){assign(this,String(value),url=>src.set.call(this,url));}
+      });
+    }
+    image.decode=async function() {
+      const item=assigned.get(this);
+      if (item && !await item.ready) throw new DOMException("Image unavailable","EncodingError");
+      if (!item && this.dataset.rdAsset && !this.hasAttribute("src")) await show(this);
+      return decode.call(this);
+    };
+    Element.prototype.setAttribute=function(name,value) {
+      if (isMedia(this,String(name).toLowerCase()))
+        return assign(this,String(value),url=>attr.call(this,name,url));
+      return attr.call(this,name,value);
+    };
+    Element.prototype.setAttributeNS=function(ns,name,value) {
+      if (isMedia(this,String(name).toLowerCase()))
+        return assign(this,String(value),url=>attrNS.call(this,ns,name,url));
+      return attrNS.call(this,ns,name,value);
+    };
+    const remove=Element.prototype.removeAttribute;
+    Element.prototype.removeAttribute=function(name) {
+      if (isMedia(this,String(name).toLowerCase())) assigned.delete(this);
+      return remove.call(this,name);
+    };
+    const svg=window.SVGImageElement?.prototype, animated=window.SVGAnimatedString?.prototype;
+    const href=svg && Object.getOwnPropertyDescriptor(svg,"href");
+    const base=animated && Object.getOwnPropertyDescriptor(animated,"baseVal");
+    if (href?.configurable && base?.configurable && base.set) {
+      const owners=new WeakMap();
+      Object.defineProperty(svg,"href",{...href,get(){
+        const value=href.get.call(this);
+        owners.set(value,this);
+        return value;
+      }});
+      Object.defineProperty(animated,"baseVal",{...base,set(value){
+        const el=owners.get(this);
+        if (el) assign(el,String(value),url=>base.set.call(this,url));
+        else base.set.call(this,value);
+      }});
+    }
+    // Several reports build the comparison grid with HTML strings. Parse
+    // these in an inert template so a relative src never starts a network load.
+    const html=Object.getOwnPropertyDescriptor(Element.prototype,"innerHTML");
+    Object.defineProperty(Element.prototype,"innerHTML",{...html,set(value) {
+      if (typeof value!=="string" || !/<(?:img|image|audio|video|source)\b/i.test(value) ||
+          !this.matches("div,section,article,main,aside,figure,span,a,li,picture,button,dialog,details"))
+        return html.set.call(this,value);
+      const template=document.createElement("template");
+      html.set.call(template,value);
+      for (const el of template.content.querySelectorAll("img,video,audio,source,image")) {
+        const key=el.localName==="image" ? (el.hasAttribute("href") ? "href" : "xlink:href") : "src";
+        const src=el.getAttribute(key);
+        if (!relative(src)) continue;
+        remove.call(el,key);
+        el.setAttribute(key,src);
+      }
+      this.replaceChildren(template.content);
+    }});
+  }
+
+  function request(id) {
+    if (urls.has(id)) return Promise.resolve(urls.get(id));
+    if (!pending.has(id)) {
+      let resolve;
+      const promise=new Promise(done=>{resolve=done;});
+      pending.set(id,{promise,resolve});
+      send({type:"asset",id});
+    }
+    return pending.get(id).promise;
+  }
+  function supply(id,blob,temporary) {
+    if (!pending.has(id)) return;
+    if (blob) remember(id,blob);
+    if (Number.isInteger(id)) {
+      if (blob || temporary) unavailable.delete(id);
+      else unavailable.add(id);
+    }
+    pending.get(id).resolve(urls.get(id));
+    pending.delete(id);
+  }
+  const nativeAttribute=Element.prototype.setAttribute;
+  const target=el=>el.localName==="source" ? el.parentElement : el;
+  async function show(el) {
+    if (el.dataset.rdLoaded) return;
+    const id=Number(el.dataset.rdAsset);
+    if (!Number.isInteger(id) || !assets[id]) return;
+    const url=await request(id);
+    if (el.dataset.rdLoaded || el.dataset.rdAsset!==String(id)) return;
+    if (!url) {
+      el.dataset.rdFailed="true";
+      el.title="配图暂时不可用，点按重试";
+      return;
+    }
+    el.dataset.rdLoaded="true";
+    if (el.dataset.rdFailed) el.removeAttribute("title");
+    delete el.dataset.rdFailed;
+    if (el.dataset.rdSet) el.srcset=url;
+    else nativeAttribute.call(el,"src",url);
+    const media=target(el);
+    if (media?.matches("video,audio")) media.load();
+  }
+  let elements=[];
+  function showAutomatic(el) {
+    const id=Number(el.dataset.rdAsset);
+    if (!unavailable.has(id) && assets[id]?.mime.startsWith("image/")) show(el);
+  }
+  function loadVisible() {
+    if (!auto) return;
+    for (const el of elements) {
+      const t=target(el);
+      if (el.dataset.rdLoaded || !t || !t.getClientRects().length) continue;
+      const rect=t.getBoundingClientRect();
+      if (rect.top<=innerHeight+120 && rect.bottom>=-120 && rect.right>0 && rect.left<innerWidth) showAutomatic(el);
+    }
+  }
+  function initMedia() {
+    elements=[...document.querySelectorAll("img[data-rd-asset],video[data-rd-asset],audio[data-rd-asset],source[data-rd-asset]")];
+    const groups=new Map();
+    for (const el of elements) {
+      const t=target(el);
+      if (!t) continue;
+      if (!groups.has(t)) groups.set(t,[]);
+      groups.get(t).push(el);
+      if (urls.has(Number(el.dataset.rdAsset))) show(el);
+    }
+    if (window.IntersectionObserver) {
+      observer=new IntersectionObserver(entries=>{
+        if (auto) for (const e of entries) if (e.isIntersecting && e.target.getClientRects().length)
+          for (const el of groups.get(e.target)||[]) showAutomatic(el);
+      },{rootMargin:"120px 0px"});
+      for (const t of groups.keys()) observer.observe(t);
+    } else window.addEventListener("scroll",loadVisible,{passive:true});
+    loadVisible();
+  }
+
+  function click(event) {
+    if (!event.isTrusted || !(event.target instanceof Element)) return;
+    const link=event.target.closest("a");
+    const href=link?.getAttribute("href"), path=relative(href);
+    const picture=href==="#" && link.dataset.rdPicture ? Number(link.dataset.rdPicture) :
+      href?.startsWith("blob:") ? [...urls].find(([,url])=>url===href)?.[0] :
+      path && /\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(path) ? path : null;
+    if (picture!=null) {
+      event.preventDefault();
+      send({type:"zoom",ids:[picture],index:0});
+      return;
+    }
+    if (link?.dataset.rdDocument) {
+      event.preventDefault();
+      send({type:"document",id:Number(link.dataset.rdDocument)});
+      return;
+    }
+    if (link && !link.getAttribute("href")?.startsWith("#")) event.preventDefault();
+    const el=event.target.closest("img,video,audio");
+    if (!el) return;
+    if (el.matches("video,audio")) {
+      const sources=elements.filter(item=>target(item)===el);
+      if (sources.length && !sources.some(item=>item.dataset.rdLoaded)) {
+        event.preventDefault();
+        Promise.all(sources.map(show)).then(()=>el.play().catch(()=>{}));
+      }
+      return;
+    }
+    if (!el.dataset.rdAsset) return;
+    const owner=el.closest("button,[role=button],label,[onclick],a[href]") || (el.onclick && el);
+    if (owner) {
+      if (!el.dataset.rdLoaded) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        show(el).then(()=>{if (el.dataset.rdLoaded) el.click();});
+      }
+      return;
+    }
+    const pictures=elements.filter(e=>e.localName==="img" && e.getClientRects().length);
+    if (!pictures.includes(el)) return;
+    show(el);
+    send({type:"zoom",ids:pictures.map(e=>Number(e.dataset.rdAsset)),index:pictures.indexOf(el)});
+  }
+
+  // Compatibility for a previous bridge's compact, script-free layout.
+  function compact(layout) {
+    const template=document.createElement("template"), doc=template.content.ownerDocument;
+    function append(parent,part) {
+      if (typeof part==="string") return parent.append(part);
+      const [tag,attrs,children]=part, el=doc.createElement(tag);
+      for (const [key,value] of Object.entries(attrs)) {
+        if (key==="ref" && tag==="img") el.dataset.rdAsset=value;
+        else if (value!==false && !/^on|^src|^href|^formaction/i.test(key)) el.setAttribute(key,value);
+        else if (key==="href" && value.startsWith("#")) el.setAttribute(key,value);
+      }
+      for (const item of children) append(el,item);
+      parent.append(el);
+    }
+    const style=doc.createElement("style");
+    style.textContent=layout.css;
+    template.content.append(style);
+    for (const item of layout.nodes) append(template.content,item);
+    return template.innerHTML;
+  }
+  async function render(data) {
+    const {display,initial}=data;
+    assets=display.assets;
+    auto=data.auto;
+    const scripts=[];
+    const pattern=new RegExp(display.prefix+"([as])(\\d+)","g");
+    const resolve=value=>value.replace(pattern,(_,kind,id)=>
+      (kind==="a" ? urls.get(Number(id)) : scripts[Number(id)]) || "data:,");
+    await Promise.all(initial.map(async ([id,blob])=>{
+      if (!blob) return;
+      if (assets[id].rawJSON) {
+        urls.set(id,(await blob.text()).replace(/</g,"\\u003c"));
+      } else if (assets[id].mime.startsWith("application/")) {
+        const reader=new FileReader();
+        await new Promise(ok=>{reader.onloadend=ok;reader.readAsDataURL(blob);});
+        urls.set(id,reader.result);
+      } else urls.set(id,create(blob));
+    }));
+    for (const src of display.sources)
+      scripts.push(create(new Blob([resolve(src.text)],{type:src.mime})));
+    const html=display.compact ? compact(display.compact) : resolve(display.html);
+    // Keep the sandbox and the immutable HTTP policy through document.open().
+    document.open();
+    dynamic=!!display.dynamic;
+    if (dynamic) installMedia();
+    document.addEventListener("click",click,true);
+    document.addEventListener("auxclick",e=>e.preventDefault(),true);
+    document.addEventListener("submit",e=>e.preventDefault(),true);
+    document.addEventListener("keydown",e=>{
+      if (e.isTrusted && e.key==="Enter" && e.target.matches?.("a[data-rd-document]"))
+        send({type:"document",id:Number(e.target.dataset.rdDocument)});
+    },true);
+    document.addEventListener("DOMContentLoaded",()=>{
+      initMedia();
+      if (data.jump) document.getElementById(data.jump)?.scrollIntoView();
+      send({type:"ready"});
+    },{once:true});
+    const placeholder=encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="95" viewBox="0 0 180 95">'+
+      '<g stroke="#63739d" stroke-width="1.8" fill="none"><rect x="78" y="22" width="24" height="19" rx="4"/>'+
+      '<circle cx="85" cy="28" r="2"/><path d="M79 38l6-5 4 3 6-6 7 6"/></g>'+
+      '<text x="90" y="66" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#405279">点按看图</text></svg>');
+    document.write('<!doctype html>'+policy+'<meta name="referrer" content="no-referrer">'+
+      '<style>html{overscroll-behavior:contain}body{overflow-wrap:anywhere}img,video{max-width:100%}'+
+      'img[data-rd-asset]:not([src]){content:url("data:image/svg+xml,'+placeholder+'");cursor:pointer;'+
+      'object-fit:contain;max-height:155px;background:#e8ecf6;border-radius:10px}'+
+      'img[data-rd-failed]{background:#ffe9e9!important}'+
+      'a[data-rd-document]{color:#3944af;text-decoration:underline;cursor:pointer}</style>'+html);
+    document.close();
+  }
+  port.onmessage=({data})=>{
+    if (!shown && data.type==="render") {
+      shown=true;
+      render(data).catch(()=>send({type:"failed"}));
+    } else if (data.type==="asset") supply(data.id,data.blob,data.temporary);
+    else if (data.type==="images") {
+      auto=data.enabled;
+      loadVisible();
+    }
+  };
+  send({type:"connected"});
+});
+</script>
+</body>
+</html>

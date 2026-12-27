@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -12,7 +13,8 @@ from pathlib import Path
 
 from control import ControlPipe
 from message_format import display_text
-from phone_files import queued_files
+from phone_files import queued_files, skill_prefix
+from quota_bridge import current, login_state, read_snapshot, same_windows
 from interactions import COMMAND_TTL, Inbox, STALE
 
 
@@ -41,11 +43,16 @@ def quota_view(snapshot):
     windows = []
     for key in sorted(buckets, key=lambda k: k != 'codex'):
         bucket = buckets[key]
-        label = 'Codex' if key == 'codex' else str(bucket.get('limitName') or key)[:60]
+        name = bucket.get('limitName')
+        label = (name if isinstance(name, str) and name else key)[:60]
+        if key == 'codex':
+            label = 'Codex'
+        elif label == 'Codex':
+            label = 'Codex（其他）'
         for field in ('primary','secondary'):
             limit = bucket.get(field) or {}
             used = limit.get('usedPercent')
-            if type(used) is not int or used < 0:
+            if type(used) is not int or not 0 <= used < 2**53:
                 continue
             duration, reset = limit.get('windowDurationMins'), limit.get('resetsAt')
             windows.append({'name':label, 'remaining':max(0,100-used),
@@ -63,6 +70,30 @@ def input_parts(text):
     return text if isinstance(text,list) else [{'type':'text','text':text,'text_elements':[]}]
 
 
+def skill_options(items, *, standalone=False):
+    """Keep paths on this computer. Only enabled items supplied by Codex can be bound."""
+    def clean(value):
+        if not isinstance(value,str) or re.search(r'(?:[a-zA-Z]:[\\/]|\\\\|/(?:Users|home)/|://)',value):
+            return ''
+        return ' '.join(value.split())[:180]
+    result = {}
+    for item in items:
+        name,path = item.get('name'),item.get('path')
+        if (item.get('enabled') is not True or not isinstance(name,str)
+                or not re.fullmatch(r'[\w][\w.+:-]{0,159}',name)
+                or not isinstance(path,str) or not path or (standalone and item.get('scope')=='repo')):
+            continue
+        interface = item.get('interface') or {}
+        scope = 'plugin' if item.get('pluginId') else item.get('scope','user')
+        key = revision([name,path,scope])
+        public = {'id':key,'name':name,'label':clean(interface.get('displayName')) or name,
+                  'description':clean(interface.get('shortDescription')) or clean(item.get('shortDescription'))
+                                 or clean(item.get('description')),
+                  'scope':scope if scope in ('repo','user','plugin','system','admin') else 'user'}
+        result[key] = (public,{'type':'skill','name':name,'path':path})
+    return result
+
+
 def queue_entry(row):
     parts = row['input']
     _, text, count = queued_files(parts)
@@ -73,7 +104,8 @@ def queue_entry(row):
                 and not text.lstrip().startswith(('# Response annotations:', '<send_user_message_question_reply>')))
     return {'id':row['id'], 'client':row['clientUserMessageId'], 'revision':revision(parts),
             'text':text if editable else '请在电脑上查看这条消息', 'editable':editable,
-            **({'attachments':count} if count and editable else {})}
+            **({'attachments':count} if count and editable else {}),
+            **({'skillPrefix':skill_prefix(parts)} if editable and parts[-1].get('type')=='skill' else {})}
 
 
 class NativeReader:
@@ -186,15 +218,19 @@ class NativeReader:
     def is_desktop(row):
         return (row.get('threadSource') != 'subagent' and not isinstance(row.get('source'), dict)
                 and (row.get('originator') in ('Codex Desktop', 'codex_work_desktop', 'codex_mobile_bridge', 'roamdeck')
-                     or (not row.get('originator') and row.get('source') == 'vscode')))
+                     or (row.get('source') == 'vscode'
+                         and (not row.get('originator') or row.get('originator') == 'codex_antigravity_bridge'))))
 
     def list(self, cursor=None, thread_id=None, *, limit=24):
+        return self._index_page(cursor, [thread_id] if thread_id else None, limit)
+
+    def _index_page(self, cursor, ids, limit):
         params = {'limit': limit, 'sortKey': 'updated_at', 'currentAccountOnly': True,
                   'useStateDbOnly': True, 'archived': False}
         if cursor:
             params['cursor'] = cursor
-        if thread_id:
-            params['includedThreadIds'] = [thread_id]
+        if ids:
+            params['includedThreadIds'] = ids
         page = self._call('thread/list', params)
         return [row for row in page['data'] if self.is_desktop(row)], page.get('nextCursor')
 
@@ -219,9 +255,17 @@ class NativeReader:
             raise KeyError('找不到此账号下的桌面会话')
         return rows[0]
 
-    def turns(self, thread_id, cursor=None):
+    def turns(self, thread_id, cursor=None, *, limit=4):
         return self._call('thread/turns/list', {'threadId': thread_id, 'cursor': cursor,
-                          'limit': 4, 'sortDirection': 'desc', 'itemsView': 'full'})
+                          'limit': limit, 'sortDirection': 'desc', 'itemsView': 'full'})
+
+    def poll_turns(self, thread_id, known_head):
+        # The phone merges an overlapping first turn with already loaded history.
+        # A different head (including undo or a missed turn) needs a normal page.
+        latest = self.turns(thread_id, limit=1)
+        if latest['data'] and latest['data'][0]['id'] == known_head:
+            return latest
+        return self.turns(thread_id)
 
     def waiting(self, thread_id):
         page = self._call('thread/queue/list', {'threadId': thread_id, 'limit': 1})
@@ -291,12 +335,48 @@ class Native(NativeReader):
         self.socket_id = None
         self.retry_shared = 0
         self.quota_lock = threading.Lock()
+        self.quota_state = None
         self.quota_cache = None
         self.quota_expiry = 0
+        self.quota_account = None
+        self.quota_floor = 0
+        self.quota_shared = False
 
     def use_executable(self, executable):
         super().use_executable(executable)
         self.shared.use_executable(executable)
+
+    def picker(self, cursor=None):
+        rows, after = super().picker(cursor)
+        # The independent index reports notLoaded even for running desktop turns.
+        # Only enrich existing rows. Never import another server's list or titles.
+        visible = {row['id']:row for row in rows}
+        for sid, reader in self.live.copy().items():
+            if sid not in visible:
+                continue
+            with reader.inbox.lock:
+                latest = reader.inbox.latest_turn
+                if not reader.inbox.closed and latest and latest[0] == sid and latest[2]:
+                    visible.pop(sid)['status'] = {'type':'active'}
+        if visible and self.shared_available():
+            try:
+                query = {'limit':100}
+                for _ in range(5):
+                    page = self.shared._call('thread/loaded/list', query)
+                    ids = [sid for sid in page['data'] if sid in visible]
+                    if ids:
+                        loaded, _ = self.shared._index_page(None, ids, len(ids))
+                        for row in loaded:
+                            status = row.get('status') or {}
+                            if row['id'] in ids and status.get('type') in ('active','idle'):
+                                visible[row['id']]['status'] = status
+                    cursor = page.get('nextCursor')
+                    if not cursor or cursor == query.get('cursor'):
+                        break
+                    query = {'limit':100,'cursor':cursor}
+            except (NativeError, OSError, KeyError, TypeError):
+                pass  # The optional status lookup must not disable steering.
+        return rows, after
 
     def has_hosted_tasks(self):
         # Status polling must not start a CLI or wait behind a long-running RPC.
@@ -319,19 +399,86 @@ class Native(NativeReader):
             self.shared.close()
             super().close()
 
-    def quota(self):
+    def _original_quota(self):
+        if self.quota_cache and time.monotonic() < self.quota_expiry and current(self.quota_cache, 30):
+            return self.quota_cache
+        reader = NativeReader(self.executable)
+        try:
+            data = reader._call('account/rateLimits/read', {'excludeResetCreditDetails':True})
+            self.quota_cache = self.quota_account = None
+            result = quota_view(data)
+            if not current(result, 30) or login_state(self.executable) != self.quota_state:
+                raise NativeError('额度暂时不可用')
+            account = data.get('accountId')
+            _, home, stamp = self.quota_state
+            if (stamp and isinstance(account, str) and account.strip() and reader.codex_home
+                    and Path(reader.codex_home) == home):
+                self.quota_account = hashlib.sha256(account.encode()).hexdigest()
+            self.quota_cache = dict(result, source='native')
+            self.quota_expiry = time.monotonic() + 30
+            return self.quota_cache
+        finally:
+            reader.close()
+
+    def quota_overview(self, *, refresh=False):
+        return self.quota(overview=True, refresh=refresh)
+
+    def quota(self, *, overview=False, refresh=False):
         # Remote quota checks can be slow. Keep the session and its queue responsive.
         with self.quota_lock:
-            if self.quota_cache and time.monotonic() < self.quota_expiry:
-                return self.quota_cache
-            reader = NativeReader(self.executable)
-            try:
-                data = reader._call('account/rateLimits/read', {'excludeResetCreditDetails':True})
-                self.quota_cache = quota_view(data)
-                self.quota_expiry = time.monotonic() + 30
-                return self.quota_cache
-            finally:
-                reader.close()
+            state = login_state(self.executable)
+            if self.quota_state != state:
+                self.quota_state = state
+                self.quota_cache = self.quota_account = None
+                self.quota_floor = 0
+                self.quota_shared = False
+            # Prove identity through our own CLI before calling the optional local service.
+            proof = None
+            failed = False
+            if not self.quota_account or refresh:
+                try:
+                    proof = self._original_quota()
+                except NativeError:
+                    if not self.quota_account:
+                        raise
+                    failed = True
+            snapshot = read_snapshot(overview) if self.quota_account else None
+            if login_state(self.executable) != state:
+                raise NativeError('额度暂时不可用')
+            if snapshot and snapshot[0] == self.quota_account:
+                view = snapshot[1]
+                latest = self.quota_cache
+                if latest and latest['checkedAt'] >= view['checkedAt']:
+                    if not same_windows(latest, view):
+                        # Seconds alone cannot order two conflicting readings in the same second.
+                        self.quota_floor = latest['checkedAt'] + 1
+                    elif refresh:
+                        self.quota_floor = max(self.quota_floor, latest['checkedAt'])
+                if view['checkedAt'] >= self.quota_floor:
+                    self.quota_shared = True
+                    return view
+            elif snapshot and self.quota_shared and not proof:
+                # The other app changed accounts. Never return a pre-switch cached result.
+                self.quota_cache = self.quota_account = None
+            self.quota_shared = False
+            if failed:
+                raise NativeError('额度暂时不可用')
+            # A reset may have passed while waiting for the local response.
+            result = self._original_quota()
+            # Keep a newer manual reading separate until a whole new dashboard sample arrives.
+            self.quota_floor = max(self.quota_floor, result['checkedAt'])
+            return result
+
+    def skills(self, cwd, *, standalone=False):
+        if not cwd or not self.local_folder(cwd):
+            raise NotSent('此会话的工作目录不可用。')
+        try:
+            entry, = self._call('skills/list',{'cwds':[str(cwd)],'forceReload':True})['data']
+            if Path(entry['cwd']) != Path(cwd):
+                raise ValueError
+            return skill_options(entry['skills'],standalone=standalone)
+        except (NativeError, KeyError, ValueError, TypeError, OSError):
+            raise NotSent('未能读取此项目的技能，请稍后重试。') from None
 
     def model_options(self):
         models = []
@@ -374,15 +521,26 @@ class Native(NativeReader):
             self.live.pop(thread_id).close()
             self.owned_turns.pop(thread_id,None)
 
-    def turns(self, thread_id, cursor=None):
+    def turns(self, thread_id, cursor=None, *, limit=4):
         with self.lock:
             reader = self.live.get(thread_id)
             if reader is None:
-                return super().turns(thread_id,cursor)
-            result = reader.turns(thread_id,cursor)
+                return super().turns(thread_id,cursor,limit=limit)
+            result = reader.turns(thread_id,cursor,limit=limit)
             if not cursor and result['data'] and result['data'][0].get('completedAt'):
                 self._release_finished(thread_id)
             return result
+
+    def compaction(self, thread_id, turn_id):
+        # Observe existing subscriptions only. Merely reading a thread must not
+        # resume it, take over its writer, or alter its pending approvals.
+        with self.lock:
+            for reader in (self.live.get(thread_id), self.shared, self):
+                if reader is not None:
+                    with reader.inbox.lock:
+                        event = reader.inbox.compactions.get((thread_id, turn_id))
+                        if event:
+                            return event
 
     def _turn_reader(self, thread_id=None):
         # A desktop can retain the write lock long after its last turn ended.
@@ -427,7 +585,7 @@ class Native(NativeReader):
                 if isinstance(exc,NotSent):
                     raise
                 if isinstance(exc,WriterBusy):
-                    raise NotSent('桌面仍独占此会话，未发送。请从托盘退出 Codex，再用漫游终端「共享启动」。也可改选「跟随桌面」。') from None
+                    raise NotSent('桌面仍独占此会话，未发送。请从托盘退出 Codex，再用漫游终端「共享启动」。也可改选「交给桌面」。') from None
                 raise NotSent(f'未能{step}，消息未发送。请检查电脑连接后重试。') from None
             except Exception:
                 if reader is not self.shared:
@@ -719,6 +877,9 @@ class Native(NativeReader):
             if action == 'edit':
                 parts = page['data'][pos]['input']
                 prefix, _, _ = queued_files(parts)
+                names = skill_prefix(parts)
+                if names and text != names and not text.startswith(names+' '):
+                    raise NotSent('请保留开头的技能名称，或移除排队消息后重新选择。')
                 params['input'] = [dict(parts[0],text=prefix+text), *parts[1:]]
                 row = self._call('thread/queue/update',params)['queuedSubmission']
                 if (row['id'] != queued_id or row['clientUserMessageId'] != client_id
@@ -741,6 +902,8 @@ class Native(NativeReader):
         with self.lock:
             rows = self.queued(thread_id)
             row = rows[self._match(rows, queued_id, client_id, expected)]
+            if skill_prefix(row['input']):
+                raise NotSent('技能需要在新一轮载入，请保留排队。')
             self.steer(thread_id,turn,client_id,row['input'])
             try:
                 # Steering and deletion are separate RPCs. Never delete a concurrent edit.

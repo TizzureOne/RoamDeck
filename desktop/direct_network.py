@@ -12,19 +12,24 @@ from direct_settings import DirectError, PORT
 
 SYSTEM = Path(os.environ.get('SystemRoot','C:/Windows')) / 'System32'
 PS = SYSTEM / 'WindowsPowerShell/v1.0/powershell.exe'
+# MSFT_NetRoute.State=0 (Alive), NetworkCategory=1 (Private), interface
+# and media both up, AddressFamily=23 (IPv6), AddressState=4 (Preferred).
 DISCOVER = r"""
 $ErrorActionPreference='Stop'
-$routes=@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
-   Where-Object { $_.State -eq 'Alive' } | Sort-Object RouteMetric)
-$profiles=@(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Private' })
+$ns='root/StandardCimv2'
+# Read the same local providers without loading the Net* cmdlet modules.
+$routes=@(Get-CimInstance -Namespace $ns -ClassName MSFT_NetRoute -Filter "DestinationPrefix='::/0' AND State=0" | Sort-Object RouteMetric)
+$profiles=@(Get-CimInstance -Namespace $ns -ClassName MSFT_NetConnectionProfile -Filter 'NetworkCategory=1')
+$origins=@{1='Manual';3='Dhcp';4='Link';5='Random'}
 foreach ($route in $routes) {
-  $idx=$route.InterfaceIndex
-  if ($profiles.InterfaceIndex -notcontains $idx) { continue }
-  $adapter=Get-NetAdapter -Physical -InterfaceIndex $idx -ErrorAction SilentlyContinue
-  if (!$adapter -or $adapter.Status -ne 'Up') { continue }
-  foreach ($item in (Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -AddressState Preferred -ErrorAction SilentlyContinue)) {
-    if (!$item.SkipAsSource -and $item.IPAddress -match '^[23]' -and $item.PreferredLifetime.TotalSeconds -gt 90) {
-      [PSCustomObject]@{nic=$adapter.InterfaceGuid;ip=$item.IPAddress;origin=[string]$item.SuffixOrigin} | ConvertTo-Json -Compress
+  $idx=[int]$route.InterfaceIndex
+  if (!$idx -or $profiles.InterfaceIndex -notcontains $idx) { continue }
+  $adapter=Get-CimInstance -Namespace $ns -ClassName MSFT_NetAdapter -Filter "InterfaceIndex=$idx"
+  if (!$adapter.HardwareInterface -or $adapter.Virtual -or $adapter.InterfaceOperationalStatus -ne 1 -or $adapter.MediaConnectState -ne 1) { continue }
+  $addresses=Get-CimInstance -Namespace $ns -ClassName MSFT_NetIPAddress -Filter "InterfaceIndex=$idx AND AddressFamily=23 AND AddressState=4"
+  foreach ($item in $addresses) {
+    if ($item.SkipAsSource -eq $false -and $item.IPAddress -match '^[23]' -and $item.PreferredLifetime.TotalSeconds -gt 90) {
+      [PSCustomObject]@{nic=$adapter.InterfaceGuid;ip=$item.IPAddress;origin=$origins[[int]$item.SuffixOrigin]} | ConvertTo-Json -Compress
     }
   }
 }
@@ -46,10 +51,10 @@ def pick_address(rows, nic=None, active=None):
     return min(choices)[-2:]
 
 
-def discover(nic=None,active=None):
+def discover(nic=None,active=None,*,timeout=60):
     try:
         result=subprocess.run([str(PS),'-NoProfile','-NonInteractive','-Command',DISCOVER],
-                              check=True,capture_output=True,timeout=18,creationflags=subprocess.CREATE_NO_WINDOW)
+                              check=True,capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
         rows=[json.loads(line) for line in result.stdout.decode('ascii').splitlines() if line.strip()]
         return pick_address(rows,nic,active)
     except (OSError,subprocess.SubprocessError,json.JSONDecodeError):

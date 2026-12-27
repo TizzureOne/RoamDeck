@@ -552,6 +552,45 @@ button svg, .glyph svg, .chev, .ver svg {
 .check-switch input:checked { background: var(--accent); border-color: var(--accent) }
 .check-switch input:checked::after { background: #141c40; transform: translateX(16px) }
 .check-switch input:disabled { opacity: .55 }
+.startup-row {
+  padding: 14px 0;
+  gap: 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0,1fr) auto;
+}
+.startup-row .glyph { width: 32px; height: 32px; border-radius: 10px }
+.startup-row strong { font-size: 14px; font-weight: 600; color: var(--ink) }
+.startup-row .muted-text { display: block }
+.startup-row input { margin: 0 2px 0 6px }
+.startup-row:has(input:checked) .glyph { background: #283566; color: #becbff }
+.startup-row:last-of-type { border-top: 1px solid var(--line); padding-bottom: 0 }
+#autoStartError { margin: -4px 0 12px }
+#restoreOptions {
+  margin: 12px 0 0 44px;
+  padding: 12px 14px;
+  background: #111729;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+}
+#startShared {
+  max-width: 100%;
+  color: var(--ink);
+  padding: 6px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background-color: var(--surface-2);
+}
+#resumeHint { width: 100%; margin-top: 0; font-size: 12px }
+@media(max-width:580px) {
+  #restoreOptions { margin-left: 0 }
+  .startup-row { gap: 9px }
+}
 
 .tool-row { margin-top: 12px }
 .small-note { font-size: 12px; margin-top: 8px }

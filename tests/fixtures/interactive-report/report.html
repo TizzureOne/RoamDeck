@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>周末环湖路线</title>
+  <link rel="stylesheet" href="./assets/style.css?v=1">
+  <script defer src="./assets/app.js"></script>
+</head>
+<body>
+  <header><img width="40" height="40" src="./assets/lake.png" alt="旅程"><b>周末出行笔记</b></header>
+  <main>
+    <h1>环湖半日游</h1>
+    <p>挑一条合适的路线，下午四点回到码头。</p>
+    <nav aria-label="路线切换"><button aria-pressed="true">轻松步行</button><button aria-pressed="false">湖岸骑行</button></nav>
+    <img class="map" src="./assets/route.svg" alt="沿湖路线">
+    <section><h2 id="distance">3.2 公里</h2><p id="details">从北门出发，穿过水杉林。</p></section>
+    <label for="stop">查找停靠点</label>
+    <input id="stop" type="search" placeholder="试试输入「码头」">
+    <ul><li>北门入口</li><li>水杉林</li><li>观景台</li><li>南岸码头</li></ul>
+  </main>
+</body>
+</html>

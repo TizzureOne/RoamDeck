@@ -313,6 +313,38 @@
 
     <!-- 二级视图：设置与更多工具 -->
     <section id="viewSettings" class="view" hidden aria-label="设置与更多工具">
+      <section class="sub-card" id="startupCard" aria-labelledby="startupTitle" hidden>
+        <div class="sub-head">
+          <h3 id="startupTitle">启动与恢复</h3>
+          <span class="dot-state" id="resumeStatus" role="status"></span>
+        </div>
+        <label class="check-switch startup-row">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-screen"/></svg></span>
+          <span>
+            <strong id="autoStartLabel">随系统启动</strong>
+            <span class="muted-text" id="autoStartHelp">登录 Windows 后在托盘运行，不弹出主窗口。</span>
+          </span>
+          <input type="checkbox" role="switch" id="autoStart" aria-labelledby="autoStartLabel" aria-describedby="autoStartHelp">
+        </label>
+        <p id="autoStartError" class="caution-text" hidden></p>
+        <label class="check-switch startup-row">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-world"/></svg></span>
+          <span>
+            <strong id="restoreDirectLabel">启动时恢复 IPv6 直连</strong>
+            <span class="muted-text" id="restoreHelp">退出时直连已开启，下次启动会重新开放原公网 HTTPS 入口。手动关闭直连后不恢复。</span>
+          </span>
+          <input type="checkbox" role="switch" id="restoreDirect" aria-labelledby="restoreDirectLabel" aria-describedby="restoreHelp">
+        </label>
+        <div id="restoreOptions" hidden>
+          <label for="startShared">恢复时 Codex 尚未运行</label>
+          <select id="startShared">
+            <option value="wait">等待我打开</option>
+            <option value="shared">自动共享启动 Codex</option>
+          </select>
+          <p id="resumeHint" class="muted-text"></p>
+        </div>
+        <p id="startupError" class="error-text" role="alert"></p>
+      </section>
       <div class="sub-card" id="updateCard" hidden>
         <div class="sub-head">
           <div>
@@ -412,7 +444,7 @@
     <div class="foot-left">
       <button id="openToolsBtn" class="textbtn" type="button">更多工具</button>
       <span class="sep">·</span>
-      <button id="openUpdate" class="ver textbtn" type="button" title="应用更新与代理设置">v0.25.2</button>
+      <button id="openUpdate" class="ver textbtn" type="button" title="应用更新与代理设置">v0.26.2</button>
     </div>
     <span id="feedback" role="status" aria-live="polite"></span>
   </footer>

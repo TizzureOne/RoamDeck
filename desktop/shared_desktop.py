@@ -314,9 +314,16 @@ async def launch():
             await asyncio.gather(task, return_exceptions=True)
 
 
-if __name__ == '__main__':
+def main(*, automatic):
     try:
         asyncio.run(launch())
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        c.windll.user32.MessageBoxW(None, str(exc), '漫游终端 · 共享启动', 0x30)
+        # Host.resume reports a failed automatic launch in the startup status.
+        # A modal here would keep poll() pending until someone got to the PC.
+        if not automatic:
+            c.windll.user32.MessageBoxW(None, str(exc), '漫游终端 · 共享启动', 0x30)
         raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main(automatic='--automatic' in sys.argv[1:])

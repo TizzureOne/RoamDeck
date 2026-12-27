@@ -62,6 +62,14 @@ class Updates:
         self.entries = OrderedDict()
         self.lock = threading.Lock()
 
+    def known_head(self, scope, base):
+        """Only reuse a turn ID from this browser's acknowledged revision."""
+        if not base:
+            return None
+        with self.lock:
+            turns = self.entries.get((scope, base))
+            return next(iter(turns), None) if turns else None
+
     def response(self, scope, page, base):
         full = encoded(page)
         tag = '"' + hashlib.sha256(full).hexdigest() + '"'

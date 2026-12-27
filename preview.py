@@ -13,8 +13,9 @@ import threading
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-from phone_files import signature
-from reports import Embedded, MEDIA, Report, media_index
+from phone_files import MIMES, signature
+from reports import ASSET_TYPES, Embedded, MEDIA, Report, media_index, protected_part, relative_path
+from report_assets import Bundle
 
 
 TEXT = {'.txt','.md','.markdown','.log','.csv','.tsv','.json','.toml','.yaml','.yml',
@@ -225,6 +226,8 @@ class RestrictedDocument(Unavailable):
 
 def check_linked(path, root=None):
     # Check the original path and each component, not only the resolved destination.
+    if '..' in path.parts or (root is not None and root not in path.parents):
+        raise RestrictedDocument
     for part in reversed((path, *path.parents)):
         if root is not None and part != root and root not in part.parents:
             continue
@@ -259,23 +262,122 @@ def file_id(info):
 
 
 @lru_cache(maxsize=4)
-def indexed_report(path, identity, allow_files):
+def indexed_report(path, identity, allow_files, project_root=None):
     # A report can contain hundreds of large embedded images. Cache only the
     # bounded structure and offsets. The caller checks access on every request.
-    data = read_file(path,64*1024*1024,expected=identity)
+    data = read_file(path,64*1024*1024,root=path.parent,expected=identity)
     if file_id(path.stat()) != identity:
         raise RestrictedDocument
     version = hashlib.sha256(data).hexdigest()[:16]
     data, media = media_index(data,version)
-    check(len(data)<=2*1024*1024)
+    if (len(data)>10*1024*1024 or data.count(b'<')>160000
+            or (b'<' not in data and len(data)>2*1024*1024)):
+        raise Unavailable('报告正文超过手机预览上限，建议拆成几页后再打开。')
     text = read_text(data)
-    check(text.count('<') <= 30000)
-    return Report(text,allow_files,version,media)
+    folder = path.parent.relative_to(project_root) if project_root else Path()
+    report = Report(text,allow_files,version,media,folder,project_root is not None)
+    report.root = project_root or path.parent
+    if project_root:
+        report.dynamic = hashlib.sha256(repr((path,identity,version,folder)).encode()).hexdigest()[:16]
+    return report
 
 
-def html_report(path, allow_files, root=None, linked=False):
-    info = check_linked(path,root) if linked or root is not None else path.stat()
-    return indexed_report(path,file_id(info),allow_files)
+def html_report(path, allow_files, root=None, linked=False, project_root=None):
+    info = check_linked(path,root if linked else root or path.parent)
+    return indexed_report(path,file_id(info),allow_files,project_root)
+
+
+def report_bundle(path, report, local, *, refresh):
+    # Local text dependencies are read only for the layout, never for chat sync.
+    # Re-check the original HTML and its directory on every asset request.
+    root = report.root
+
+    def inspect(relative, text):
+        file = root / relative
+        info = check_linked(file,root)
+        identity = file_id(info)
+        if text:
+            return read_file(file,4*1024*1024,root=root,expected=identity), identity
+        return info.st_size, identity
+
+    bundle = getattr(report,'bundle',None)
+    if bundle and not refresh and bundle.local==local:
+        for dependency,identity in bundle.dependencies.items():
+            if file_id(check_linked(root/dependency,root))!=identity:
+                raise RestrictedDocument
+        return bundle
+    bundle = Bundle(report,local,inspect)
+    report.bundle = bundle
+    return bundle
+
+
+def embedded_bytes(path, embedded, root, limit):
+    info = check_linked(path,root)
+    check(embedded.length<=((limit+2)//3)*4+1024*1024)
+    with path.open('rb') as source:
+        if not os.path.samestat(info,os.fstat(source.fileno())):
+            raise RestrictedDocument
+        source.seek(embedded.offset)
+        encoded = source.read(embedded.length)
+    if hashlib.sha256(encoded).digest() != embedded.digest:
+        raise RestrictedDocument
+    data = encoded if embedded.raw else base64.b64decode(encoded.replace(b'\r',b'').replace(b'\n',b''),validate=True)
+    check(len(data)<=limit)
+    return data
+
+
+def asset_signature(ext, data):
+    if ext in MIMES:
+        return signature(ext,data)
+    if ext=='.svg':
+        head = data[:8192].removeprefix(b'\xef\xbb\xbf').lstrip()
+        if head.startswith(b'<?xml'):
+            head = head.partition(b'?>')[2].lstrip()
+        while head.startswith(b'<!--'):
+            head = head.partition(b'-->')[2].lstrip()
+        return bool(re.match(rb'<svg[\s/>]',head,re.I))
+    if ext=='.mp4':
+        return len(data)>=16 and data[4:8]==b'ftyp'
+    if ext=='.avif':
+        return data[4:8]==b'ftyp' and data[8:12] in (b'avif',b'avis')
+    if ext=='.mp3':
+        return data.startswith(b'ID3') or len(data)>=4 and data[0]==255 and data[1]&0xe0==0xe0
+    return data.startswith({'.woff':b'wOFF','.woff2':b'wOF2','.ttf':(b'\x00\x01\x00\x00',b'true'),
+                            '.otf':b'OTTO','.webm':b'\x1a\x45\xdf\xa3'}.get(ext,()))
+
+
+def dynamic_asset(report, version, url):
+    # The browser may only name media relative to this authorized attachment.
+    if not report.project or version!=report.dynamic:
+        raise RestrictedDocument
+    ref = relative_path(url,report.folder,project=True)
+    if not ref or ref.suffix.lower() not in ASSET_TYPES:
+        raise RestrictedDocument
+    data = read_file(report.root/ref,32*1024*1024,root=report.root)
+    ext = ref.suffix.lower()
+    if not asset_signature(ext,data):
+        raise RestrictedDocument
+    return {'kind':'asset','data':data,'mime':ASSET_TYPES[ext]}
+
+
+def report_asset(path, report, bundle, key):
+    # The HTTP endpoint always serves bytes as octet-stream. Only the opaque
+    # frame turns them into typed blob URLs. Never serve scripts/SVG as same-origin pages.
+    i = next((i for i,item in enumerate(bundle.files) if item['key']==key),None)
+    if i is None:
+        raise RestrictedDocument
+    ref = bundle.paths[i]
+    limit = 32*1024*1024
+    if isinstance(ref,Embedded):
+        data = embedded_bytes(path,ref,path.parent,limit)
+    else:
+        if not bundle.local or ref.suffix.lower() not in ASSET_TYPES:
+            raise RestrictedDocument
+        data = read_file(report.root/ref,limit,root=report.root,expected=bundle.identities[ref])
+    ext = ref.suffix.lower()
+    if ext in ASSET_TYPES and not asset_signature(ext,data):
+        raise RestrictedDocument
+    return {'kind':'asset','data':data}
 
 
 def read_media(path, embedded, root, video):
@@ -284,17 +386,7 @@ def read_media(path, embedded, root, video):
         raise RestrictedDocument
     limit = 32*1024*1024
     if embedded:
-        info = check_linked(path,root)
-        check(embedded.length<=((limit+2)//3)*4)
-        with path.open('rb') as source:
-            if not os.path.samestat(info,os.fstat(source.fileno())):
-                raise RestrictedDocument
-            source.seek(embedded.offset)
-            encoded = source.read(embedded.length)
-        if hashlib.sha256(encoded).digest() != embedded.digest:
-            raise RestrictedDocument
-        data = base64.b64decode(encoded.replace(b'\r',b'').replace(b'\n',b''),validate=True)
-        check(len(data)<=limit)
+        data = embedded_bytes(path,embedded,root,limit)
     else:
         data = read_file(path,limit,root=root)
     if not (data[4:8]==b'ftyp' and len(data)>=16 if video else signature(ext,data)):
@@ -302,31 +394,41 @@ def read_media(path, embedded, root, video):
     return {'kind':'video' if video else 'image','mime':MEDIA[ext],'image':data}
 
 
-def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, video=False, allow_files=False):
+def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, video=False,
+            allow_files=False, layout=False, asset=None, project_root=None, dynamic=None):
     if not isinstance(path,Path) or path.suffix.lower() not in DOCUMENTS:
         raise Unavailable('此附件暂不支持预览。')
     if not (1 <= page <= 100000 and 1 <= sheet <= 2048):
         raise Unavailable('请选择有效页码或工作表。')
-    if not SLOTS.acquire(timeout=2 if resources else 0):
+    if not SLOTS.acquire(timeout=2 if resources or asset or dynamic else 0):
         raise Unavailable('电脑正在处理其他预览，请稍后重试。')
     try:
-        # Resolve every hop from the stored report. Browser input only selects
-        # a versioned reference; it never names a file on the computer.
-        root = path.parent if resources else None
+        # Only an ordinary assistant report inside its own workspace gets a
+        # wider media root. Visualizations, .work and linked reports stay local.
+        if not (allow_files and not linked and project_root and path.suffix.lower() in ('.htm','.html')
+                and project_root.is_absolute() and project_root not in (Path.home(),*Path.home().parents)
+                and project_root!=project_root.parent
+                and project_root in path.parents and not any(
+                    p.startswith('.') or protected_part(p) for p in path.relative_to(project_root).parts)):
+            project_root = None
+        if dynamic and (not project_root or resources or asset or layout or image or video):
+            raise RestrictedDocument
+        root = project_root or (path.parent if resources else None)
         if resources and (linked or not allow_files or len(resources)>4):
             raise RestrictedDocument
         embedded = None
         for key in resources:
             if embedded or path.suffix.lower() not in ('.htm','.html'):
                 raise RestrictedDocument
-            report = html_report(path,True,root)
+            report = html_report(path,True,root,project_root=project_root)
+            project_root = None
             relative = next((p for p,i in report.paths.items() if report.view['resources'][i]['key']==key),None)
             if relative is None:
                 raise RestrictedDocument
             if isinstance(relative,Embedded):
                 embedded = relative
             else:
-                path = path.parent / relative
+                path = report.root / relative
         if image or video:
             if not resources or (image and video):
                 raise RestrictedDocument
@@ -334,9 +436,23 @@ def preview(path, page=1, sheet=1, *, linked=False, resources=(), image=False, v
         ext = path.suffix.lower()
         if embedded or ext not in DOCUMENTS:
             raise RestrictedDocument
+        if (layout or asset or dynamic) and (ext not in ('.html','.htm') or not allow_files or page!=1 or sheet!=1):
+            raise RestrictedDocument
         if ext in ('.html','.htm'):
             check(page == 1)
-            return html_report(path,allow_files and not linked and len(resources)<4,root,linked).view.copy()
+            report = html_report(path,allow_files and not linked and len(resources)<4,root,linked,project_root)
+            if dynamic:
+                return dynamic_asset(report,*dynamic)
+            result = report.view.copy()
+            if layout or asset:
+                bundle = report_bundle(path,report,not linked,refresh=layout)
+                if asset:
+                    return report_asset(path,report,bundle,asset)
+                result.pop('layout',None)
+                result['display'] = bundle.view
+                if report.project:
+                    result['display'] = dict(bundle.view,dynamic=report.dynamic)
+            return result
         limit = (32 if ext == '.pdf' else 16 if ext in OFFICE else 2)*1024*1024
         data = read_file(path,limit,linked=linked,root=root)
         if ext == '.pdf':

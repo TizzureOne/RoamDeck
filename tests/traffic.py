@@ -96,7 +96,8 @@ def run():
         try:
             html=(base/'web/index.html').read_text('utf8')
             import re
-            assets=['/']+[re.search(pattern,html)[0] for pattern in (r'/app.js\?v=\d+',r'/style.css\?v=\d+',r'/icon.png\?v=\d+')]
+            assets=['/']+re.findall(r'(?:"|^)(/[^"]+\.(?:css|js|png)\?v=[\w.-]+)"',html)
+            assets=list(dict.fromkeys(assets))
             assets.append(re.search(r'/ui.woff\?v=\d+',(base/'web/style.css').read_text('utf8'))[0])
             report('assets',[call(s) for s in assets])
             report('login-and-head',[call('/api/login','POST',json.dumps({'username':'traffic','password':'fixture'})),

@@ -269,6 +269,12 @@ function renderHero(s) {
     pillTone = "warn";
     mainText = d.message || "正在检查网络与证书…";
     subText = "正在核对公网 IPv6 地址与 HTTPS 证书，请稍候。";
+  } else if (s.startup?.waiting) {
+    tone = "connecting";
+    pillText = "等待恢复";
+    pillTone = "warn";
+    mainText = s.sharingStarted ? "正在共享启动 Codex" : "等待 Codex 启动";
+    subText = "Codex 就绪后将自动恢复原来的 IPv6 直连，也可以在此取消。";
   } else if (d.configured) {
     tone = "idle";
     pillText = "已配置 · 未开启";
@@ -284,6 +290,13 @@ function renderHero(s) {
             : "原有域名与设置均已保留，点击即可开启手机入口。";
   }
 
+  if (!alertLevel && (s.startup?.error || s.startup?.readError)) {
+    alertLevel = "warn";
+    alertTitle = "自动恢复需要检查";
+    alertBody = s.startup.error || s.startup.readError;
+    alertBtn = "启动设置";
+    alertHandler = () => showView("settings");
+  }
   el("heroCard").dataset.tone = tone;
   write("heroPill", pillText);
   setToneClass(el("heroPill"), pillTone);
@@ -341,15 +354,20 @@ function renderHero(s) {
   const stopBtn = el("heroStop");
   el("heroRetryStatus").hidden = true;
   copyBtn.hidden = !d.online;
-  stopBtn.hidden = !d.active;
+  stopBtn.hidden = !d.active && !s.startup?.waiting;
   copyBtn.disabled = locked;
   stopBtn.disabled = locked;
-  write("heroStop", busy === "direct_stop" ? "正在关闭…" : d.online ? "关闭直连" : "取消连接");
+  write("heroStop", busy === "direct_stop" ? "正在关闭…" : s.startup?.waiting ? "取消恢复" : d.online ? "关闭直连" : "取消连接");
 
   if (prep?.phase === "starting_codex") {
     write("heroPrimary", "正在启动 Codex…");
     primaryBtn.disabled = true;
     primaryBtn.onclick = null;
+  } else if (s.startup?.waiting) {
+    const canLaunch = s.desktop === "stopped" && !s.sharingStarted;
+    write("heroPrimary", canLaunch ? "共享启动 Codex" : "正在恢复直连…");
+    primaryBtn.disabled = locked || !canLaunch;
+    primaryBtn.onclick = canLaunch ? () => act("shared_start") : null;
   } else if (!d.configured) {
     write("heroPrimary", "设置手机直连");
     primaryBtn.disabled = locked;
@@ -767,9 +785,43 @@ async function saveUpdate() {
   return act("update_configure", {mode, proxy, auto});
 }
 
+function renderStartup(p, locked) {
+  el("startupCard").hidden = !p;
+  if (!p) return;
+  el("autoStart").checked = p.autoStart;
+  el("autoStart").disabled = locked || !!p.autoError;
+  write("autoStartHelp", p.autoStart ?
+    "登录后在托盘运行。若未生效，请检查 Windows 设置中的「应用 → 启动」。" :
+    "登录 Windows 后在托盘运行，不弹出主窗口。");
+  el("autoStartError").hidden = !p.autoError;
+  write("autoStartError", p.autoError);
+  el("restoreDirect").checked = p.restoreDirect;
+  el("restoreDirect").disabled = locked || !!p.readError;
+  el("restoreOptions").hidden = !p.restoreDirect;
+  el("startShared").value = p.startShared ? "shared" : "wait";
+  el("startShared").disabled = locked || !!p.readError;
+  const issue = p.error || p.readError;
+  write("resumeStatus", issue ? "恢复需要检查" : p.waiting ? "正在等待 Codex" : p.armed ?
+    "下次恢复直连" : p.restoreDirect ? "等待开启直连" : "手动开启直连");
+  setToneClass(el("resumeStatus"), issue || p.waiting ? "warn" : p.armed ? "good" : "");
+  write("resumeHint", !p.armed ? "请先手动开启一次直连，连接成功后才会记住。" :
+    p.startShared ? "已运行的 Codex 会保持原来的启动方式。" : "等待期间，手机入口保持关闭。");
+  write("startupError", startupError || issue);
+}
+
+let startupError = "";
+async function changeStartup(field, enabled) {
+  startupError = "";
+  if (await act("startup_configure", { [field]: enabled })) {
+    feedback(field === "restoreDirect" && !enabled && state.direct?.active ?
+      "已关闭自动恢复，本次直连保持开启。" : "启动偏好已保存。");
+  }
+}
+
 function renderSettingsView(s) {
   const locked = !!busy || unavailable;
   const running = s.bridge !== "off";
+  renderStartup(s.startup, locked);
 
   // 本机访问密码
   write(
@@ -921,13 +973,14 @@ async function act(action, fields = {}) {
   } catch (err) {
     const msg = String(err);
     if (
-      ["start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
+      ["startup_configure", "start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
        "direct_revoke", "direct_pair", "direct_approval", "direct_cancel"].includes(action)
     ) {
       try { render(await request("status")); }
       catch (statusErr) { statusFailed(statusErr); return false; }
     }
-    if (action === "update_configure") {
+    if (action === "startup_configure") startupError = msg;
+    else if (action === "update_configure") {
       el("updateOptions").open = true;
       write("updateFormError", msg);
     }
@@ -1089,7 +1142,13 @@ el("backBtn").onclick = () => {
 };
 el("openSettings").onclick = () => showView("settings");
 el("openToolsBtn").onclick = () => showView("settings");
-el("openUpdate").onclick = () => showView("settings");
+el("openUpdate").onclick = () => {
+  showView("settings");
+  el("updateCard").scrollIntoView({block:"start"});
+};
+el("autoStart").onchange = e => changeStartup("autoStart", e.target.checked);
+el("restoreDirect").onchange = e => changeStartup("restoreDirect", e.target.checked);
+el("startShared").onchange = e => changeStartup("startShared", e.target.value === "shared");
 el("updateMode").onchange = () => {
   el("updateAddress").hidden = el("updateMode").value !== "manual";
   write("updateFormError", "");
@@ -1126,8 +1185,9 @@ el("quickSharedStart").onclick = e => {
 el("desktopSharedBtn").onclick = () => act("shared_start");
 el("heroRetryStatus").onclick = poll;
 el("heroStop").onclick = async () => {
+  const waiting = state?.startup?.waiting;
   clearPrep();
-  if (await act("direct_stop")) feedback("IPv6 直连已关闭。");
+  if (await act("direct_stop")) feedback(waiting ? "已取消恢复，直连保持关闭。" : "IPv6 直连已关闭。");
 };
 el("heroCopy").onclick = async () => {
   const url = state?.direct?.url;
@@ -1377,6 +1437,11 @@ if (listen) {
     if (payload) feedback(String(payload));
   }).catch(() => {});
   listen("roamdeck-refresh", () => {
+    poll();
+  }).catch(() => {});
+  listen("roamdeck-navigate", ({payload}) => {
+    if (!["home","settings"].includes(payload) || busy || document.querySelector("dialog[open]")) return;
+    showView(payload);
     poll();
   }).catch(() => {});
 }

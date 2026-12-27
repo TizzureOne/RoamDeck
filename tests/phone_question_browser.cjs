@@ -18,6 +18,7 @@ async function run() {
     const context = await browser.newContext({isMobile:true,hasTouch:true,viewport:{width:360,height:720},
       locale:"zh-CN",serviceWorkers:"block"});
     const page = await context.newPage();
+    if (mode==="new-live") await page.addInitScript(()=>localStorage.setItem("roamdeck.showLive","on"));
     if (mode==="rename") await page.addInitScript(()=>Object.defineProperty(navigator,"clipboard",{
       value:{writeText:async text=>{window.copied=text;}}
     }));
@@ -59,13 +60,23 @@ async function run() {
     await page.locator("#password").fill(code);
     await page.locator("#trustDevice").check();
     await page.locator("#signIn").tap();
-    await page.locator("#picker").waitFor();
+    await page.locator("#chat").waitFor();
     const cookies=await context.cookies();
     assert.ok(cookies.some(c=>c.name==="__Host-RoamDeckDevice" && c.httpOnly && c.secure && c.sameSite==="Strict"));
     await page.reload();
+    // The project fixture lists a synthetic member without a backing thread.
+    // Its 404 navigates to the missing screen, closing any drawer opened earlier.
+    if (mode==="new-project") await page.locator('#chat[data-screen="missing"]').waitFor();
+    const openSidebar=async()=>{
+      await page.locator('#chat:not([data-screen="loading"]) #openDrawer').tap();
+      await page.locator('#drawer[data-state="open"] #picker').waitFor();
+    };
+    await openSidebar();
     if (mode==="rename") {
       const target=page.locator('[data-thread="'+sid+'"]');
-      await target.locator("..").locator(".thread-menu").tap();
+      await target.dispatchEvent("pointerdown",{pointerType:"touch",isPrimary:true});
+      await page.locator("#threadMenu").waitFor();
+      await target.dispatchEvent("pointerup",{pointerType:"touch",isPrimary:true});
       await page.locator("#copyDeepLink").tap();
       assert.equal(await page.evaluate(()=>window.copied),"codex://threads/"+sid);
       await page.locator("#renameChat").tap();
@@ -86,7 +97,7 @@ async function run() {
       await page.goto("about:blank");
       await page.goto(webLink);
       await page.locator("#title").filter({hasText:"周末旅行 🧭"}).waitFor();
-      await page.locator("#back").tap();
+      await openSidebar();
       await page.locator("#search").fill("周末旅行");
       await target.waitFor();
       assert.equal(await target.locator(".thread-name").textContent(),"周末旅行 🧭");
@@ -104,16 +115,22 @@ async function run() {
         await select.selectOption({index:2});
       }
       await page.locator("#createText").fill("ROAM-NEW 新建会话测试");
-      assert.equal(await page.locator("#createLive").isChecked(),false);
-      if(mode==="new-live") await page.locator("#createLive").check();
+      assert.equal(await page.locator("#createModelValue").innerText(),"桌面默认");
+      if(mode==="new-live") {
+        await page.locator("#createModel").tap();
+        await page.locator("#modelLive").check();
+        await page.keyboard.press("Escape");
+      }
       if(mode==="new-model") {
         await page.locator("#createModel").tap();
-        await page.locator("#modelApply:enabled").waitFor();
-        await page.locator("#modelChoice").selectOption({index:0});
-        await page.locator("#effortChoice").selectOption("high");
-        await page.locator("#tierChoice").selectOption("priority");
-        await page.locator("#modelApply").tap();
-        assert.match(await page.locator("#createModel").innerText(),/高.*快速/);
+        await page.locator("#modelChoice input").first().tap();
+        assert.ok(await page.locator("#modelDialog").isHidden());
+        await page.locator("#firstTune").tap();
+        await page.locator("#modelFields").waitFor();
+        await page.locator("#effortChoice input[value=high]").check();
+        await page.locator("#tierChoice input[value=priority]").check();
+        await page.keyboard.press("Escape");
+        assert.match(await page.locator("#firstTuneValue").innerText(),/高.*快速/);
         assert.equal(await page.locator("#createText").inputValue(),"ROAM-NEW 新建会话测试");
       }
       const sent=page.waitForResponse(r=>r.url().endsWith("/api/threads/new") && r.request().method()==="POST");
@@ -131,15 +148,17 @@ async function run() {
         await page.locator("#steer").waitFor();
         await send("ROAM-STEER","#steer");
         await send("ROAM-QUEUED","#send");
+        await page.locator("#queueToggle").tap();
         await page.locator(".guide-action").tap();
         await page.getByText("已引导当前任务。",{exact:true}).waitFor();
         await page.locator("#queue").waitFor({state:"hidden"});
         await page.locator("#messages").getByText("ROAM-QUEUED",{exact:true}).waitFor();
         page.once("dialog",dialog=>dialog.accept());
+        await page.locator("#chatMenu").tap();
         await page.locator("#interrupt").tap();
-        await page.locator("#liveMode").waitFor();
-        await page.locator("#liveMode").tap();
-        await page.locator("#liveApply").tap();
+        await page.locator("#modelButton:enabled").tap();
+        await page.locator("#modelLive").check();
+        await page.keyboard.press("Escape");
         await send("ROAM-RESUME","#send");
         await page.locator("#steer").waitFor();
         await send("ROAM-SECOND","#steer");
@@ -149,8 +168,7 @@ async function run() {
       console.log("PASS HTTPS touch, create and open correct new conversation",mode);
       return;
     }
-    if (mode !== "shared-steer") await page.locator('[data-filter="attention"]').tap();
-    if (await page.locator("#byRecent").isVisible()) await page.locator("#byRecent").tap();
+    if (mode !== "shared-steer") await page.locator("#drawerPending").tap();
     if (mode==="async") {
       await page.locator('[data-thread="'+sid+'"] .attention-mobile').filter({hasText:"可回答"}).waitFor();
     }
@@ -162,6 +180,7 @@ async function run() {
       await page.waitForFunction(()=>!document.querySelector("#text").value);
       await page.locator("#text").fill("ROAM-QUEUE");
       await page.locator("#send").tap();
+      await page.locator("#queueToggle").tap();
       await page.locator(".guide-action").tap();
       await page.getByText("已引导当前任务。",{exact:true}).waitFor();
       await page.locator("#queue").waitFor({state:"hidden"});
@@ -176,9 +195,8 @@ async function run() {
       assert.equal(await page.locator('[data-mode="decline"]').count(),0);
       if (mode==="cancel") {
         assert.match(await submit.innerText(),/中断本轮/);
-        page.once("dialog",dialog=>dialog.dismiss());
         await submit.tap();
-        page.once("dialog",dialog=>dialog.accept());
+        assert.equal(await submit.innerText(),"确认拒绝并中断");
       } else {
         await submit.tap();
         assert.equal(await submit.innerText(),"确认执行一次");

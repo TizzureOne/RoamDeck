@@ -16,6 +16,7 @@ test("returning online and reopening the page reconcile by GET, without submitti
     let ticket = 0;
     function element(tag) {
       return {tag, children:[], value:"", hidden:false, dataset:{}, style:{}, textContent:"",
+        setAttribute(name,value) { this[name]=value; },
         append(...children) { this.children.push(...children); },
         insertBefore(item,before) { this.children.splice(before ? this.children.indexOf(before) : this.children.length,0,item); },
         replaceChildren(...children) { this.children = children; }};
@@ -48,12 +49,12 @@ test("returning online and reopening the page reconcile by GET, without submitti
   first.elements.get("text").value = "synthetic";
   await first.elements.get("compose").onsubmit({preventDefault(){}});
   assert.equal(posts.length, 1);
-  assert.ok(persisted.size);
+  assert.equal(persisted.get("neko.mobile.pending."+id),posts[0].id);
   const recovered = open(); await recovered.tick();
   recovered.listeners.online(); await recovered.tick();
   recovered.listeners.visibilitychange(); await recovered.tick();
   assert.ok(recovered.paths.some(path=>path.endsWith("/receipt?id="+posts[0].id)));
-  assert.equal(persisted.size, 0);
+  assert.deepEqual([...persisted],[["roamdeck.lastThread",id]]);
   await recovered.elements.get("earlier").onclick();
   assert.ok(recovered.paths.some(path=>path.endsWith("?cursor=older")));
   assert.equal(recovered.paths.some(path=>path.includes("/file?")), false);

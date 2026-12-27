@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>逐帧对比</title>
+<style>
+  body { font: 16px/1.6 sans-serif; color: #273258; padding: 12px }
+  #pair { display: flex; gap: 10px }
+  #pair img { min-width: 0; flex: 1 }
+  button, a { padding: 10px; display: inline-block }
+  #still { width: 100px }
+</style>
+<h1>逐帧对比</h1>
+<p id="state">正在加载</p>
+<div id="pair"></div>
+<button id="switch">切换</button>
+<a id="original">原图</a>
+<p>静态配图</p>
+<img id="still" src="../media/still.png" alt="静态配图">
+<div id="generated" hidden></div>
+<svg width="20" height="20" aria-hidden="true">
+  <image id="svg" width="10" height="10"></image>
+  <image id="legacy" x="10" width="10" height="10"></image>
+</svg>
+<script type="application/json" id="frames">{"name":"逐帧","payload":"__ANIMATION__"}</script>
+<script>
+const $=id=>document.getElementById(id);
+const root="../media/", names=["before.png","改后 2.png"];
+function warm(i) {
+  const im=new Image();
+  im.src=root+names[i];
+  return im;
+}
+let current=0;
+async function draw() {
+  const a=warm(current), b=new Image();
+  b.setAttribute("src",root+names[1-current]);
+  const copy=warm(current);
+  await Promise.all([a,b,copy].map(im=>im.decode()));
+  $("pair").replaceChildren(a,b);
+  $("original").href=root+names[current];
+  $("state").textContent=JSON.parse($("frames").textContent).name+" "+(current+1);
+}
+$("switch").onclick=()=>{current=1-current;draw()};
+$("generated").innerHTML='<img src="../media/before.png">';
+$("svg").href.baseVal=root+names[0];
+$("legacy").setAttributeNS("http://www.w3.org/1999/xlink","xlink:href",root+names[1]);
+const video=document.createElement("video"), source=document.createElement("source");
+video.src=source.src=root+"clip.mp4";
+window.probe=[video,source];
+const changed=new Image();
+changed.src=root+"old.png";
+changed.src=root+"改后 2.png";
+window.changed=changed;
+parent.postMessage({type:"asset",id:"../media/still.png"},"*");
+draw();
+</script>
+</html>

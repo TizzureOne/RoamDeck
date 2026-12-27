@@ -62,11 +62,15 @@ fn request(host: &Host, action: &str, fields: Value) -> Result<Value, String> {
     result
 }
 
+fn local_page(window: &tauri::WebviewWindow, label: &str) -> bool {
+    window.label() == label && window.url().is_ok_and(|url|
+        matches!((url.scheme(), url.host_str()), ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost"))))
+}
+
 #[tauri::command]
 async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, action: String, fields: Value) -> Result<Value, String> {
-    let url = window.url().map_err(|_| "窗口来源不可用")?;
-    let local = matches!((url.scheme(), url.host_str()), ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost")));
-    if window.label() != "main" || !local || !matches!(action.as_str(),
+    if !local_page(&window, "main") || !matches!(action.as_str(),
+        "startup_configure"|
         "status"|"setup"|"configure"|"start"|"stop"|"publish"|"disconnect"|"dashboard"|"shared_start"|
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
         "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_approval"|
@@ -112,11 +116,35 @@ fn style_frame(window: &tauri::WebviewWindow) -> windows::core::Result<bool> {
 
 #[tauri::command]
 fn ready(window: tauri::WebviewWindow) -> bool {
+    if !local_page(&window, "main") { return false; }
     // Older Windows builds keep their system caption if these attributes aren't supported.
     let styled = style_frame(&window).unwrap_or(false);
     // An isolated packaging test can construct the actual WebView without showing a window.
-    if std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() { let _ = window.show(); }
+    if std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() && !autostart() { let _ = window.show(); }
     styled
+}
+
+fn autostart() -> bool {
+    std::env::args_os().skip(1).eq(["--autostart"])
+}
+
+// A hidden WebView may be suspended at sign-in. Only the original native launch
+// can initiate recovery. A respawned backend receives ticks but no new begin.
+fn resume_at_launch(app: &tauri::App) {
+    let host = app.state::<Host>().inner().clone();
+    if !matches!(request(&host, "startup_begin", json!({})), Ok(Value::Bool(true))) {
+        return;
+    }
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if !matches!(request(&host, "startup_tick", json!({})), Ok(Value::Bool(true))) {
+                tray::refresh(&handle);
+                break;
+            }
+        }
+    });
 }
 
 fn can_restore_direct(status: &Value) -> bool {
@@ -129,7 +157,10 @@ fn can_restore_direct(status: &Value) -> bool {
 
 fn main() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::restore(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            // Windows can deliver a delayed sign-in launch after a manual one.
+            if !args.iter().skip(1).eq(["--autostart"]) { tray::restore(app); }
+        }))
         .manage(Arc::new(Mutex::new(None::<Backend>)))
         .manage(tray::Closing::default())
         .setup(|app| {
@@ -141,10 +172,24 @@ fn main() {
                 if request(&host, "status", json!({})).as_ref().is_ok_and(can_restore_direct) {
                     let _ = request(&host, "direct_start", json!({}));
                 }
+            } else if (autostart() || std::env::args_os().len() == 1)
+                && std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() {
+                resume_at_launch(app);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "tray-menu" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    tauri::WindowEvent::Focused(false) => { let _ = window.hide(); }
+                    _ => {}
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
@@ -152,7 +197,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![control, ready])
+        .invoke_handler(tauri::generate_handler![control, ready, tray::tray_action])
         .run(tauri::generate_context!()).expect("无法启动漫游终端 · RoamDeck");
 }
 

@@ -264,33 +264,40 @@ def turn_snapshot(path, stream, stat, *, recent=True):
     return _index(path, stat.st_ino).read(stream, stat.st_size, stat.st_mtime_ns, recent)
 
 
-def lifecycle(home, row, *, extended=False):
+def lifecycle(home, row, *, extended=False, require_recent_start=False):
     """Unloaded desktop turns can look interrupted even when still working."""
     path = session_log(home, row)
     if not path:
         return {}
-    recent = extended or time.time() - (row.get('updatedAt') or 0) < 900
     with path.open('rb') as stream:
-        event, _ = turn_snapshot(path, stream, os.fstat(stream.fileno()), recent=recent)
+        stat = os.fstat(stream.fileno())
+        # The desktop index can lag behind streamed output, or change on a rename.
+        # Check the transcript itself before treating a start as ongoing work.
+        fresh = time.time() - stat.st_mtime < 900
+        event, _ = turn_snapshot(path, stream, stat, recent=extended or fresh)
+        if require_recent_start and not fresh and event.get('state') == 'inProgress':
+            return {}
         return event.copy()
 
 
 def work_status(home, row, turn=None):
     silent = False
+    result = {}
     live = row.get('status') or {}
     mode = row.get('reasoningEffort') == 'persistent' or row.get('daybreakEnabled') is True
     state = 'inProgress' if live.get('type') == 'active' else None
     updated = row.get('updatedAt') or 0
     if turn is not None or (isinstance(updated, int) and time.time() - updated < 86400):
         try:
-            event = lifecycle(home, row)
+            event = lifecycle(home, row, require_recent_start=True)
             if event and (turn is None or turn['id'] == event['turn']):
-                if event['state'] != 'inProgress' or time.time() - updated < 900:
+                if event['state'] != 'inProgress' or live.get('type') not in ('idle','systemError'):
                     state = state or event['state']
                     silent = state == 'completed' and event.get('silent')
+                    if state == 'interrupted' and isinstance(event['turn'], str) and 0 < len(event['turn']) <= 160:
+                        result['interruptedTurn'] = event['turn']
         except (OSError, RuntimeError, ValueError, AttributeError, TypeError, KeyError):
             pass
-    result = {}
     if state:
         result['workState'] = state
         if silent:

@@ -16,6 +16,8 @@ const isRoamDeck = path.basename(app).toLowerCase() === "roamdeck.exe";
 const root = fs.mkdtempSync(path.join(os.tmpdir(),"roamdeck-window-test-"));
 const password = randomBytes(24).toString("hex"), token = randomBytes(32).toString("hex");
 const isolated = process.argv.includes("--isolated");
+const trayTest = process.argv.includes("--tray");
+if (trayTest) assert.ok(isolated && frameOnly,"Use a separately identified offline test with both windows hidden");
 if (isolated) assert.ok(fs.readFileSync(app).includes("local.neko.relay.validation"),"Use a separately identified test build");
 let port=8791;
 const origin = () => "http://127.0.0.1:"+port;
@@ -47,7 +49,8 @@ async function windowTest(profileName, test) {
     WEBVIEW2_USER_DATA_FOLDER:profile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --disable-background-networking --disable-sync"};
   fs.mkdirSync(env.LOCALAPPDATA,{recursive:true});
-  const proc=spawn(app,[],{cwd:path.dirname(app),env,windowsHide:true,stdio:"ignore"});
+  if(trayTest) delete env.ROAMDECK_TEST_HIDDEN;
+  const proc=spawn(app,trayTest?["--autostart"]:[],{cwd:path.dirname(app),env,windowsHide:true,stdio:"ignore"});
   const ended=new Promise(resolve => proc.once("exit",resolve));
   let browser;
   try {
@@ -55,7 +58,7 @@ async function windowTest(profileName, test) {
     const [port,wsPath]=fs.readFileSync(active,"utf8").trim().split(/\r?\n/);
     assert.match(port,/^\d+$/);assert.match(wsPath,/^\/devtools\/browser\/[\w-]+$/);
     browser=await chromium.connectOverCDP("ws://127.0.0.1:"+port+wsPath);
-    const page=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>/^https?:\/\/tauri\.localhost(?:\/|$)/.test(p.url())),"packaged local page");
+    const page=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>/^https?:\/\/tauri\.localhost\/?(?:index\.html)?$/.test(p.url())),"packaged local page");
     const get=id=>page.evaluate(id=>document.getElementById(id)?.textContent,id);
     const click=id=>page.evaluate(id=>{const b=document.getElementById(id);if(b.disabled)throw Error("control disabled: "+id);b.click();},id);
     const set=(id,value)=>page.evaluate(([id,v])=>{document.getElementById(id).value=v;},[id,value]);
@@ -67,6 +70,26 @@ async function windowTest(profileName, test) {
       assert.equal(await page.locator(".brand strong").textContent(),"漫游终端 RoamDeck");
       assert.equal(await page.evaluate(()=>window.__TAURI__.window.getCurrentWindow().title()),"漫游终端 · RoamDeck");
       if (frameOnly) {
+        if (trayTest) {
+          const menu=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().endsWith("/tray.html")),"packaged tray page");
+          const current=await menu.evaluate(()=>window.__TAURI__.core.invoke("tray_action",{action:"status"}));
+          assert.equal(current.operation,"home");
+          assert.equal(current.line,"手机入口已关闭");
+          assert.deepEqual(Object.keys(current).sort(),["auto","badge","detail","label","line","operation","tone"]);
+          await assert.rejects(menu.evaluate(()=>window.__TAURI__.core.invoke("control",{action:"status",fields:{}})));
+          await assert.rejects(page.evaluate(()=>window.__TAURI__.core.invoke("tray_action",{action:"status"})));
+          await assert.rejects(page.evaluate(()=>window.__TAURI__.core.invoke("control",{action:"startup_begin",fields:{}})));
+          const startupState=await page.evaluate(async()=>{
+            const app=window.__TAURI__, control=(action,fields={})=>app.core.invoke("control",{action,fields});
+            const before=await control("status");
+            const on=await control("startup_configure",{restoreDirect:true});
+            const off=await control("startup_configure",{restoreDirect:false});
+            return [await app.window.getCurrentWindow().isVisible(),before.startup.restoreDirect,
+              on.startup.restoreDirect, on.startup.armed, off.startup.restoreDirect, off.activeEntries];
+          });
+          assert.deepEqual(startupState,[false,false,true,false,false,[]]);
+          console.log("PASS hidden sign-in launch, packaged tray and command isolation, opt-in preference round trip");
+        }
         const frame = await page.evaluate(async()=>{
           const win = window.__TAURI__.window.getCurrentWindow();
           return {forced:matchMedia("(forced-colors: active)").matches,

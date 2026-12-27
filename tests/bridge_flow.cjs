@@ -13,14 +13,14 @@ async function run() {
   const browser = await chromium.launch({channel:"msedge",headless:true,chromiumSandbox:true,
     args:["--disable-background-networking","--disable-sync","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE "+test.host]});
   const context = await browser.newContext({viewport:{width:390,height:844},locale:"zh-CN",
-    isMobile:true,hasTouch:true,serviceWorkers:"block",colorScheme:"dark"});
+    isMobile:true,hasTouch:true,permissions:[],colorScheme:"dark"});
   try {
     const page = await context.newPage();
     const requests = [], errors = [];
     context.on("request",r=>{
       const u = new URL(r.url());
       if (u.protocol === "edge:") return; // Edge's built-in download panel.
-      if (u.origin !== origin) errors.push("unexpected " + u.protocol + " " + u.hostname);
+      if (u.origin !== origin && u.protocol!=="blob:" && u.protocol!=="data:") errors.push("unexpected " + u.protocol + " " + u.hostname);
       requests.push(u.pathname);
     });
     page.on("pageerror",e=>errors.push(e.message));
@@ -43,11 +43,15 @@ async function run() {
     }
     await page.locator("#password").fill(test.password);
     await page.locator("#signIn").click();
-    await page.locator("#threads button").first().click();
+    await page.locator('#chat[data-screen="thread"]').waitFor();
     await page.locator("#messages table").waitFor();
     await page.evaluate(()=>document.fonts.ready);
+    assert.equal(await page.locator("#messages .question-reply dd .katex").count(),1);
+    assert.equal(await page.locator("#messages .math-block .katex-display").count(),2);
+    assert.equal(await page.locator("#messages .katex-error").count(),0);
+    assert.ok(await page.evaluate(()=>[...document.fonts].some(f=>f.family==="KaTeX_Main" && f.status==="loaded")));
     const doc=await client.send("DOM.getDocument");
-    const {nodeId}=await client.send("DOM.querySelector",{nodeId:doc.root.nodeId,selector:"#heading"});
+    const {nodeId}=await client.send("DOM.querySelector",{nodeId:doc.root.nodeId,selector:"#title"});
     const {fonts}=await client.send("CSS.getPlatformFontsForNode",{nodeId});
     assert.ok(fonts.some(f=>f.familyName==="RoamDeck Mobile UI" && f.glyphCount>0));
     assert.equal(requests.filter(p=>p.endsWith("/file")).length,0);
@@ -92,6 +96,10 @@ async function run() {
     await page.locator("#notice").filter({hasText:"项目之外"}).waitFor();
     assert.deepEqual(tabs(),[origin]);
     await page.locator("#messages .message strong a.file").tap();
+    const frame=page.frameLocator("#reportFrame");
+    await frame.locator('body[data-interactive="ready"] table').waitFor();
+    assert.equal(await page.locator("#reportFrame").getAttribute("sandbox"),"allow-scripts");
+    await page.locator("#reportRead").tap();
     await report.locator("table").waitFor();
     assert.equal(await report.locator("script,style,iframe").count(),0);
     assert.equal(requests.filter(p=>p.endsWith("/file")).length,beforeReport+2);
@@ -123,6 +131,12 @@ async function run() {
     assert.deepEqual(tabs(),[origin]);
     for (const [i,message] of ["测试消息一","测试消息二"].entries()) {
       await page.locator("#text").fill(message);
+      if (i===1) {
+        await page.getByText("测试回信 1",{exact:true}).evaluate(e=>getSelection().selectAllChildren(e));
+        await page.locator("#noteSelection").tap();
+        await page.locator("#noteText").fill("请检查这句。");
+        await page.locator("#noteDone").tap();
+      }
       await page.locator("#send").click();
       await page.getByText("测试回信 "+(i+1),{exact:true}).waitFor();
       await page.waitForFunction(()=>document.querySelector("#text").value==="");
@@ -131,9 +145,14 @@ async function run() {
     }
     await page.reload();
     await page.getByText("测试回信 2",{exact:true}).waitFor();
+    assert.equal(await page.locator("article.user .annotation blockquote").innerText(),"测试回信 1");
+    assert.equal(await page.locator("article.user .annotation .comment").innerText(),"请检查这句。");
+    assert.equal(await page.locator("#notePicks button").count(),0);
     await page.evaluate(()=>document.fonts.ready);
     const warm=await bytes();
     assert.equal(requests.filter(p=>p.endsWith("/send")).length,2);
+    await page.locator("#openDrawer").click();
+
     await page.locator("#logout").click();
     await page.locator("#login").waitFor();
     assert.equal(await page.locator("#messages article").count(),0);

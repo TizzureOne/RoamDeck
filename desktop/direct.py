@@ -275,9 +275,10 @@ class Direct:
     """Life cycle owned exclusively by the Tauri host."""
     provider_lock=threading.Lock()
 
-    def __init__(self,state,bridge,qr):
+    def __init__(self,state,bridge,qr,*,on_listening=None):
         self.state=state
         self.bridge=bridge
+        self.on_listening=on_listening
         self.config=read_config(state)
         if not self.config:
             raise DirectError('请先设置专用域名和令牌。')
@@ -293,6 +294,7 @@ class Direct:
         self.error=''
         self.expires=self.sync=0
         self.address=self.nic=self.context=None
+        self.checked_at=None
         self.maintaining=False
         self.next_sync=self.next_renew=0
         self.cert_error=self.dns_error=''
@@ -339,6 +341,8 @@ class Direct:
             self.thread=threading.Thread(target=server.serve_forever,args=(.15,),daemon=True)
             self.thread.start()
             self.server=server
+            if self.on_listening:
+                self.on_listening(self.domain)
 
     def refresh(self):
         with self.lock:
@@ -390,7 +394,17 @@ class Direct:
 
     def _tick(self):
         try:
-            nic,address=discover(self.nic,self.address)
+            # The old schedule allowed 60 s between checks plus an 18 s probe.
+            # Start a costly probe earlier, without extending that live window.
+            budget=60
+            if self.server and self.checked_at is not None:
+                remaining=self.checked_at+78-time.monotonic()
+                if remaining<=0:
+                    self.detach()
+                else:
+                    budget=min(budget,remaining)
+            nic,address=discover(self.nic,self.address,timeout=budget)
+            self.checked_at=time.monotonic()
         except Exception:
             self.address=None
             self.detach()
@@ -432,11 +446,18 @@ class Direct:
     def run(self):
         while not self.stop.is_set():
             self.retry.clear()
+            started=time.monotonic()
+            online=bool(self.server)
+            delay=60
             try:
                 self._tick()
+                if self.server:
+                    delay=max(10,60-(time.monotonic()-started))
             except Exception as exc:
+                if online and self.address is None:
+                    delay=5  # One early recheck after losing a verified address.
                 with self.lock:
                     self.error=str(exc) if isinstance(exc,DirectError) else '请核对本地网络、证书和直连设置。'
                     self.message='入口可用，更新待重试' if self.server else '连接未就绪'
             if not self.stop.is_set():
-                self.retry.wait(60)
+                self.retry.wait(delay)

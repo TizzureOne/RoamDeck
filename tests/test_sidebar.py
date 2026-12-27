@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -131,10 +132,53 @@ class SidebarTests(unittest.TestCase):
         self.assertEqual(work_status(self.home,row),{'workState':'completed','silent':True})
         self.assertEqual(work_status(self.home,row,{'id':'t'}),{})
         write('event_msg',type='turn_aborted',turn_id='stop')
+        self.assertEqual(work_status(self.home,row),{'workState':'interrupted','interruptedTurn':'stop'})
+        self.assertEqual(work_status(self.home,{**row,'status':{'type':'active'}}),{'workState':'inProgress'})
+        self.assertEqual(work_status(self.home,row,{'id':'t'}),{})
+        write('event_msg',type='turn_aborted',turn_id='next')
+        self.assertEqual(work_status(self.home,row),{'workState':'interrupted','interruptedTurn':'next'})
+        write('event_msg',type='turn_aborted')
         self.assertEqual(work_status(self.home,row),{'workState':'interrupted'})
         self.assertEqual(work_status(directory,row),{})
         self.assertEqual(work_status(self.home,{**row,'id':self.ids[1]}),{})
         self.assertEqual(work_status(self.home,{'id':sid,'daybreakEnabled':True}),{'continuous':True})
+
+    def test_bridge_chats_reachable_by_picker_and_link_without_widening_access(self):
+        reader=NativeReader('unused')
+        chat={'id':self.ids[0],'originator':'codex_antigravity_bridge','source':'vscode','name':None}
+        hidden=[{**chat,'id':self.ids[1],'threadSource':'subagent'},
+                {**chat,'id':self.ids[2],'source':{'subAgent':{}}},
+                {**chat,'id':self.ids[3],'originator':'unknown'},
+                {**chat,'id':self.ids[4],'source':'cli'}]
+        with patch.object(reader,'_call',return_value={'data':[chat,*hidden]}) as rpc:
+            self.assertEqual(reader.picker(),([chat],None))
+            self.assertEqual(reader.thread(chat['id']),chat)
+            self.assertEqual(rpc.call_args.args[1]['includedThreadIds'],[chat['id']])
+            for call in rpc.call_args_list:
+                self.assertTrue(call.args[1]['currentAccountOnly'])
+                self.assertFalse(call.args[1]['archived'])
+            with self.assertRaises(KeyError):
+                reader.thread(self.ids[1])
+
+    def test_list_tracks_activity_when_index_lags_and_ignores_stale_starts(self):
+        directory=self.home/'sessions'
+        directory.mkdir()
+        sid=self.ids[0]
+        path=directory/('rollout-date-'+sid+'.jsonl')
+        started={'type':'event_msg','payload':{'type':'task_started','turn_id':'t'}}
+        path.write_text(json.dumps(started)+'\n'+json.dumps({'text':'x'*310000})+'\n',encoding='utf8')
+        old=int(time.time())-1800
+        row={'id':sid,'path':str(path),'updatedAt':old,'status':{'type':'notLoaded'}}
+        self.assertEqual(work_status(self.home,row),{'workState':'inProgress'})
+        self.assertEqual(work_status(self.home,row,{'id':'t'}),{'workState':'inProgress'})
+        self.assertEqual(work_status(self.home,row,{'id':'previous'}),{})
+        self.assertEqual(work_status(self.home,{**row,'status':{'type':'idle'}}),{})
+        os.utime(path,(old,old))
+        self.assertEqual(work_status(self.home,{**row,'updatedAt':int(time.time())}),{})
+        self.assertEqual(work_status(self.home,{**row,'status':{'type':'active'}}),{'workState':'inProgress'})
+        with path.open('a',encoding='utf8') as out:
+            out.write(json.dumps({'type':'event_msg','payload':{'type':'task_complete','turn_id':'t'}})+'\n')
+        self.assertEqual(work_status(self.home,row),{'workState':'completed'})
 
     def test_picker_caps_pages_deduplicates_and_preserves_access_filter(self):
         reader = NativeReader('unused')
@@ -151,6 +195,35 @@ class SidebarTests(unittest.TestCase):
                 self.assertTrue(params['currentAccountOnly'])
                 self.assertTrue(params['useStateDbOnly'])
                 self.assertFalse(params['archived'])
+
+    def test_picker_uses_owner_state_only_for_visible_chats_and_survives_disconnection(self):
+        client=Native('unused',desktop_shared=lambda:True)
+        self.addCleanup(client.close)
+        a,b,c,hidden,other=self.ids
+        def row(sid,state='notLoaded'):
+            return {'id':sid,'originator':'Codex Desktop','status':{'type':state}}
+        client.live[c]=NativeReader('unused')
+        client.live[c].inbox.latest_turn=(c,'running',True)
+        def index(*args):
+            return {'data':[row(a),row(b),row(c),dict(row(hidden),threadSource='subagent')]}
+        def shared(method,params):
+            if method=='thread/loaded/list':
+                return {'data':[a,b,hidden,other]}
+            self.assertEqual(method,'thread/list')
+            self.assertEqual(set(params['includedThreadIds']),{a,b})
+            self.assertTrue(params['currentAccountOnly'])
+            self.assertFalse(params['archived'])
+            return {'data':[dict(row(a,'active'),name='ignore this title'),row(b,'idle'),row(other,'active')]}
+        with patch.object(client,'_call',side_effect=index),patch.object(client,'shared_available',return_value=True), \
+             patch.object(client.shared,'_call',side_effect=shared) as calls:
+            rows,_=client.picker()
+            self.assertEqual([r['id'] for r in rows],[a,b,c])
+            self.assertEqual([r['status']['type'] for r in rows],['active','idle','active'])
+            self.assertNotIn('name',rows[0])
+            self.assertEqual(calls.call_count,2)
+            calls.side_effect=NativeError('disconnected')
+            rows,_=client.picker()
+            self.assertEqual([r['status']['type'] for r in rows],['notLoaded','notLoaded','active'])
 
 
 if __name__ == '__main__':

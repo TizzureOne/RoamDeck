@@ -3,6 +3,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,8 @@ from unittest.mock import Mock, patch
 
 from desktop_smoke import Gateway, Phone, password_record
 from mobile import load_auth, thread_title
-from native import NativeError
+from native import Native, NativeError, NotSent, skill_options, queue_entry
+from interactions import Inbox
 from approvals import ApprovalBridge, ApprovalOffline
 from chat import Conflict, Receipts, attachment, page_view
 
@@ -176,6 +178,109 @@ class GatewayTests(unittest.TestCase):
         phone.login('fixture-only')
         return phone
 
+    def test_skill_access_uses_current_cwd_filters_disabled_and_binds_native_inputs(self):
+        path=str(self.root/'Demo'/'SKILL.md')
+        base={'name':'sample:notes','path':path,'scope':'user','enabled':True,
+              'pluginId':'sample@test','description':r'Local C:\Private\Account'}
+        choices=skill_options([base,dict(base,name='off',enabled=False),
+                               dict(base,name='workspace',scope='repo',pluginId=None),
+                               dict(base,name='../../etc')])
+        self.assertEqual(len(choices),2)
+        self.assertFalse(skill_options([dict(base,scope='repo')],standalone=True))
+        phone=self.phone()
+        api='/api/skills?thread='+SID
+        self.assertEqual(Phone(self.server.server_port).request(api)[0],401)
+        with patch.object(self.fixture,'skills',return_value=choices,create=True) as lookup:
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(phone.request(api)[0],403)
+            self.assertEqual(phone.request('/api/skills?cwd=other')[0],400)
+            self.assertEqual(phone.request(api+'&path=test')[0],400)
+            self.assertEqual(phone.request('/api/skills?thread='+str(uuid.uuid4()))[0],404)
+            lookup.assert_not_called()
+            status,data,headers=phone.request(api)
+            self.assertEqual(status,200)
+            self.assertEqual(headers['Cache-Control'],'no-store')
+            lookup.assert_called_once_with(str(self.root),standalone=False)
+            self.assertNotIn('Private',str(data))
+            self.assertNotIn('SKILL.md',str(data))
+            self.assertNotIn('sample@test',str(data))
+            first,second=data['skills']
+            self.assertEqual(first['scope'],'plugin')
+            post={'id':str(uuid.uuid4()),'text':'整理成笔记','skills':[first['id'],second['id']]}
+            url=self.path+'/send'
+            with patch.object(self.fixture,'enqueue') as submit:
+                for bad in ([],[path],[{'name':'sample:notes','path':path}],[first['id']]*2,['f'*64]):
+                    self.assertIn(phone.request(url,{**post,'skills':bad})[0],(400,409))
+                self.assertEqual(phone.request(url,{**post,'steer':TURN})[0],409)
+                self.assertEqual(phone.request(url,{**post,'text':'x'*16000})[0],409)
+                submit.assert_not_called()
+                self.assertEqual(phone.request(url,post)[0],200)
+                self.assertEqual(phone.request(url,post)[0],200)
+                submit.assert_called_once()
+                parts=submit.call_args.args[2]
+                self.assertEqual(parts[0]['text'],'$sample:notes $workspace 整理成笔记')
+                self.assertEqual(parts[1],{'type':'skill','name':'sample:notes','path':path})
+                self.assertEqual(parts[2]['name'],'workspace')
+                lookup.return_value={}
+                status,failed,_=phone.request(url,{**post,'id':str(uuid.uuid4())})
+                self.assertEqual(status,409)
+                self.assertTrue(failed['notSent'])
+                submit.assert_called_once()
+
+    def test_new_chat_skills_use_selected_root_and_recheck_project_on_submit(self):
+        phone=self.phone()
+        key='e'*64
+        roots=(str(self.root/'first'),str(self.root/'second'))
+        choices={key:({},('project','Demo',roots,1))}
+        options=skill_options([{'name':'check','path':str(self.root/'SKILL.md'),
+                                'scope':'repo','enabled':True}])
+        def create(pid,title,op,text,save,authorize,**kwargs):
+            authorize()
+            save(SID)
+        with patch('mobile.new_thread_choices',return_value=choices) as projects, \
+             patch.object(self.fixture,'skills',create=True) as lookup, \
+             patch.object(self.fixture,'new_on_desktop',side_effect=create,create=True) as submit:
+            lookup.return_value={}
+            self.assertEqual(phone.request('/api/skills?projectKey=standalone')[1],{'skills':[]})
+            lookup.assert_called_once_with(Path.home(),standalone=True)
+            lookup.return_value=options
+            view=phone.request('/api/skills?projectKey='+key)[1]
+            lookup.assert_called_with(roots[1],standalone=False)
+            body={'id':str(uuid.uuid4()),'projectKey':key,'text':'','skills':[view['skills'][0]['id']]}
+            projects.return_value={}
+            self.assertEqual(phone.request('/api/threads/new',body)[0],409)
+            submit.assert_not_called()
+            projects.return_value=choices
+            self.assertEqual(phone.request('/api/threads/new',body)[0],200)
+            self.assertEqual(submit.call_args.kwargs['root_index'],1)
+            text,skill=submit.call_args.args[3]
+            self.assertEqual(text['text'],'$check')
+            self.assertEqual(skill,options[body['skills'][0]][1])
+
+    def test_bound_skill_queue_preserves_inputs_and_rejects_loss_on_steer_or_edit(self):
+        parts=[{'type':'text','text':'$demo 写个摘要','text_elements':[]},
+               {'type':'image','url':'data:image/png;base64,AA=='},
+               {'type':'skill','name':'demo','path':str(self.root/'secret-folder/SKILL.md')}]
+        row={'id':'item','clientUserMessageId':'client','input':parts}
+        visible=queue_entry(row)
+        self.assertTrue(visible['editable'])
+        self.assertEqual(visible['skillPrefix'],'$demo')
+        self.assertEqual(visible['attachments'],1)
+        self.assertNotIn('secret-folder',str(visible))
+        instance=Native('no-executable')
+        instance._queue=Mock(return_value={'data':[row]})
+        instance.steer=Mock()
+        instance._call=Mock(side_effect=lambda method,params:
+                            {'queuedSubmission':{**row,'input':params['input']}})
+        args=('item','client',visible['revision'])
+        with self.assertRaises(NotSent):
+            instance.guide_queued(SID,TURN,*args)
+        instance.steer.assert_not_called()
+        with self.assertRaises(NotSent):
+            instance.change_queue(SID,'edit',*args,text='删去技能')
+        instance.change_queue(SID,'edit',*args,text='$demo 改成表格')
+        self.assertEqual(instance._call.call_args.args[1]['input'][1:],parts[1:])
+
     def test_public_host_cookie_and_origin_binding(self):
         phone = Phone(self.server.server_port)
         self.assertEqual(phone.request(self.path)[0], 401)
@@ -224,9 +329,41 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(full['turns'][0]['messages'][0]['text'],source['text'])
             self.assertEqual(phone.request(self.path,extra={'If-None-Match':headers['If-None-Match']})[0],200)
 
+    def test_only_refresh_an_acknowledged_head_and_refetch_history_on_change(self):
+        phone, other = self.phone(), self.phone()
+        headers = {'A-IM':'roamdeck'}
+        status, first, h = phone.request(self.path, extra=headers)
+        self.assertEqual(status, 200)
+        headers['If-None-Match'] = h['ETag']
+        calls = []
+        latest = self.fixture.turns(SID, None)['data'][0]
+        older = dict(latest, id='previous')
+        native = Native('unused')
+        def read(method, params):
+            self.assertEqual(method, 'thread/turns/list')
+            self.assertEqual(params['threadId'], SID)
+            calls.append(params['limit'])
+            return {'data':[latest, older][:params['limit']], 'nextCursor':'older'}
+        native._call = read
+        with patch.object(self.fixture, 'poll_turns', side_effect=native.poll_turns, create=True):
+            self.assertEqual(phone.request(self.path, extra=headers)[0], 304)
+            self.assertEqual(calls, [1])
+            self.assertEqual(phone.request(self.path+'?cursor=older', extra=headers)[1]['turns'][0]['id'],'old')
+            other.request(self.path, extra=headers)
+            phone.request(self.path, extra={'If-None-Match':headers['If-None-Match']})
+            self.assertEqual(calls, [1])
+            latest = dict(latest, id='next')
+            status, page, _ = phone.request(self.path, extra=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual([t['id'] for t in page['turns']], ['next','previous'])
+            self.assertEqual(calls, [1,1,4])
+        self.assertEqual(first['turns'][0]['id'], TURN)
+
     def test_only_public_assets_use_the_long_lived_cache(self):
         with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port)) as conn:
-            for target in ('/', '/style.css?v=5', '/app.js?v=6', '/ui.woff?v=5', '/icon.png?v=4'):
+            for target in ('/', '/style.css?v=5', '/app.js?v=6', '/ui.woff?v=5', '/icon.png?v=4',
+                           '/katex/katex.min.css?v=1', '/katex/katex.min.js?v=1', '/katex/fonts/KaTeX_Main-Regular.woff2?v=1',
+                           '/icon-512.png?v=1', '/manifest.webmanifest?v=1', '/report-frame.html?v=1'):
                 conn.request('GET',target)
                 response = conn.getresponse()
                 response.read()
@@ -310,7 +447,30 @@ class GatewayTests(unittest.TestCase):
             doc.write_text('<a href="other.html">文件已改变</a>',encoding='utf8')
             self.assertEqual(phone.request(nested)[0],404)
 
-    def test_html_from_another_project_is_static_without_neighbor_access(self):
+    def test_html_layout_matches_approved_media_and_does_not_embed_scripts_or_images(self):
+        phone = self.phone()
+        doc = self.root/'travel.html'
+        picture = base64.b64encode(b'image-data-only').decode()
+        doc.write_text('<style>@import "https://example.org/unwanted"; .title{color:#12a;background:url(unwanted.png)}</style>'
+                       '<main><h1 class="title">行程</h1><input type="radio" checked name="tab" id="home">'
+                       '<label for="home">首页</label><script>unwanted()</script><img src="sample.png" onclick="unwanted()">'
+                       '<img alt="示意" src="data:image/png;base64,'+picture+'"><img src="../unwanted">'
+                       '<iframe src="unwanted"></iframe><svg viewBox="0 0 40 10"><rect width="30" height="9"/></svg></main>',
+                       encoding='utf8')
+        with patch.object(self.fixture,'message',{'type':'agentMessage','text':'[行程](travel.html)'}):
+            status,data,_=phone.request(self.path+'/file?turn='+TURN+'&item=item_1&index=0&preview=1')
+            self.assertEqual(status,200)
+            layout=data['layout']
+            text=json.dumps(layout)
+            for term in ('unwanted','onclick','iframe','sample.png',picture,'<script','base64','../'):
+                self.assertNotIn(term,text)
+            self.assertIn('color:#12a',layout['css'])
+            main=layout['nodes'][0][2]
+            self.assertEqual(main[0][1]['class'],'title')
+            self.assertEqual([child[1].get('ref') for child in main if child[0]=='img'],[0,1,None])
+            self.assertEqual(len(data['resources']),2)
+
+    def test_reading_mode_from_another_project_has_no_neighbor_access(self):
         phone=self.phone()
         base=self.path+'/file?turn='+TURN+'&item=item_1&index=0'
         with tempfile.TemporaryDirectory(dir=Path.cwd(),prefix='preview-check-') as other:
@@ -322,6 +482,275 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual((status,data['kind'],data['previewOnly'],data['resources']),(200,'html',True,[]))
                 self.assertEqual(phone.request(base+'&check=1')[0],404)
                 self.assertEqual(phone.request(base+'&image=1&resource='+'0'*16+'.0')[0],404)
+
+    def test_large_html_font_and_svg_use_versioned_assets(self):
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index=0&preview=1'
+        font = b'wOF2'+b'F'*1700000
+        encoded = base64.b64encode(font).decode()
+        doc = self.root/'large.html'
+        doc.write_text('<style>@font-face{font-family:A;src:url("data:application/font-woff2;base64,'+
+                       encoded+'")}</style><h1>报告</h1><svg>'+('<circle cx="3" cy="4" r="2"/>'*31000)+
+                       '</svg><script>let reportValue="data:application/json;base64,e30=";</script>'+
+                       '<!--'+'x'*(2*1024*1024)+'-->',encoding='utf8')
+        msg = {'type':'agentMessage','text':'[报告](large.html)'}
+        with patch.object(self.fixture,'message',msg):
+            status,reading,_ = phone.request(base)
+            self.assertEqual(status,200)
+            self.assertNotIn('display',reading)
+            self.assertNotIn('reportValue',str(reading))
+            status,result,_ = phone.request(base+'&layout=1')
+            self.assertEqual(status,200)
+            display = result['display']
+            self.assertEqual(display['html'].count('<circle'),31000)
+            self.assertIn('reportValue',display['html'])
+            self.assertNotIn(encoded,display['html'])
+            self.assertEqual([a['mime'] for a in display['assets']],['font/woff2','application/json'])
+            url = base+'&asset='+display['assets'][0]['key']
+            self.assertEqual(Phone(phone.port).request(url)[0],401)
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(phone.request(url)[0],403)
+            with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                conn.request('GET',url,headers=phone.headers)
+                res = conn.getresponse()
+                self.assertEqual(res.status,200)
+                self.assertEqual(res.getheader('Content-Type'),'application/octet-stream')
+                self.assertEqual(res.getheader('X-Content-Type-Options'),'nosniff')
+                self.assertEqual(res.getheader('Cache-Control'),'no-store')
+                self.assertEqual(res.read(),font)
+            doc.write_text('<h1>第二版</h1>',encoding='utf8')
+            self.assertEqual(phone.request(url)[0],404)
+
+    def test_report_bundle_refuses_unsafe_paths_and_changed_dependencies(self):
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        folder = self.root/'.work'/'guide'
+        folder.mkdir(parents=True)
+        sub = folder/'media'
+        sub.mkdir()
+        css = sub/'theme.css'
+        css.write_text('div{background:url(scene.png)}',encoding='utf8')
+        image = sub/'scene.png'
+        image.write_bytes(b'\x89PNG\r\n\x1a\nscene')
+        (sub/'main.js').write_text('window.testTitle="guide";',encoding='utf8')
+        (folder/'credentials.js').write_text('hidden_value')
+        (folder/'.hidden.js').write_text('hidden_value')
+        (folder.parent/'outside.js').write_text('hidden_value')
+        (folder/'auth.css').write_text('hidden_value')
+        (folder/'alias.js').hardlink_to(folder/'credentials.js')
+        unsafe = ('../outside.js','%2e%2e/outside.js','%252e%252e/outside.js','%2Foutside.js',
+                  '.hidden.js','credentials.js','alias.js','//server/outside.js',r'media\main.js',
+                  'file:///C:/outside.js','https://outside.invalid/remote.js','media/main.js:stream.js')
+        (folder/'guide.html').write_text('<link rel="stylesheet" href="media/theme.css">'
+            '<link rel="stylesheet" href="auth.css"><script src="./media/main.js?v=1"></script>'+
+            ''.join(f'<script src="{url}"></script>' for url in unsafe)+
+            '<img src="media/scene.png"><img src="media/./scene.png"><p>指南</p>',encoding='utf8')
+        msg = {'type':'agentMessage','text':'[报告](.work/guide/guide.html#intro)'}
+        with patch.object(self.fixture,'message',msg):
+            self.assertEqual(phone.request(base+'&check=1')[0],404)
+            preview = base+'&preview=1'
+            for invalid in ('&layout=2','&asset=../outside.js','&layout=1&path=secret','&layout=1&asset='+'0'*16+'.0'):
+                self.assertEqual(phone.request(preview+invalid)[0],400)
+            def index():
+                status,data,_ = phone.request(preview+'&layout=1')
+                self.assertEqual(status,200)
+                self.assertTrue(data['previewOnly'])
+                display = data['display']
+                self.assertNotIn('hidden_value',str(display))
+                self.assertNotIn('outside.js',str(display))
+                self.assertEqual([s['mime'] for s in display['sources']],['text/css','text/javascript'])
+                self.assertEqual(len(display['assets']),1)
+                self.assertIn(display['prefix']+'a0',display['sources'][0]['text'])
+                return preview+'&asset='+display['assets'][0]['key']
+            first = index()
+            # Simulate a Windows junction for environments without permission
+            # to create one. Also exercise a real file replacement and hard link.
+            lstat = Path.lstat
+            def redirected(part):
+                if part==sub:
+                    return Mock(st_mode=stat.S_IFDIR,st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return lstat(part)
+            with patch.object(Path,'lstat',redirected):
+                self.assertEqual(phone.request(first)[0],404)
+            css.write_text('body{background:url(scene.png)}',encoding='utf8')
+            self.assertEqual(phone.request(first)[0],404)
+            second = index()
+            self.assertNotEqual(second,first)
+            image.rename(sub/'old.png')
+            image.write_bytes(b'\x89PNG\r\n\x1a\nnew scene')
+            self.assertEqual(phone.request(second)[0],404)
+            third = index()
+            (sub/'alias.png').hardlink_to(image)
+            self.assertEqual(phone.request(third)[0],404)
+
+    def test_project_media_parent_paths_and_dynamic_requests_stay_bound_to_one_report(self):
+        from urllib.parse import quote
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index=0&preview=1'
+        folder = self.root/'public'/'output'
+        folder.mkdir(parents=True)
+        sibling = self.root/'public'/'shots'
+        sibling.mkdir()
+        image = sibling/'蓝色 1.png'
+        pixels = b'\x89PNG\r\n\x1a\nframe'
+        image.write_bytes(pixels)
+        root_image = self.root/'cover.png'
+        root_image.write_bytes(pixels)
+        (sibling/'family.woff2').write_bytes(b'wOF2font')
+        (sibling/'hidden.js').write_text('must_not_appear')
+        (sibling/'notes.json').write_text('{"name":"private"}')
+        (folder/'page.css').write_text('article{background:url(../shots/蓝色%201.png)}',encoding='utf8')
+        page = folder/'view.html'
+        page.write_text('<link rel="stylesheet" href="page.css"><script src="../shots/hidden.js"></script>'
+                        '<img src="../shots/蓝色%201.png"><a href="../../cover.png">原图</a>'
+                        '<a href="../shots/notes.json">文档</a><img src="../../../outside.png">',encoding='utf8')
+        msg = {'type':'agentMessage','text':'[报告](public/output/view.html)'}
+        with patch.object(self.fixture,'message',msg):
+            status,view,_ = phone.request(base+'&layout=1')
+            self.assertEqual(status,200)
+            display = view['display']
+            self.assertEqual([r['kind'] for r in view['resources']],['image','image'])
+            self.assertEqual([r['lazy'] for r in display['assets']],[False,True])
+            self.assertNotIn('must_not_appear',str(view))
+            self.assertNotIn('notes.json',str(view))
+            self.assertIn('data-rd-picture',display['html'])
+            self.assertNotIn('dynamic',phone.request(base)[1])
+            version = display['dynamic']
+            endpoint = base+'&dynamic='+version
+            def asset(path, url=endpoint, headers=phone.headers):
+                with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',url,headers={**headers,'X-Report-Path':quote(path,safe='')})
+                    res = conn.getresponse()
+                    if res.status==200:
+                        self.assertEqual(res.getheader('Content-Type'),'application/octet-stream')
+                        self.assertEqual(res.getheader('Cache-Control'),'no-store')
+                        self.assertEqual(res.getheader('X-Content-Type-Options'),'nosniff')
+                    return res.status,res.getheader('X-Report-Type'),res.read()
+            raw = '../shots/蓝色 1.png'
+            self.assertEqual(asset(raw),(200,'image/png',pixels))
+            self.assertEqual(asset('../shots/蓝色%201.png?v=1#fragment'),(200,'image/png',pixels))
+            self.assertEqual(asset('../../cover.png'),(200,'image/png',pixels))
+            self.assertEqual(asset('../shots/family.woff2'),(200,'font/woff2',b'wOF2font'))
+            for key in display['assets']:
+                with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',base+'&asset='+key['key'],headers=phone.headers)
+                    response=conn.getresponse()
+                    self.assertEqual((response.status,response.read()),(200,pixels))
+            with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                conn.request('GET',base.split('&preview')[0]+'&resource='+view['resources'][0]['key']+'&image=1',
+                             headers=phone.headers)
+                self.assertEqual(conn.getresponse().read(),pixels)
+            self.assertEqual(asset(raw,headers={})[0],401)
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(asset(raw)[0],403)
+            self.assertEqual(phone.request(endpoint)[0],400)
+            self.assertEqual(asset(raw,endpoint+'&layout=1')[0],400)
+            self.assertEqual(asset(raw,base+'&dynamic='+'0'*16)[0],404)
+            self.assertEqual(asset(raw,endpoint+'&image=1')[0],400)
+            for name in ('malformed.png','malformed.avif','malformed.webm','malformed.mp3','malformed.woff2',
+                         'malformed.svg','malformed.mp4','malformed.ttf','malformed.jpg','malformed.gif'):
+                (sibling/name).write_bytes(b'<html>fake <svg> image')
+                self.assertEqual(asset('../shots/'+name)[0],404,name)
+            for name in ('tokens.png','private-key.png','.env.png','credentials.png','auth.png','config.png'):
+                (sibling/name).write_bytes(pixels)
+                self.assertEqual(asset('../shots/'+name)[0],404,name)
+            hidden = sibling/'.git'
+            hidden.mkdir()
+            (hidden/'logo.png').write_bytes(pixels)
+            for unsafe in ('../shots/.git/logo.png','../shots/.git/../蓝色 1.png','../shots/hidden.js','../shots/notes.json',
+                           '../../../outside.png','../../../../cover.png','../shots/%2e%2e/cover.png','%2e%2e/cover.png',
+                           '../shots/%252e%252e/cover.png','//host/cover.png','/cover.png','file:///C:/cover.png',
+                           r'..\shots\蓝色 1.png','../shots/aux.png','../shots/蓝色 1.png:stream.png',
+                           'https://example.org/cover.png','data:image/png;base64,AA',str(image)):
+                self.assertEqual(asset(unsafe)[0],404,unsafe)
+            original = Path.lstat
+            for mode,flags in ((stat.S_IFLNK,0),(stat.S_IFDIR,stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                def redirected(part):
+                    if part==sibling:
+                        return Mock(st_mode=mode,st_file_attributes=flags)
+                    return original(part)
+                with patch.object(Path,'lstat',redirected):
+                    self.assertEqual(asset(raw)[0],404)
+                    self.assertEqual(phone.request(base+'&asset='+display['assets'][0]['key'])[0],404)
+            alias=sibling/'second.png'
+            alias.hardlink_to(image)
+            self.assertEqual(asset(raw)[0],404)
+            self.assertEqual(asset('../shots/second.png')[0],404)
+            page.write_text('<h1>updated</h1>')
+            self.assertEqual(asset('../../cover.png')[0],404)
+            dot=self.root/'.work'/'only.html'
+            dot.parent.mkdir(exist_ok=True)
+            dot.write_text('<img src="../cover.png">')
+            msg['text']='[报告](.work/only.html)'
+            limited=phone.request(base+'&layout=1')[1]
+            self.assertTrue(limited['previewOnly'])
+            self.assertEqual(limited['display']['assets'],[])
+            self.assertNotIn('dynamic',limited['display'])
+            self.assertEqual(asset('../cover.png')[0],404)
+
+    def test_large_raw_json_animation_and_inline_assets_keep_distinct_offsets(self):
+        from preview import preview, RestrictedDocument
+        page=self.root/'animation.html'
+        data='{"photo":"'+'a'*(11*1024*1024)+'"}'
+        png=b'\x89PNG\r\n\x1a\n'
+        inline=lambda token:'<img src="data:image/png;base64,'+base64.b64encode(png+token).decode()+'">'
+        page.write_text(inline(b'before')+'<script id="frames" type="application/json">'+data+'</script>'+
+                        inline(b'after')+'<script>const frame=JSON.parse(frames.textContent)</script>')
+        view=preview(page,allow_files=True,layout=True,project_root=self.root)
+        display=view['display']
+        self.assertLess(len(display['html']),1000)
+        self.assertEqual(len(display['assets']),3)
+        self.assertTrue(display['assets'][1]['rawJSON'])
+        for ref,expected in zip(display['assets'],[png+b'before',data.encode(),png+b'after']):
+            result=preview(page,allow_files=True,asset=ref['key'],project_root=self.root)
+            self.assertEqual(result['data'],expected)
+        with self.assertRaises(RestrictedDocument):
+            preview(page,allow_files=True,linked=True,project_root=self.root,
+                    dynamic=(display['dynamic'],'cover.png'))
+
+    def test_report_cross_project_allows_only_the_original_embedded_assets(self):
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        with tempfile.TemporaryDirectory(dir=Path.cwd(),prefix='preview-check-') as temp:
+            root = Path(temp)
+            doc = root/'report.html'
+            (root/'notes.js').write_text('hidden_from_report')
+            (root/'photo.png').write_bytes(b'\x89PNG\r\n\x1a\nprivate')
+            doc.write_text('<script src="notes.js"></script><img src="photo.png">'
+                           '<script>const tab=1</script><img src="data:image/png;base64,iVBORw0KGgo=">')
+            msg = {'type':'agentMessage','text':f'[报告](<{doc.as_posix()}>)'}
+            with patch.object(self.fixture,'message',msg),patch('mobile.preview_project_roots',return_value=[root]):
+                status,data,_ = phone.request(base+'&preview=1&layout=1')
+                self.assertEqual((status,data['previewOnly'],data['resources']),(200,True,[]))
+                display = data['display']
+                self.assertIn('const tab=1',display['html'])
+                self.assertNotIn('dynamic',display)
+                self.assertEqual(phone.request(base+'&preview=1&dynamic='+'a'*16,extra={'X-Report-Path':'photo.png'})[0],404)
+                self.assertFalse(display['sources'])
+                self.assertNotIn('photo.png',str(display))
+                self.assertEqual(len(display['assets']),1)
+                self.assertEqual(phone.request(base)[0],404)
+
+    def test_dated_visualization_links_require_the_current_thread_even_with_broad_cwd(self):
+        home = self.root/'.codex'
+        sub = 'visualizations/2026/12/25/'+SID+'/报告.html'
+        doc = home/sub
+        doc.parent.mkdir(parents=True)
+        doc.write_text('<h1>报告</h1>',encoding='utf8')
+        thread = self.fixture.thread(SID)
+        targets = [doc.as_posix(),'.codex/'+sub,'~/.codex/'+sub]
+        if os.name=='nt':
+            targets.append('/'+doc.as_posix())
+        for target in targets:
+            msg = {'type':'agentMessage','text':f'[打开](<{target}?v=1#结果>)'}
+            self.assertEqual(attachment(thread,msg,0,home,preview_roots=lambda:[])[2],doc)
+        other = doc.parent.parent/'another-thread'/'报告.html'
+        other.parent.mkdir()
+        other.write_text('<b>restricted</b>')
+        for target in (other.as_posix(),'.codex/'+sub.replace(SID,'another-thread')):
+            msg = {'type':'agentMessage','text':f'[打开](<{target}>)'}
+            with self.assertRaises(KeyError):
+                attachment(thread,msg,0,home,preview_roots=lambda:[self.root])
 
     def test_report_video_requires_the_exact_authorized_media_reference(self):
         phone=self.phone()
@@ -416,12 +845,12 @@ class GatewayTests(unittest.TestCase):
 
     def test_list_and_deep_link_show_the_same_title_without_exposing_paths(self):
         phone = self.phone()
-        row = {'id': SID, 'name': '  测试计划\n第二行  ', 'updatedAt': 1775100000,
+        row = {'id': SID, 'name': '  测试计划\n第二行  ', 'updatedAt': 1775100000, 'createdAt': 1750000010,
                'cwd': 'private-folder', 'preview': 'private preview'}
         with patch.object(self.fixture, 'list', return_value=([row], None), create=True), \
                 patch.object(self.fixture, 'thread', return_value=row):
             listing = phone.request('/api/threads')[1]['threads']
-            self.assertEqual(listing, [{'id':SID, 'title':'测试计划 第二行', 'updatedAt':1775100000}])
+            self.assertEqual(listing, [{'id':SID, 'title':'测试计划 第二行', 'updatedAt':1775100000, 'createdAt':1750000010}])
             page = phone.request(self.path)[1]
             self.assertEqual(page['title'], listing[0]['title'])
             self.assertNotIn('private', json.dumps(page))
@@ -541,6 +970,162 @@ class GatewayTests(unittest.TestCase):
             turn = {'id':TURN,'status':'interrupted','completedAt':end,'items':[]}
             view = page_view({'data':[turn]})['turns'][0]
             self.assertEqual(view['ended'],confirmed)
+
+    def test_compaction_events_are_scoped_and_history_does_not_duplicate_or_leak_context(self):
+        phone = self.phone()
+        turn = {'id': TURN, 'status': 'inProgress', 'items': []}
+        native = Native('unused')
+        inbox = native.shared.inbox
+        item = {'id': 'compact-1', 'type': 'contextCompaction', 'startedAtMs': 120000,
+                'replacementHistory': 'private replacement', 'summary': 'private summary'}
+        def send(method, thread=SID, tid=TURN):
+            inbox.receive({'method': method, 'params': {'threadId': thread, 'turnId': tid, 'item': item}})
+        def messages(path=''):
+            status, page, _ = phone.request(self.path+path)
+            self.assertEqual(status, 200)
+            self.assertNotIn('private', repr(page))
+            return page['turns'][0]['messages']
+        with patch.object(self.fixture, 'turns', return_value={'data': [turn]}), \
+                patch.object(self.fixture, 'compaction', native.compaction, create=True):
+            send('item/started', thread='another')
+            send('item/started', tid='other')
+            self.assertEqual(messages(), [])
+            send('item/started')
+            self.assertNotIn('private', repr(inbox.compactions))
+            self.assertEqual(messages(), [{'role':'compaction', 'text':'正在压缩上下文…',
+                'id':'compact-1', 'state':'inProgress', 'files':[]}])
+            self.assertEqual(messages('?cursor=older'), [])
+            send('item/completed')
+            self.assertEqual(messages()[0]['state'], 'completed')
+            turn['items'] = [item]
+            self.assertEqual([m['text'] for m in messages()], ['上下文已压缩'])
+            item['completedAtMs'] = 125000
+            turn['status'] = 'completed'
+            inbox.receive({'method':'turn/completed', 'params':{'threadId':SID, 'turn':{'id':TURN}}})
+            self.assertIsNone(native.compaction(SID, TURN))
+            self.assertEqual([m['text'] for m in messages()], ['上下文已压缩'])
+            self.assertEqual([m['text'] for m in messages('?cursor=older')], ['上下文已压缩'])
+            inbox.close()
+            self.assertFalse(inbox.compactions)
+
+    def test_compaction_order_legacy_checkpoints_and_terminal_states(self):
+        item = {'type':'contextCompaction','id':'compact','summary':'not for the phone'}
+        def read(state, extra, **times):
+            data = {'data':[{'id': TURN, 'status':state, **times, 'items':[
+                {'id':'a','type':'agentMessage','text':'之前'}, {**item,**extra},
+                {'id':'b','type':'agentMessage','text':'之后'}]}]}
+            rows = page_view(data, read_only=True)['turns'][0]['messages']
+            self.assertEqual([m['role'] for m in rows], ['codex','compaction','codex'])
+            self.assertNotIn('not for the phone', repr(rows))
+            return rows[1]['state']
+        self.assertEqual(read('completed', {}), 'completed')
+        self.assertEqual(read('failed', {'completedAtMs':500}), 'completed')
+        self.assertEqual(read('failed', {'status':'failed'}), 'failed')
+        self.assertEqual(read('interrupted', {'startedAtMs':300}, completedAt=1), 'interrupted')
+        events = Inbox()
+        events.receive({'method':'item/started','params':{'threadId':SID,'turnId':TURN,'item':item}})
+        events.receive({'method':'turn/started','params':{'threadId':SID,'turn':{'id':'new'}}})
+        self.assertFalse(events.compactions)
+
+    def test_finished_event_clears_a_lagging_turn_only_when_ids_match(self):
+        phone = self.phone()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.server,'codex_home',Path(tmp)):
+            path = Path(tmp)/'sessions'/('rollout-sample-'+SID+'.jsonl')
+            path.parent.mkdir()
+            row = {'id':SID,'path':str(path)}
+            history = {'data':[{'id':TURN,'status':'interrupted','items':[
+                {'id':'tool','type':'commandExecution','status':'inProgress'}]}]}
+            with patch.object(self.fixture,'thread',return_value=row), patch.object(self.fixture,'turns',return_value=history):
+                for event,turn,expected in [('task_complete','older','inProgress'),('task_complete',TURN,'completed'),
+                                            ('turn_aborted',TURN,'interrupted')]:
+                    with path.open('a',encoding='utf8') as out:
+                        out.write(json.dumps({'type':'event_msg','payload':{'type':event,'turn_id':turn}})+'\n')
+                    status,page,_ = phone.request(self.path)
+                    self.assertEqual(status,200)
+                    self.assertEqual(page['turns'][0]['status'],expected)
+                    if expected == 'interrupted':
+                        self.assertTrue(page['turns'][0]['ended'])
+
+    def test_completed_file_changes_group_paths_and_read_only_never_gets_diffs(self):
+        edits = [
+            {'kind':{'type':'update'},'path':str(self.root/'src/main.py'),
+             'diff':'--- a/src/main.py\n+++ b/src/main.py\n@@ -1,2 +1,3 @@\n-old\n+new\n+next\n same\n'},
+            {'kind':{'type':'add'},'path':'.work/plans.md','diff':'first\nsecond\n'},
+            {'kind':{'type':'delete'},'path':'removed.txt','diff':'gone\n'},
+            {'kind':{'type':'update'},'path':'src/main.py','diff':'@@ -4 +4 @@\n-before\n+after\n'},
+        ]
+        edits.extend({'kind':{'type':'add'},'path':path,'diff':'private-text\n'} for path in
+                     ('../outside.txt','.git/config','credentials.json','.env','id_rsa','a:b','file.key','//other/share/file'))
+        item = {'id':'item_1','type':'fileChange','status':'completed','changes':edits}
+        turn = {'id':TURN,'items':[item,{'type':'agentMessage','id':'answer','text':'修改完毕。'}],'status':'completed'}
+        data = {'data':[turn]}
+        phone = self.phone()
+        with patch.object(self.fixture,'turns',return_value=data), patch.object(self.fixture,'message',item):
+            status, page, _ = phone.request(self.path)
+            self.assertEqual(status,200)
+            result = page['turns'][0]['changes']
+            self.assertEqual([(r['name'],r['plus'],r['minus']) for r in result],
+                             [('src/main.py',3,2),('.work/plans.md',2,0),('removed.txt',0,1)])
+            self.assertEqual(result[0]['refs'],[['item_1',0],['item_1',3]])
+            self.assertNotIn('before',json.dumps(page))
+            self.assertNotIn('private-text',json.dumps(page))
+            self.assertNotIn(str(self.root),str(page))
+            query = self.path+'/changes?turn='+TURN+'&item=item_1&index='
+            self.assertEqual(Phone(self.server.server_port).request(query+'0')[0],401)
+            status, report, _ = phone.request(query+'0')
+            self.assertEqual(status,200)
+            self.assertEqual(report['name'],'src/main.py')
+            self.assertTrue(report['diff'].startswith('@@'))
+            self.assertIn('+new',report['diff'])
+            self.assertEqual(phone.request(query+'1')[1]['diff'],'+first\n+second')
+            self.assertEqual(phone.request(query+'2')[1]['diff'],'-gone')
+            self.assertEqual(phone.request(query+'4')[0],404)
+            self.assertEqual(phone.request(query+'0&path=x')[0],400)
+            self.assertEqual(phone.request(query+'0&index=1')[0],400)
+            self.assertEqual(phone.request(query+'0',{})[0],400)
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(phone.request(query+'0')[0],403)
+            for state in ('failed','declined','inProgress'):
+                with patch.dict(item,status=state):
+                    self.assertNotIn('changes',phone.request(self.path)[1]['turns'][0])
+                    self.assertEqual(phone.request(query+'0')[0],404)
+            with patch.dict(turn,status='inProgress'):
+                self.assertNotIn('changes',phone.request(self.path)[1]['turns'][0])
+            self.assertNotIn('changes',page_view(data,cwd=str(self.root),read_only=True)['turns'][0])
+
+    def test_activity_steps_use_public_summary_only_on_request(self):
+        reason = {'type':'reasoning','id':'item_1','summary':['**核对日期**','先检查每段行程。'],'content':['private']}
+        work = {'id':'run','type':'commandExecution','command':'private','aggregatedOutput':'private',
+                'commandActions':[{'type':'read','path':'private'}],'durationMs':1317,'status':'completed'}
+        turn = {'id':TURN,'status':'inProgress','items':[reason,work,
+                {'id':'next','type':'fileChange','status':'inProgress','changes':[{'path':'private'}]}]}
+        data = {'data':[turn]}
+        phone=self.phone()
+        query=self.path+'/summary?turn='+TURN+'&item=item_1'
+        with patch.object(self.fixture,'turns',return_value=data), patch.object(self.fixture,'message',reason):
+            status,page,_=phone.request(self.path)
+            self.assertEqual(status,200)
+            steps=page['turns'][0]['messages'][0]['steps']
+            self.assertEqual([s['kind'] for s in steps],['thinking','read','edit'])
+            self.assertEqual(steps[0]['summary'],'item_1')
+            self.assertEqual(steps[1]['ms'],1317)
+            self.assertEqual(steps[2]['state'],'inProgress')
+            self.assertNotIn('private',str(page))
+            self.assertNotIn('核对日期',str(page))
+            self.assertEqual(Phone(self.server.server_port).request(query)[0],401)
+            status,part,_=phone.request(query)
+            self.assertEqual(status,200)
+            self.assertEqual(part,{'summary':'**核对日期**\n\n先检查每段行程。'})
+            self.assertEqual(phone.request(query+'&extra=x')[0],400)
+            self.assertEqual(phone.request(query+'&item=item_1')[0],400)
+            self.assertEqual(phone.request(query,{})[0],400)
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(phone.request(query)[0],403)
+            with patch.dict(reason,summary=[]):
+                self.assertEqual(phone.request(query)[0],404)
+                self.assertNotIn('summary',page_view(data)['turns'][0]['messages'][0]['steps'][0])
+            with patch.dict(reason,type='mcpToolCall'):
+                self.assertEqual(phone.request(query)[0],404)
 
     def test_visible_plan_and_activity_counts_do_not_expose_tool_content(self):
         turn = {'id':TURN,'status':'inProgress','items':[

@@ -12,6 +12,15 @@ from desktop_host import Host, ActionError
 
 
 class LaunchChecks(unittest.TestCase):
+    def test_automatic_failure_returns_to_host_without_blocking_on_a_message_box(self):
+        with patch.object(shared_desktop,'launch',side_effect=RuntimeError('启动失败')), \
+             patch.object(shared_desktop.c.windll.user32,'MessageBoxW') as message:
+            for automatic in (True,False):
+                with self.assertRaises(SystemExit) as result:
+                    shared_desktop.main(automatic=automatic)
+                self.assertEqual(result.exception.code,1)
+                self.assertEqual(message.call_count,0 if automatic else 1)
+
     def test_owl_alias_shares_notification_profile_without_overriding_custom_data(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'APPDATA':tmp}):
             desktop = Path(tmp)/'ChatGPT.exe'
@@ -110,6 +119,7 @@ class LaunchChecks(unittest.TestCase):
             args=spawn.call_args.args[0]
             self.assertEqual(args[1:3],['-I','-B'])
             self.assertEqual(Path(args[3]).resolve(),Path(shared_desktop.__file__).resolve())
+            self.assertNotIn('--automatic',args)
 
     def test_fresh_socket_expires_backoff_and_old_subscriptions(self):
         phone=Native('unused')

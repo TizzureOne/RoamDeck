@@ -32,17 +32,28 @@ async function shot(page,name) {
   await page.evaluate(()=>document.fonts.ready);
   await page.screenshot({path:join(captures,name+".png"),animations:"disabled"});
 }
-async function mobile(t, {api,init,thread="",width=360,height=720,colorScheme="light",direct=false}={}) {
+async function checkTouchTargets(controls) {
+  const boxes=await controls.evaluateAll(items=>items.map(el=>{
+    const {width,height}=el.getBoundingClientRect();
+    return {name:el.id || el.className || el.tagName,width,height};
+  }));
+  assert.ok(boxes.length);
+  assert.deepEqual(boxes.filter(b=>b.width<44 || b.height<44),[]);
+}
+async function mobile(t, {api,init,last,thread="",width=360,height=720,colorScheme="light",direct=false,touch=true,report=false}={}) {
   const context = await browser.newContext({viewport:{width,height}, colorScheme, locale:"zh-CN",
-    isMobile:true, hasTouch:true, serviceWorkers:"block"});
+    // Playwright's SW-block shim touches navigator.serviceWorker, which an
+    // opaque origin correctly rejects. The iframe itself blocks workers by CSP.
+    isMobile:touch, hasTouch:touch, serviceWorkers:report ? "allow" : "block"});
   const page = await context.newPage(), calls = [], errors = [];
   t.after(async()=>{
     await context.close();
     assert.deepEqual(errors,[]);
   });
   page.on("pageerror",err=>errors.push(err.message));
-  page.setDefaultTimeout(2400);
+  page.setDefaultTimeout(Number(process.env.ROAMDECK_TEST_TIMEOUT_MS) || 2400);
   if (init) await page.addInitScript(init);
+  if(last) await page.addInitScript(id=>{if(!localStorage.getItem("roamdeck.lastThread"))localStorage.setItem("roamdeck.lastThread",id);},last);
   await context.route("**/*", async route=>{
     const req = route.request(), url = new URL(req.url());
     const path = url.pathname;
@@ -58,7 +69,14 @@ async function mobile(t, {api,init,thread="",width=360,height=720,colorScheme="l
         : path.endsWith("/send") ? {status:"accepted"} : head();
       return route.fulfill({json,headers:{ETag:'"t1"'}});
     }
-    if (!["/","/app.js","/style.css","/ui.woff","/icon.png"].includes(path)) return route.abort();
+    if (!["/","/app.js","/style.css","/ui.woff","/icon.png","/report-frame.html","/manifest.webmanifest","/icon-512.png"].includes(path)
+        && !/^\/katex\/(?:katex\.min\.(?:js|css)|fonts\/KaTeX_[\w-]+\.woff2)$/.test(path)) return route.abort();
+    if (path==="/report-frame.html") {
+      const body=readFileSync(join(home,"web","report-frame.html"),"utf8");
+      const policy=/http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(body)[1];
+      return route.fulfill({contentType:"text/html; charset=utf-8",body,
+        headers:{"Content-Security-Policy":policy+"; sandbox allow-scripts; frame-ancestors 'self'"}});
+    }
     if (direct && path === "/") return route.fulfill({contentType:"text/html; charset=utf-8",
       body:readFileSync(join(home,"web","index.html"),"utf8").replace('<html lang="zh-CN">','<html lang="zh-CN" data-direct="true">')});
     return route.fulfill({path:join(home,"web",path === "/" ? "index.html" : path.slice(1))});
@@ -66,6 +84,8 @@ async function mobile(t, {api,init,thread="",width=360,height=720,colorScheme="l
   await page.goto(origin + "/" + (thread ? "#"+thread : ""));
   return {page,calls};
 }
+
+const showLiveOption=()=>localStorage.setItem("roamdeck.showLive","on");
 
 function waitingPage(kind="native", canSteer=false) {
   const data = head("方案已经准备好了，有两个细节想请你确认。");
@@ -199,6 +219,7 @@ for (const width of [320,390]) test("desktop approval notice and queue at "+widt
       if (path==="/api/threads") return {json:{threads:[{...rows[0],title:history.title,attention:"computer"},rows[1]]}};
       if (path.endsWith(one)) return {json:history};
     }});
+  await showSidebar(page,{filters:true});
   await page.locator('[data-filter="attention"]').tap();
   const row = page.locator(".thread:visible");
   assert.equal(await row.count(),1);
@@ -234,6 +255,7 @@ test("direct phone settings check command approval without granting it",async t=
   const session={csrf:"fixture",readOnly:false,trusted:true,deviceUntil:1893499200,commandApproval:false};
   const {page,calls}=await mobile(t,{direct:true,width:320,height:630,
     api:async path=>path==="/api/auth"?{json:session}:undefined});
+  await showSidebar(page);
   for (const [active,trusted,copy] of [[false,true,/未开启命令审批/],[true,true,/信任期内重启或升级后仍有效/],
       [true,false,/仅本次直连有效/],[false,true,/未开启命令审批/]]) {
     Object.assign(session,{commandApproval:active,trusted});
@@ -275,7 +297,7 @@ test("initial network failure offers a way to resume",async t=>{
   const retry=page.getByRole("button",{name:/重试|重新连接/});
   assert.equal(await retry.count(),1, "initial failure left no retry action");
   await retry.click();
-  await page.locator("#threads button").first().waitFor();
+  await page.locator("#messages article").first().waitFor();
 });
 
 test("browser storage disabled still allows reading, with no untracked submission",async t=>{
@@ -297,8 +319,9 @@ test("a late 401 from a previous view cannot log out the current view",async t=>
   const {page}=await mobile(t,{api:async path=>{
     if(path.endsWith(one)) {await pending;return {status:401,json:{error:"请登录"}};}
   }});
+  await showSidebar(page);
   const started=page.waitForRequest(r=>r.url().endsWith(one));
-  await page.locator("#threads button").first().click();
+  await page.locator('[data-thread="'+one+'"]').tap();
   await started;
   await page.evaluate(id=>{location.hash=id;},two);
   await page.locator("#messages article").first().waitFor();
@@ -324,10 +347,13 @@ test("a long chat fits a compact viewport with its send button reachable",async 
   const jump=page.getByRole("button",{name:"回到回复开头"});
   assert.ok(await jump.isVisible());
   await jump.click();
+  await page.waitForFunction(()=>Math.abs(document.querySelector("#messages .codex").getBoundingClientRect().top-
+    document.querySelector("#history").getBoundingClientRect().top-18)<2);
   const offset=await page.evaluate(()=>document.querySelector("#messages .codex").getBoundingClientRect().top-
     document.getElementById("history").getBoundingClientRect().top);
-  assert.ok(offset>=0 && offset<=16,"answer should line up with the visible region");
-  await page.getByRole("button",{name:"回到最新"}).click();
+  assert.ok(offset>=16 && offset<=20,"answer should clear the fade at the top of the visible region");
+  await page.getByRole("button",{name:"到底部",exact:true}).click();
+  await page.locator("#latest").waitFor({state:"hidden"});
   assert.ok(await page.locator("#history").evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2));
 });
 
@@ -349,9 +375,1603 @@ test("login stays in place after an error, reveals the password on demand and su
   await page.getByText(/还可尝试 4 次/).waitFor();
   assert.equal(await page.locator("#password").getAttribute("type"),"password");
   await page.locator("#login").evaluate(form=>{ form.requestSubmit(); form.requestSubmit(); });
-  await page.locator("#threads button").first().waitFor();
+  await page.locator("#messages article").first().waitFor();
   assert.equal(calls.filter(s=>s==="POST /api/login").length,2);
   assert.equal(await page.locator("#password").inputValue(),"");
+});
+
+test("idle composer has a single model menu with its own chevron and room for send at large text sizes",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api:p=>p.endsWith(one)?
+    {json:{...head(),model:"gpt-6.3-astra",effort:"persistent",continuous:true,canStartLive:true}}:undefined});
+  const model=page.locator("#modelButton");
+  await model.waitFor();
+  assert.equal(await page.locator("#liveMode").count(),0);
+  await page.evaluate(()=>document.fonts.ready);
+  assert.equal(await model.innerText(),"gpt-6.3-astra");
+  assert.equal(await page.locator("#tuneModel").innerText(),"持续");
+  const text=await model.textContent();
+  for(const width of [320,360,375,390,404,430]) {
+    await page.setViewportSize({width,height:760});
+    for(const size of [1,1.5,2]) for(const long of [false,true]) {
+      const layout=await page.evaluate(({text,size,long})=>{
+        const m=document.querySelector("#modelButton"), row=m.parentElement;
+        const add=document.querySelector("#addContent"), send=document.querySelector("#send");
+        const tune=document.querySelector("#tuneModel");
+        m.textContent=text+(long?"-extended-version":"");
+        m.style.fontSize="";
+        m.style.fontSize=parseFloat(getComputedStyle(m).fontSize)*size+"px";
+        const arrow=getComputedStyle(m,"::after"), box=m.getBoundingClientRect(), r=send.getBoundingClientRect();
+        const ownSpace=arrow.position==="absolute" && arrow.display==="block" && arrow.transform!=="none" &&
+          parseFloat(arrow.width)>=6 && parseFloat(arrow.right)+parseFloat(arrow.width)+2<=parseFloat(getComputedStyle(m).paddingRight);
+        const beside=Math.abs(r.y-add.getBoundingClientRect().y)<3;
+        const fit=[row,m,add,tune,send].every(e=>e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1);
+        const param=tune.getBoundingClientRect(), plus=add.getBoundingClientRect();
+        return {ownSpace,beside,fit,overlap:box.right>param.left+1 || param.right>plus.left+1 || plus.right>r.left+1};
+      },{text,size,long});
+      assert.ok(layout.ownSpace && layout.beside && layout.fit && !layout.overlap,JSON.stringify({width,size,long,layout}));
+      if(width===390 && size===1 && !long) await shot(page,"map-model");
+      if(width===320 && size===2 && long) await shot(page,"map-model-wide-text");
+    }
+  }
+  await model.evaluate(m=>{m.disabled=true;});
+  assert.equal(await model.evaluate(m=>getComputedStyle(m,"::after").content),"none");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("compact chat header opens a round directory, keeps search and jumps to the selected question",async t=>{
+  const turns=[3,2,1].map(i=>({id:"round-"+i,status:"completed",messages:[
+    {id:"q",role:"user",text:"第 "+i+" 个问题",files:[]},
+    {id:"a",role:"codex",text:"第 "+i+" 段回复。".repeat(100),files:[]}
+  ]}));
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api:p=>{
+    if(p.endsWith(one)) return {json:{...head(),turns,next:"old"}};
+  }});
+  await page.locator("#messages article").last().waitFor();
+  await page.locator("#text").fill("我的草稿");
+  assert.ok((await page.locator("#history").boundingBox()).y<=72);
+  await page.getByRole("button",{name:"会话地图"}).tap();
+  const index=page.getByRole("dialog",{name:"会话地图"});
+  assert.equal(await index.locator(".round").count(),3);
+  assert.match(await index.locator('[aria-current="true"]').innerText(),/第 3 个问题/);
+  await index.getByText("第 2 个问题",{exact:true}).tap();
+  await page.waitForFunction(()=>{
+    const item=document.querySelectorAll("article.user")[1],history=document.querySelector("#history");
+    return Math.abs(item.getBoundingClientRect().top-history.getBoundingClientRect().top-8)<2;
+  });
+  const viewport=await page.locator("#history").boundingBox();
+  const question=await page.locator("article.user").nth(1).boundingBox();
+  assert.ok(Math.abs(question.y-viewport.y)<=20);
+  await page.locator("#openIndex").tap();
+  await page.locator("#findQuery").fill("第 1 段回复");
+  assert.equal(await page.locator(".find-hit").count(),1);
+  await page.locator("#findClose").tap();
+  assert.equal(await page.locator("#text").inputValue(),"我的草稿");
+  assert.equal(calls.some(v=>v.includes("cursor=")),false);
+});
+
+test("conversation map groups follow-ups, highlights the current round, searches replies and locates checkpoints",async t=>{
+  const pairs=[
+    ["周六从哪儿开始逛？","上午从湖边出发，九点前到南门，沿树荫步道慢慢走。"],
+    ["湖边那段可以骑车吗？","湖边保留一段步行，骑行路线改到东岸，周末出发前再看开放时间。"],
+    ["帮我留个能看日落的位置","把最后一站放在西侧码头，日落前半小时到。"],
+    ["公共交通怎么走？","先到博物馆，回程在码头附近换乘。"],
+    ["中午想找个清静的地方","可以在桥下的长椅休息，附近有便利店和饮水处。"],
+    ["如果下午下雨呢？","把露天的部分换成美术馆，雨停后再决定要不要去码头。"],
+    ["能把两条路线放一起吗？","晴天沿湖步行，雨天走室内路线。两条线都从南门出发。"],
+    ["把最后的安排发给我","两版行程都整理好了，出发前确认一下开放时间。"]
+  ];
+  const rounds=pairs.map(([question,answer],i)=>({
+    id:"trip"+i,status:"completed",messages:[
+      {id:"u",role:"user",text:question,at:1766772000+600*i,files:[]},
+      {id:"reply",role:"codex",text:answer+"\n\n可选路线\n\n沿湖步行到南门，顺路经过码头和小公园。在桥边留些时间休息，再坐车返回。",files:[]}
+    ]
+  }));
+  rounds[2].messages.push({id:"step",role:"activity",text:"不展示的活动 3 次",files:[]},
+    {id:"compact",role:"compaction",state:"completed",text:"上下文已压缩",files:[]},
+    {id:"u2",role:"user",text:"附近有地铁吗？",files:[]},
+    {id:"plan",role:"plan",text:"先查附近的站点",files:[]},
+    {id:"reply2",role:"codex",text:"有，沿码头向北走五分钟。",files:[]});
+  rounds[4].messages[1].text="**可以在桥下的长椅休息**，附近有便利店和饮水处。";
+  rounds.at(-1).messages[1].text+="\n\n"+"换乘信息见地图。\n\n".repeat(10);
+  const data={...head(),turns:rounds.reverse(),next:"earlier"};
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api:(path,req,url)=>{
+    if (!path.endsWith(one)) return;
+    return {json:url.search?{turns:[{id:"early",status:"completed",messages:[
+      {id:"file",role:"user",text:"",files:["步道示意图.png"]}]}],next:null}:data};
+  }});
+  const map=page.locator("#findDialog"), list=page.locator("#findResults"), input=page.locator("#findQuery");
+  await page.locator("#text").fill("未发送的行程");
+  await page.locator("article.user").nth(5).evaluate(el=>el.scrollIntoView({block:"start"}));
+  const y=await page.locator("#history").evaluate(el=>el.scrollTop);
+  await page.locator("#chatMenu").tap();
+  await page.locator("#mapChat").tap();
+  await map.waitFor();
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"findHeading");
+  assert.equal(await list.locator(".round").count(),10);
+  const current=list.locator('[aria-current="true"]');
+  assert.match(await current.innerText(),/中午想找个清静/);
+  assert.doesNotMatch(await list.innerText(),/不展示的活动|\*\*/);
+  assert.equal(await list.locator(".map-checkpoint").count(),1);
+  await shot(page,"map-rounds");
+  const searchY=(await input.boundingBox()).y;
+  await list.evaluate(el=>el.scrollTop=el.scrollHeight);
+  assert.equal((await input.boundingBox()).y,searchY);
+  await input.fill("附近");
+  assert.equal(await list.locator(".round").count(),3);
+  assert.ok(await list.locator("mark").count()>=4);
+  await shot(page,"map-filter");
+  await input.fill("没有这个词");
+  assert.equal(await list.locator(".round").count(),0);
+  await page.locator("#findCurrent").tap();
+  assert.equal(await input.inputValue(),"");
+  assert.equal(await current.evaluate(el=>el===document.activeElement),true);
+  await page.locator("#findClose").tap();
+  assert.equal(await page.locator("#history").evaluate(el=>el.scrollTop),y);
+  await page.locator("#openIndex").tap();
+  await input.fill("附近的站点");
+  await input.press("Enter");
+  await page.locator("article.user.found").waitFor();
+  assert.match(await page.locator("article.user.found").innerText(),/地铁/);
+  assert.equal(calls.some(c=>c.includes("cursor=")),false);
+  await page.locator("#openIndex").tap();
+  await page.locator("#findOlder").tap();
+  await list.getByText("步道示意图.png").waitFor();
+  assert.equal(await list.locator(".round").count(),11);
+  assert.equal(calls.filter(c=>c.includes("cursor=")).length,1);
+  await list.locator(".map-checkpoint").tap();
+  await page.locator("#messages > .compaction.found").waitFor();
+  assert.equal(await page.locator("#text").inputValue(),"未发送的行程");
+  assert.ok(!calls.some(c=>c.includes("/file?") || c.startsWith("POST ")));
+  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("地铁")),false);
+});
+
+test("conversation map separates turns from steering and retains the prompt across checkpoints",async t=>{
+  const data=head("先检查入口。"), row=data.turns[0];
+  row.messages.push(
+    {id:"reply",role:"user",text:"问题和回答",questionReplies:[{question:"你用哪种设备？",answer:"手机"}]},
+    {id:"guide",role:"user",text:"顺便检查横屏"},
+    {id:"part",role:"codex",text:"正在测量宽度。"},
+    {id:"c",role:"compaction",text:"上下文已压缩",state:"completed"},
+    {id:"last",role:"codex",text:"横屏下也能切换。"});
+  data.turns.push({id:"previous",status:"completed",messages:[
+    {id:"q",role:"user",text:"从哪里开始？"},
+    {id:"c",role:"compaction",text:"上下文已压缩",state:"completed"},
+    {id:"a",role:"codex",text:"从侧边栏开始。"}]},
+    {id:"partial",status:"completed",messages:[
+      {id:"c",role:"compaction",text:"上下文已压缩",state:"completed"},
+      {id:"a",role:"codex",text:"沿湖向东。"}]});
+  for (const turn of data.turns) for (const msg of turn.messages) msg.files=[];
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:680,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const map=page.locator("#findDialog"), list=map.locator("#findResults"), query=map.locator("#findQuery");
+  const draft=page.locator("#text"), toggle=page.locator("#openIndex");
+  await page.locator("#messages [data-message-key=\"turn-1/guide\"]").waitFor();
+  await draft.fill("继续填写");
+  const box=await draft.boundingBox();
+  await toggle.tap();
+  assert.deepEqual(await draft.boundingBox(),box);
+  assert.equal(await map.evaluate(el=>el.matches(":modal")),false);
+  assert.equal(await list.locator(".map-checkpoint").count(),3);
+  assert.equal(await list.locator(".map-main").count(),2);
+  assert.equal(await list.locator(".map-guide").count(),1);
+  assert.equal(await list.locator(".map-answer").count(),1);
+  assert.equal(await map.locator("#mapMainCount").innerText(),"2");
+  assert.equal(await map.locator("#mapGuideCount").innerText(),"1");
+  assert.equal(await map.locator("#mapCount").textContent(),"");
+  assert.equal(await list.getByText("Codex",{exact:true}).count(),0);
+  assert.match(await list.locator(".map-reply").innerText(),/沿湖向东/);
+  assert.match(await list.locator('[aria-current=true]').innerText(),/顺便检查横屏/);
+  assert.match(await map.locator("#findStatus").textContent(),/2 轮.*1 条引导.*3 处压缩/);
+  await map.getByRole("button",{name:"正式消息"}).tap();
+  assert.equal(await list.locator(".round").count(),2);
+  assert.match(await list.innerText(),/从侧边栏开始/);
+  await query.fill("横屏下");
+  assert.equal(await list.locator(".round").count(),0);
+  await map.getByRole("button",{name:"引导消息"}).tap();
+  assert.equal(await list.locator(".map-guide mark").innerText(),"横屏下");
+  assert.equal(await map.locator("#mapCount").innerText(),"1 / 1");
+  await list.locator(".map-guide").tap();
+  await page.locator("article.user.found",{hasText:"顺便检查横屏"}).waitFor();
+  await toggle.tap();
+  await map.getByRole("button",{name:"正式消息"}).tap();
+  await map.locator("#findCurrent").tap();
+  assert.equal(await list.locator(".map-guide").count(),1);
+  await toggle.tap();
+  assert.ok(await map.isHidden());
+  await toggle.tap();
+  await page.keyboard.press("Escape");
+  assert.ok(await map.isHidden());
+  await toggle.tap();
+  await draft.tap();
+  assert.ok(await map.isHidden());
+  assert.equal(await draft.inputValue(),"继续填写");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("conversation map supports cancelled peeks, read-only mode, dark theme and an optional left swipe",async t=>{
+  const data={...head(),next:"old",turns:Array.from({length:55},(_,i)=>({
+    id:"turn-"+i,status:"completed",messages:[
+      {id:"q",role:"user",text:"第 "+(55-i)+" 天的行程",files:[]},
+      {id:"a",role:"codex",text:"留一段自由活动的时间。",files:[]}]
+  }))};
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:568,colorScheme:"dark",api:path=>{
+    if (path==="/api/auth") return {json:{csrf:"readonly",readOnly:true}};
+    if (path.endsWith(one)) return {json:data};
+  }});
+  const dialog=page.locator("#findDialog"), list=page.locator("#findResults");
+  await page.locator("#messages article").last().waitFor();
+  await page.emulateMedia({reducedMotion:"reduce"});
+  const client=await page.context().newCDPSession(page);
+  const move=(type,x)=>client.send("Input.dispatchTouchEvent",{type,touchPoints:x==null?[]:[{x,y:285}]});
+  try {
+    await move("touchStart",255);await move("touchMove",125);
+    await page.waitForFunction(()=>document.querySelector("#findDialog").hasAttribute("data-peek"));
+    assert.ok(await dialog.evaluate(el=>el.inert && !el.open && el.getBoundingClientRect().x>60));
+    await move("touchMove",245);await move("touchEnd");
+    await dialog.waitFor({state:"hidden"});
+    await move("touchStart",255);await move("touchMove",122);await move("touchCancel");
+    await dialog.waitFor({state:"hidden"});
+  } finally { await client.detach(); }
+  assert.equal(await list.locator(".round").count(),0);
+  await touchScroll(page,[249,264],[-133,0]);
+  await dialog.waitFor();
+  assert.equal(await list.locator(".round").count(),55);
+  assert.match(await list.locator("[aria-current=true]").innerText(),/第 55 天/);
+  assert.ok(await list.evaluate(el=>el.scrollTop>0 && el.scrollWidth<=el.clientWidth));
+  await shot(page,"map-night");
+  await page.setViewportSize({width:320,height:334});
+  await page.locator("#findQuery").fill("第 4 天");
+  assert.equal(await list.locator(".round").count(),1);
+  assert.ok(await list.evaluate(el=>el.clientHeight>=56));
+  await page.locator("#findClose").tap();
+  await page.setViewportSize({width:320,height:568});
+  await page.locator("#openDrawer").tap();
+  await page.locator("#watchSettings").tap();
+  await page.locator("#appearance summary").tap();
+  await page.getByLabel("左滑打开会话地图").selectOption("off");
+  await page.locator("#watchClose").tap();
+  await page.reload();
+  await page.locator("#messages article").last().waitFor();
+  assert.equal(await page.locator("#mapSwipe").inputValue(),"off");
+  await touchScroll(page,[233,218],[-142,0]);
+  assert.ok(await dialog.isHidden());
+  await page.locator("#openIndex").tap();
+  await dialog.waitFor();
+  await touchScroll(page,[72,230],[175,0]);
+  await dialog.waitFor({state:"hidden"});
+  assert.ok(!calls.some(c=>c.startsWith("POST ") || c.includes("cursor=")));
+});
+
+test("structured answers stay distinct from ordinary messages, copy their original text and appear in the map",async t=>{
+  const data=head("点一下小回复，左下角会出现复制图标。"), turn=data.turns[0];
+  const question="你说的「选中效果」主要指哪一处？", answer="点一下聊天里的小回复，显示复制按钮时";
+  const row=turn.messages[0];
+  row.questionReplies=[{question,answer}];
+  row.text=question+"\n我的回答是 "+answer;
+  data.title="聊天界面调整";
+  turn.status="inProgress";
+  turn.messages.push({id:"mark",role:"compaction",state:"completed",text:"上下文已压缩",files:[]},
+    {id:"more",role:"codex",text:"再检查长回复和大字号下的显示。",files:[]});
+  const {page}=await mobile(t,{thread:one,width:390,height:742,api:p=>p.endsWith(one)?{json:data}:undefined,
+    init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>window.copied=text}})});
+  const card=page.locator("article.user .question-reply");
+  await card.waitFor();
+  assert.equal(await card.locator("dt").textContent(),question);
+  assert.equal(await card.locator("dd").textContent(),answer);
+  assert.equal(await card.locator(".answer-title").textContent(),"已回答提问");
+  assert.doesNotMatch(await card.innerText(),/我的回答是/);
+  await shot(page,"question-idle");
+  await page.locator("article.codex .message").first().tap();
+  await shot(page,"question-answer");
+  await card.dispatchEvent("contextmenu");
+  await page.locator("#replySheet").getByRole("button",{name:"复制消息",exact:true}).tap();
+  assert.equal(await page.evaluate(()=>window.copied),row.text);
+  await page.locator("#openIndex").tap();
+  await page.locator("#findQuery").fill("复制按钮时");
+  const result=page.locator("#findResults .round");
+  assert.equal(await result.count(),1);
+  assert.match(await result.innerText(),/已回答 · 你说的/);
+  await result.tap();
+  await page.locator("article.user.found").waitFor();
+  row.questionReplies.push({question:"还要展示什么？",answer:"多行说明\n还有 \\(x^2\\) 和 <em>原文</em>"});
+  row.text+="\n\n还要展示什么？\n我的回答是 "+row.questionReplies[1].answer;
+  await page.locator("#refresh").tap();
+  await card.locator(".katex").waitFor();
+  assert.equal(await card.locator("dd").count(),2);
+  assert.equal(await card.locator("em").count(),0);
+  delete row.questionReplies;
+  await page.locator("#refresh").tap();
+  await card.waitFor({state:"detached"});
+  assert.match(await page.locator("article.user .message").innerText(),/我的回答是/);
+});
+
+test("Chinese math renders locally in blocks, aligned rows and prose while copy keeps the exact TeX",async t=>{
+  const raw=String.raw`由两种状态的定义可得
+
+\[
+\begin{aligned}
+V&=g &&\text{（声音已嫁接）}\\
+H&=n_A=1-g &&\text{（声音未嫁接）}
+\end{aligned}
+\]
+
+因此
+\[
+\boxed{V+H=1}
+\]
+
+代入 \(g=0\)，得 \((V,H)=(0,1)\)，**先放再接，空而有声。**
+
+代入 \(g=1\)，得 \((V,H)=(1,0)\)，**先接再放，有物无声。**`;
+  const data=head(raw), row=data.turns[0].messages[0];
+  data.title="两种状态的关系";
+  row.text="这两个量满足什么关系？";
+  const {page}=await mobile(t,{thread:one,width:390,height:810,api:p=>p.endsWith(one)?{json:data}:undefined,
+    init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>window.copied=text}})});
+  const body=page.locator("article.codex .message");
+  await body.waitFor();
+  assert.equal(await body.locator(".math-inline .katex").count(),4);
+  assert.equal(await body.locator(".math-block .katex-display").count(),2);
+  assert.equal(await body.locator("math").count(),6);
+  assert.equal(await body.locator("strong").count(),2);
+  assert.match(await body.locator(".katex-html").first().textContent(),/声音未嫁接/);
+  assert.equal(await body.locator(".katex-error").count(),0);
+  await shot(page,"math-example");
+  await page.locator("article.codex .msg-tools .copy").tap();
+  assert.equal(await page.evaluate(()=>window.copied),raw);
+  await page.setViewportSize({width:320,height:625});
+  await page.evaluate(()=>document.body.style.setProperty("--reading-size","22px"));
+  assert.ok(await body.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  const line=body.locator(".math-block").first();
+  assert.ok(await line.evaluate(el=>el.scrollWidth>el.clientWidth+1));
+  await line.evaluate(el=>el.scrollIntoView({block:"center"}));
+  const p=await line.boundingBox();
+  await touchScroll(page,[p.x+p.width-24,p.y+p.height/2],[-135,0]);
+  await page.waitForFunction(()=>document.querySelector(".math-block").scrollLeft>0);
+  assert.ok(await page.locator("#findDialog").isHidden());
+});
+
+test("math respects code, currency, escaped delimiters, tables, plain messages, lists and partial replies",async t=>{
+  const data=head([
+    "# 结论 **\\(x^2\\)**","> \\(a_1\\)","- $x$","- $y$","",
+    "| 等式 | 单位 |","| --- | --- |","| $|a|=1$ | 米 |","",
+    "$$\\frac{1}{2}$$","","\\begin{equation}b+c=d\\end{equation}","",
+    "示例 `\\(no\\)`、\\$20、$10 至 $35 和 \\\\(不要转换\\\\)。","",
+    "```txt","$$x+y$$","\\(literal\\)","```","",
+    "\\(\\unknowncommand{oops}\\) 后面 \\(z^2\\)","",
+    "还在输入 \\[a+b"
+  ].join("\n"));
+  const msgs=data.turns[0].messages;
+  msgs[0].text="求 \\(x\\)，保留 `$100`";
+  msgs.splice(1,0,{id:"plan",role:"plan",files:[],text:"先计算 \\(a+b\\)"});
+  const {page}=await mobile(t,{thread:one,width:360,height:730,colorScheme:"dark",
+    api:p=>p.endsWith(one)?{json:data}:undefined});
+  const body=page.locator("article.codex .message");
+  await body.waitFor();
+  for (const parent of ["article.user","article.plan","h3 strong","blockquote","td"]) {
+    assert.equal(await page.locator("#messages "+parent+" .katex").count(),1,parent);
+  }
+  assert.equal(await body.locator("td").count(),2);
+  assert.equal(await body.locator("li .katex").count(),2);
+  assert.equal(await body.locator("code .katex, pre .katex").count(),0);
+  assert.equal(await body.locator("pre").textContent(),"$$x+y$$\n\\(literal\\)");
+  assert.equal(await body.locator(".katex").count(),8);
+  assert.ok((await body.textContent()).includes("$10 至 $35"));
+  assert.ok((await body.textContent()).includes("\\(\\unknowncommand{oops}\\)"));
+  assert.ok((await body.textContent()).includes("\\[a+b"));
+  assert.ok(!(await body.textContent()).includes("\uE002"));
+  msgs.at(-1).text+="\\]";
+  await page.locator("#refresh").tap();
+  await body.locator(".katex").nth(8).waitFor();
+});
+
+test("math works in live questions and choices, keeps exact values and ignores external commands",async t=>{
+  const current=waitingPage(), writes=[];
+  const [q]=current.actions[0].questions;
+  q.title="选择 \\(g\\) 的值";
+  q.options[0]={label:"\\(g=0\\)",description:"即 \\(V=0\\)"};
+  const message=current.turns[0].messages[1];
+  message.text="选哪个值？\n- $x^2$\n- $y$\n\n~~~math\n\\sqrt{2}\n~~~\n\n"+
+    "\\(\\href{https://example.invalid/link}{link}\\) "+
+    "\\(\\includegraphics{https://example.invalid/pixel}\\) "+
+    "\\(\\htmlClass{outside}{x}\\) \\(\\def\\a{\\a}\\a\\)";
+  const {page}=await mobile(t,{thread:one,width:360,height:775,api(path,req){
+    if (path.endsWith(one)) return {json:current};
+    if (path.endsWith("/respond")) {
+      writes.push(req.postDataJSON());
+      current.actions=[];
+      return {json:{status:"resolved"}};
+    }
+  }});
+  await page.locator("#actionCards .katex").waitFor();
+  const body=page.locator("article.codex .message");
+  assert.equal(await body.locator(".math-block .katex").count(),1);
+  assert.equal(await body.locator(".outside,a,img,iframe").count(),0);
+  assert.equal(await body.locator(".reply-choice .katex").count(),2);
+  await body.locator(".reply-choice").first().tap();
+  assert.equal(await page.locator("#text").inputValue(),"$x^2$");
+  await page.locator("#actionCards button").tap();
+  assert.equal(await page.locator("#actionFields .katex").count(),3);
+  await page.locator("#actionFields input").first().tap();
+  await page.locator("#actionFields textarea:visible").fill("明早");
+  await page.locator("#actionButtons button").first().tap();
+  await page.getByText("原请求已结束",{exact:false}).first().waitFor();
+  assert.equal(writes[0].values.route,"\\(g=0\\)");
+});
+
+test("brief replies reveal only their own copy control, preserve it on updates and keep the final toolbar",async t=>{
+  const data=head("第一条进度");
+  const messages=data.turns[0].messages;
+  messages.push({id:"m2",role:"codex",files:[],text:"第二条进度\n\n```txt\n这段代码\n```"},
+    {id:"m3",role:"codex",files:[],text:"最终的答复"});
+  const {page}=await mobile(t,{thread:one,width:390,height:844,api:p=>p.endsWith(one)?{json:data}:undefined,
+    init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>window.copied=text}})});
+  const cards=page.locator("article.codex"), first=cards.first().locator(".message"), second=cards.nth(1).locator(".message");
+  const copies=cards.locator(".msg-tools .copy");
+  await first.waitFor();
+  assert.equal(await copies.count(),3);
+  assert.equal(await cards.locator(".msg-tools .copy:visible").count(),1);
+  assert.ok(await copies.last().isVisible());
+  const before=await first.boundingBox();
+  await first.tap();
+  assert.deepEqual(await first.boundingBox(),before);
+  const copyBox=await copies.first().boundingBox();
+  assert.ok(copyBox.y>=before.y+before.height-1);
+  assert.equal(copyBox.x,(await copies.last().boundingBox()).x);
+  assert.equal(await copies.first().evaluate(el=>getComputedStyle(el).fontSize),"0px");
+  await checkTouchTargets(copies.first());
+  assert.ok(await copies.first().isVisible());
+  assert.ok(await copies.nth(1).isHidden());
+  await copies.first().tap();
+  assert.equal(await page.evaluate(()=>window.copied),"第一条进度");
+  assert.ok(await copies.first().isVisible());
+  messages[1].text+="，刚刚更新";
+  await page.locator("#refresh").tap();
+  await first.getByText("第一条进度，刚刚更新").waitFor();
+  assert.ok(await copies.first().isVisible());
+  await copies.first().tap();
+  assert.equal(await page.evaluate(()=>window.copied),messages[1].text);
+  await first.tap();
+  assert.ok(await copies.first().isHidden());
+  await second.getByRole("button",{name:"复制代码"}).tap();
+  assert.equal(await page.evaluate(()=>window.copied),"这段代码");
+  assert.ok(await copies.nth(1).isHidden());
+  await second.press("Enter");assert.ok(await copies.nth(1).isVisible());
+  await second.press("Space");assert.ok(await copies.nth(1).isHidden());
+  await first.evaluate(el=>{window.getSelection().selectAllChildren(el);el.click();window.getSelection().removeAllRanges();});
+  assert.ok(await copies.first().isHidden());
+  await cards.last().locator(".message").tap();
+  assert.ok(await copies.last().isVisible());
+});
+
+test("a context checkpoint moves from active to completed in place and is searchable in the map",async t=>{
+  const data=head("先整理已经确定的路线。");
+  const turn=data.turns[0];turn.status="inProgress";
+  const marker={id:"checkpoint",role:"compaction",state:"inProgress",text:"正在压缩上下文…",files:[]};
+  turn.messages.push(marker);
+  const {page}=await mobile(t,{thread:one,width:390,height:760,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const line=page.locator("#messages > .compaction");
+  await line.waitFor();
+  assert.match(await line.innerText(),/正在压缩/);
+  assert.equal(await page.locator("#progress").innerText(),"正在压缩");
+  assert.equal(await page.locator(".msg-tools .copy:visible").count(),0);
+  await shot(page,"compacting");
+  await page.locator("#openIndex").tap();
+  await page.locator("#findQuery").fill("压缩");
+  marker.state="completed";marker.text="上下文已压缩";
+  turn.messages.push({id:"after",role:"codex",text:"继续核对沿途的换乘站。",files:[]});
+  await page.evaluate(()=>manualRefresh());
+  await page.waitForFunction(()=>document.querySelector("#messages > .compaction").dataset.state==="completed");
+  assert.match(await page.locator("#findResults .map-checkpoint").innerText(),/已压缩/);
+  await page.locator("#findClose").tap();
+  assert.equal(await line.count(),1);
+  assert.equal(await line.innerText(),"上下文已压缩");
+  assert.equal(await page.locator("#progress").innerText(),"进行中");
+  const first=page.locator("article.codex").first();
+  await shot(page,"compacted");
+  await first.locator(".message").tap();
+  await shot(page,"compacted-copy");
+  await first.locator(".message").tap();
+  await page.reload();await line.waitFor();
+  assert.equal(await line.innerText(),"上下文已压缩");
+  assert.equal(await page.locator(".msg-tools .copy:visible").count(),0);
+});
+
+test("an active conversation reads as one reply, gives typing a full line and keeps both actions visible",async t=>{
+  const data=head("下面是改动的地方。");
+  const turn=data.turns[0];turn.status="inProgress";
+  turn.messages.push({id:"cmd",role:"activity",text:"命令 3 次 · 文件操作 2 次",files:[]},
+    {id:"last",role:"codex",text:"## 已完成的部分\n\n菜单样式。",files:[]});
+  const {page}=await mobile(t,{thread:one,width:390,height:844,direct:true,api:p=>p.endsWith(one)?
+    {json:{...data,canSteer:true,canInterrupt:true,model:"GPT-5.4",effort:"high",queued:true,
+      queueItems:[{text:"先看图片",id:"q1",editable:true},{text:"保留原样",id:"q2",editable:true}]}}:undefined});
+  await page.locator("#text").fill("把工具移到下一行");
+  const title=page.getByRole("heading",{name:"已完成的部分"});
+  await title.waitFor();
+  assert.equal(await page.locator("#messages strong:visible").filter({hasText:/^Codex$/}).count(),1);
+  assert.ok(await title.evaluate(el=>parseFloat(getComputedStyle(el).fontSize)>=21));
+  const input=await page.locator("#text").boundingBox();
+  assert.ok(input.width>=295);
+  for (const button of ["#send","#steer"]) {
+    const box=await page.locator(button).boundingBox();
+    assert.ok(box.y>=input.y+input.height-1 && box.height>=44 && box.x+box.width<=390);
+  }
+  assert.equal(await page.locator("#queueToggle").getAttribute("aria-expanded"),"false");
+  assert.match(await page.locator("#queue").innerText(),/先看图片/);
+  assert.ok((await page.locator("#history").boundingBox()).height>=580);
+  await page.locator("#queueToggle").tap();
+  await page.getByRole("button",{name:/编辑第 2 条/}).waitFor();
+  assert.equal(await page.locator("#text").inputValue(),"把工具移到下一行");
+});
+
+async function showSidebar(page,{projects=false,filters=false}={}) {
+  await page.locator('#chat:not([data-screen="loading"]) #openDrawer').tap();
+  await page.locator('#drawer[data-state="open"] #picker').waitFor();
+  if(projects) await page.locator("#drawerProjects").tap();
+  if(filters && await page.locator("#filterThreads").getAttribute("aria-expanded")!=="true")
+    await page.locator("#filterThreads").tap();
+}
+
+test("switching from the drawer restores the first visible message even when the content above grows",async t=>{
+  let longer=false;
+  const {page}=await mobile(t,{thread:one,width:390,height:844,api:path=>{
+    if(path.endsWith(one)){
+      const data=head("本轮回答。\n\n".repeat(45));
+      data.turns[0].messages[0].text=longer ? "已补充的说明。".repeat(35) : "原来的说明";
+      return {json:data};
+    }
+    if(path.endsWith(two)) return {json:{...head("另一条内容"),title:rows[1].title}};
+  }});
+  const msg=page.locator("#messages article.codex"),text=page.locator("#text");
+  await msg.waitFor();
+  await text.fill("甲的草稿");
+  await page.locator("#history").evaluate(e=>e.scrollTop=316);
+  const y=await msg.evaluate(e=>e.getBoundingClientRect().top);
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer [data-thread='"+two+"']").tap();
+  await page.locator("#messages").getByText("另一条内容").waitFor();
+  assert.equal(await text.inputValue(),"");
+  await text.fill("乙的草稿");
+  longer=true;
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer [data-thread='"+one+"']").tap();
+  await msg.waitFor();
+  assert.equal(await text.inputValue(),"甲的草稿");
+  assert.ok(Math.abs(await msg.evaluate(e=>e.getBoundingClientRect().top)-y)<2);
+  await page.locator("#openDrawer").tap();
+  await page.keyboard.press("Escape");
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  assert.equal(new URL(page.url()).hash,"#"+one);
+});
+
+test("a closed drawer receives conditional status changes before the next open and pauses offscreen",async t=>{
+  let version=0;
+  const headers=[];
+  const {page,calls}=await mobile(t,{last:one,width:393,height:720,api(path,req){
+    if (path==="/api/auth") return {json:{updates:true,readOnly:false}};
+    if (path==="/api/threads") {
+      headers.push(req.headers());
+      if (req.headers()["if-none-match"]==='"v'+version+'"') return {status:304};
+      const another={...rows[1],workState:"inProgress"};
+      if (version===1) another.attention="question";
+      if (version===2) another.workState="completed";
+      return {json:{threads:[rows[0],another],next:"older"},headers:{ETag:'"v'+version+'"'}};
+    }
+  }});
+  const other=page.locator('.thread[data-thread="'+two+'"]'),drawer=page.locator("#drawer");
+  const visibility=hidden=>page.evaluate(hidden=>{
+    Object.defineProperty(document,"hidden",{value:hidden,configurable:true});
+    document.dispatchEvent(new Event("visibilitychange"));
+  },hidden);
+  await page.locator("#messages .codex").waitFor();
+  await page.locator("#text").fill("不丢失的草稿");
+  await page.locator("#openDrawer").tap();
+  await other.locator(".running").waitFor();
+  await page.locator("#drawerClose").tap();
+  await drawer.waitFor({state:"hidden"});
+  version=1;
+  await other.locator(".attention").waitFor({state:"attached",timeout:8500});
+  assert.ok(await drawer.isHidden());
+  assert.equal(headers.length,2);
+  assert.equal(headers[1]["if-none-match"],'"v0"');
+  assert.equal(headers[1]["a-im"],"roamdeck");
+  await page.locator("#openDrawer").tap();
+  assert.match(await other.innerText(),/可回答/);
+  assert.equal(headers.length,2,"opening a fresh list should not fetch again");
+  await page.locator("#drawerClose").tap();
+  await drawer.waitFor({state:"hidden"});
+  await visibility(true);
+  version=2;
+  await page.waitForTimeout(5250);
+  assert.equal(headers.length,2);
+  await visibility(false);
+  await other.locator(".attention").waitFor({state:"detached"});
+  assert.equal(headers.length,3);
+  assert.equal(headers[2]["if-none-match"],'"v1"');
+  assert.equal(await other.locator(".running").count(),0);
+  assert.equal(await page.locator("#text").inputValue(),"不丢失的草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST ") || c.includes("cursor=")));
+});
+
+test("a slow drawer cannot overwrite a newer reply, block the open conversation or send a duplicate read",async t=>{
+  let release,reads=0,changes=0;
+  const delay=new Promise(done=>release=done);
+  const {page,calls}=await mobile(t,{thread:one,api:async path=>{
+    if(path==="/api/auth") return {json:{updates:true,readOnly:false}};
+    if(path==="/api/threads") {
+      if (++reads===1) {
+        await delay;
+        return {json:{threads:[{...rows[0],title:"旧标题",workState:"inProgress"},rows[1]],next:null}};
+      }
+      return {status:503,json:{error:"列表慢"}};
+    }
+    if (path.endsWith(one)) {
+      const info=head();
+      if (++changes===1) info.turns[0].status="inProgress";
+      else info.title="完成后的标题";
+      return {json:info};
+    }
+  }});
+  try {
+    await page.locator("#messages .codex").waitFor();
+    await page.waitForFunction(()=>document.querySelector("#refreshList").disabled);
+    await page.locator("#text").fill("保留");
+    await page.locator("#refresh").tap();
+    await page.locator("#title",{hasText:"完成后的标题"}).waitFor();
+    await page.locator("#openDrawer").tap();
+    assert.equal(reads,1);
+  } finally {release();}
+  const current=page.locator('#drawer .thread[aria-current="page"]');
+  await current.waitFor();
+  assert.match(await current.innerText(),/完成后的标题/);
+  assert.equal(await current.locator(".running").count(),0);
+  await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.waitForFunction(()=>document.querySelector("#listState").dataset.disconnected==="true");
+  assert.equal(reads,2);
+  assert.equal(await page.locator("#text").inputValue(),"保留");
+  assert.equal(await page.locator("#progress").innerText(),"本轮已完成");
+  assert.ok(await page.locator("#send").isEnabled());
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("conversation drawer peeks at other work without leaving the transcript or losing a draft",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api:async path=>{
+    if(path==="/api/auth") return {json:{csrf:"demo",updates:true,readOnly:false}};
+    if(path==="/api/threads") return {json:{threads:[rows[0],{...rows[1],attention:"question"}],next:null}};
+    if(path.endsWith(one)) return {json:head("这是一行很长的回答。\n\n".repeat(40))};
+  }});
+  await page.locator("#messages .codex").waitFor();
+  await page.locator("#text").fill("只保留在当前会话");
+  const history=page.locator("#history");
+  await history.evaluate(el=>el.scrollTop=180);
+  const listReads=()=>calls.filter(v=>v==="GET /api/threads").length;
+  await page.locator('#drawer .thread-meta .attention').waitFor({state:"attached"});
+  assert.equal(listReads(),1,"a direct chat prepares its sidebar after the transcript loads");
+  await page.getByRole("button",{name:"打开侧边栏"}).tap();
+  const drawer=page.getByRole("dialog",{name:"会话侧边栏"});
+  await drawer.getByText(rows[1].title).waitFor();
+  assert.equal(listReads(),1);
+  assert.equal(await drawer.locator('[aria-current="page"] .thread-name').innerText(),rows[0].title);
+  assert.match(await drawer.locator('[aria-current="page"]').innerText(),/草稿/);
+  await drawer.getByRole("button",{name:/待处理/}).tap();
+  assert.deepEqual(await drawer.locator(".thread-name").allTextContents(),[rows[1].title]);
+  await page.touchscreen.tap(346,355);
+  await drawer.waitFor({state:"hidden"});
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.equal(await history.evaluate(el=>el.scrollTop),180);
+  assert.equal(await page.locator("#text").inputValue(),"只保留在当前会话");
+  assert.equal(calls.filter(v=>v.endsWith(one)).length,1);
+  await page.locator("#openDrawer").tap();
+  await drawer.getByRole("button",{name:"最近",exact:true}).tap();
+  await drawer.getByText(rows[0].title).tap();
+  await drawer.waitFor({state:"hidden"});
+  assert.equal(await history.evaluate(el=>el.scrollTop),180);
+  assert(!calls.some(v=>v.startsWith("POST ")));
+});
+
+test("swipe right for the drawer, left for the conversation map, and return without crossing panels",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:568,api(path){
+    if (path==="/api/auth") return {json:{csrf:"fixture",updates:true,readOnly:false}};
+    if (path==="/api/threads") return {json:{threads:rows.map((row,i)=>({...row,project:"work",attention:i?"question":null})),
+      sidebar:{projects:[{id:"work",name:"同名项目与区域".repeat(9)}],sections:[{id:"group",name:"项目",items:["p:work"]}]},next:null}};
+    if (path.endsWith(one)) return {json:head("正文。\n\n".repeat(16))};
+  }});
+  const drawer=page.locator("#drawer");
+  await page.locator(".codex .message").waitFor();
+  const swipe = (x,to,y) => touchScroll(page,[x,y],[to-x,0]);
+  await swipe(214,194,258);
+  assert.ok(await drawer.isHidden());
+  const map=page.locator("#findDialog");
+  await page.waitForFunction(()=>!document.querySelector("#findDialog").hasAttribute("data-peek"));
+  assert.ok(await map.isHidden());
+  await swipe(245,125,258);
+  assert.ok(await drawer.isHidden());
+  await map.waitFor();
+  assert.equal(await page.locator("#findHeading").innerText(),"会话地图");
+  await swipe(72,222,278);
+  await map.waitFor({state:"hidden"});
+  assert.ok(await drawer.isHidden());
+  await swipe(198,286,258);
+  await drawer.waitFor();
+  await page.locator("#drawerClose").tap();
+  await swipe(140,251,258);
+  await drawer.waitFor();
+  await page.locator("#drawerClose").tap();
+  await swipe(48,170,258);
+  await drawer.waitFor();
+  await page.locator("#drawerProjects").tap();
+  await page.locator("#drawer [aria-current=page]").waitFor();
+  await page.locator("#drawer [data-project=work]").tap();
+  assert.ok(await page.locator("#drawer [aria-current=page]").isHidden());
+  await page.locator("#drawerPending").tap();
+  assert.equal(await drawer.locator(".thread").count(),1);
+  assert.ok(await drawer.locator(".drawer-sheet").evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientWidth<=innerWidth-44));
+  await page.locator("#newChat").tap();
+  await page.locator("#createClose").tap();
+  assert.ok(await drawer.isVisible());
+  await swipe(212,76,355);
+  await drawer.waitFor({state:"hidden"});
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.ok(!calls.some(line=>line.startsWith("POST ")));
+});
+
+test("phase 1 drawer keeps 500 cached rows off the first move, reuses nodes and cancels without fetching",async t=>{
+  const data=Array.from({length:500},(_,i)=>({id:one.slice(0,-4)+String(i+1).padStart(4,"0"),
+    title:"会话 "+i,updatedAt:1800000000-i*60,project:"trip"}));
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api(path){
+    if(path==="/api/threads")return {json:{threads:data,next:null,sidebar:{
+      projects:[{id:"trip",name:"周末"}],sections:[{id:"pinned",name:"置顶",items:["t:"+one]}]}}};
+  }});
+  const drawer=page.locator("#drawer"),list=drawer.locator("#threads");
+  await page.locator("#openDrawer").tap();
+  await list.locator(".thread").first().waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  const shut=async()=>{await page.locator("#drawerClose").tap(); await drawer.waitFor({state:"hidden"});};
+  const client=await page.context().newCDPSession(page);
+  const touch=(type,x)=>client.send("Input.dispatchTouchEvent",{type,touchPoints:x?[{x,y:394}]:[]});
+  await page.evaluate(()=>{
+    const drawer=document.getElementById("drawer"), list=document.getElementById("threads");
+    window.firstRow=list.querySelector(".thread");
+    window.startTimes=[];
+    const now=Date.now();
+    Date.now=()=>now;
+    let started;
+    document.addEventListener("touchmove",()=>{started=!drawer.open?performance.now():null;},{capture:true,passive:true});
+    document.addEventListener("touchmove",e=>{
+      const elapsed=performance.now()-started;
+      if(started!=null && e.defaultPrevented)window.startTimes.push(elapsed);
+    },{passive:true});
+  });
+  await shut();
+  try{
+    const reads=()=>calls.filter(c=>c==="GET /api/threads").length;
+    const initialReads=reads();
+    for(let i=0;i<10;i++){
+      await touch("touchStart",122); await touch("touchMove",170);
+      await touch("touchEnd"); await drawer.waitFor();
+      await page.waitForFunction(()=>!document.querySelector(".drawer-sheet").getAnimations().length);
+      await shut();
+    }
+    const times=await page.evaluate(()=>window.startTimes);
+    assert.equal(times.length,10);
+    times.sort((a,b)=>a-b);
+    const median=(times[4]+times[5])/2;
+    console.log("drawer timing (500 rows) median",median.toFixed(2),"ms",times.map(n=>n.toFixed(1)).join(", "));
+    assert.ok(median<=1,"first touchmove median "+median+" ms");
+    assert.ok(await page.evaluate(()=>window.firstRow.isConnected && window.firstRow===document.querySelector("#drawer #threads .thread")));
+    assert.ok(await drawer.evaluate(d=>d.inert && !d.open));
+    assert.equal(reads(),initialReads);
+    // Make the cache stale. A cancelled gesture must not revalidate it.
+    await page.evaluate(()=>{const now=Date.now();Date.now=()=>now+60000});
+    await touch("touchStart",102);await touch("touchMove",179);await touch("touchMove",115);await touch("touchEnd");
+    await drawer.waitFor({state:"hidden"});
+    assert.equal(reads(),initialReads);
+    data[2].title="已修改的标题";
+    await page.locator("#openDrawer").tap();
+    await list.getByText("已修改的标题",{exact:true}).waitFor();
+    assert.ok(await page.evaluate(()=>window.firstRow===document.querySelector("#threads .thread")));
+    assert.equal(reads(),initialReads+1);
+  } finally {await client.detach();}
+});
+
+test("phase 1 drawer exposes rail overflow, hidden row actions, sync details and local folder inheritance",async t=>{
+  const folder="00000000-0000-4000-8000-000000000905", posts=[];
+  const {page}=await mobile(t,{thread:one,width:320,height:640,init:()=>{
+    localStorage.setItem("roamdeck.drawer",JSON.stringify({pins:{},filed:{},folders:[
+      {id:"00000000-0000-4000-8000-000000000905",name:"我的新文件夹"},
+      {id:"00000000-0000-4000-8000-000000000906",name:"另一个很长的文件夹"}]}));
+  },api(path,req){
+    if(path.endsWith("/new") && req.method()==="POST"){
+      posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};
+    }
+    if(path.endsWith("/new"))return {json:{projects:[]}};
+    if(path.endsWith(two))return {json:{...head(),title:rows[1].title}};
+  }});
+  await page.locator(".codex .message").waitFor();
+  await page.locator("#openDrawer").tap();
+  const rail=page.locator("#drawerRail"),more=page.locator("#drawer .thread-menu").first();
+  // Only measure touch targets once the translated panel has settled on the pixel grid.
+  await page.locator('#drawer[data-state="open"] .thread').first().waitFor();
+  await checkTouchTargets(rail.locator("button:visible"));
+  assert.equal(await page.locator("#drawer #syncTime").count(),0);
+  assert.match(await page.locator("#watchDialog #syncTime").textContent(),/同步/);
+  assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"0");
+  await more.focus();
+  assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"1");
+  await page.keyboard.press("Enter");
+  await page.locator("#threadMenu").waitFor();
+  await page.locator("#menuClose").tap();
+  await page.locator('#drawerRail[data-fade-left="false"][data-fade-right="true"]').waitFor();
+  await rail.evaluate(e=>e.scrollLeft=e.scrollWidth);
+  await page.locator('#drawerRail[data-fade-left="true"][data-fade-right="false"]').waitFor();
+  await rail.locator('[data-folder="'+folder+'"]').tap();
+  await page.locator("#newChat").tap();
+  await page.locator("#createText").fill("记一份新笔记");
+  await page.locator("#createSubmit").tap();
+  await page.waitForFunction(id=>location.hash==="#"+id,two);
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].projectKey,"standalone");
+  assert.ok(!JSON.stringify(posts[0]).includes(folder));
+  assert.equal(await page.evaluate(id=>JSON.parse(localStorage.getItem("roamdeck.drawer")).filed[id],two),folder);
+  await page.locator("#openDrawer").tap();
+  await page.locator('#drawer [aria-current="page"][data-thread="'+two+'"]').waitFor();
+});
+
+test("drawer follows each finger position, settles in both directions and cancels a reversed pull",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844});
+  await page.locator(".codex .message").waitFor();
+  const client=await page.context().newCDPSession(page);
+  const drawer=page.locator("#drawer"), panel=drawer.locator(".drawer-sheet");
+  const touch=(type,x)=>client.send("Input.dispatchTouchEvent",{type,touchPoints:x?[{x,y:394}]:[]});
+  const frame=()=>panel.evaluate(el=>({x:el.getBoundingClientRect().x,w:el.offsetWidth,
+    opacity:Number(getComputedStyle(document.querySelector("#drawerShade")).opacity),
+    moving:el.getAnimations().some(a=>a.playState==="running")}));
+  const idle=()=>page.waitForFunction(()=>!document.querySelector(".drawer-sheet").getAnimations().length);
+  try {
+    await touch("touchStart",164);
+    await touch("touchMove",209);
+    const part=await frame();
+    assert.ok(Math.abs(part.x+part.w-45)<6 && part.opacity>0 && part.opacity<.4,JSON.stringify(part));
+    await touch("touchMove",285);
+    assert.ok(Math.abs((await frame()).x+part.w-121)<6);
+    await touch("touchMove",178);
+    await touch("touchEnd");
+    await drawer.waitFor({state:"hidden"});
+    assert.equal(calls.filter(x=>x==="GET /api/threads").length,0);
+    await touch("touchStart",248);
+    await touch("touchMove",282);
+    await touch("touchEnd");
+    assert.ok((await frame()).moving);
+    await idle();
+    assert.equal((await frame()).x,0);
+    await touch("touchStart",255);
+    await touch("touchMove",195);
+    const closing=await frame();
+    assert.ok(Math.abs(closing.x+60)<6 && closing.opacity<1);
+    await touch("touchEnd");
+    assert.ok((await frame()).moving);
+    await drawer.waitFor({state:"hidden"});
+    await touchScroll(page,[180,344],[39,5]);
+    await drawer.waitFor();
+    await idle();
+    await touchScroll(page,[268,320],[-38,6]);
+    await drawer.waitFor({state:"hidden"});
+    assert.equal(new URL(page.url()).hash,"#"+one);
+    assert.ok(!calls.some(c=>c.startsWith("POST")));
+  } finally { await client.detach(); }
+});
+
+test("drawer pins, sorts by real creation time and manages local folders without moving desktop conversations",async t=>{
+  const third=one.slice(0,-1)+"3";
+  const data=[{...rows[0],createdAt:1500000000,updatedAt:1788300000,project:"work"},
+    {...rows[1],createdAt:1550000000,updatedAt:1778300000,project:"work"},
+    {id:third,title:"桌面置顶的会话",createdAt:1490000000,updatedAt:1558300000}];
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api(path){
+    if (path==="/api/auth") return {json:{csrf:"fixture",updates:true,readOnly:false}};
+    if (path==="/api/threads") return {json:{threads:data,sidebar:{projects:[{id:"work",name:"旅途记录"}],
+      sections:[{id:"pinned",name:"置顶",items:["t:"+third]},{id:"threads",name:"项目",items:["p:work"]}]}}};
+  }});
+  const open=()=>page.locator("#openDrawer").tap(), names=()=>page.locator("#drawer .thread-name").allTextContents();
+  const button=id=>page.locator('#drawer [data-thread="'+id+'"]');
+  const option=name=>page.locator("#replyOptions").getByRole("button",{name,exact:true});
+  const press=async item=>{
+    await item.scrollIntoViewIfNeeded();
+    const rect=await item.boundingBox();
+    const client=await page.context().newCDPSession(page);
+    try {
+      await client.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:rect.x+28,y:rect.y+21}]});
+      await page.locator("#threadMenu:visible,#replySheet:visible").first().waitFor();
+      await client.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+    } finally {await client.detach();}
+  };
+  await open();
+  await button(two).waitFor();
+  assert.deepEqual(await names(),[data[2].title,data[0].title,data[1].title]);
+  await page.locator("#drawerManage").tap();
+  await page.getByRole("menuitemradio",{name:"按创建时间"}).tap();
+  assert.deepEqual(await names(),[data[2].title,data[1].title,data[0].title]);
+  await press(button(one));
+  await page.locator("#pinChat").tap();
+  assert.deepEqual(await names(),[data[0].title,data[2].title,data[1].title]);
+  assert.equal(await page.locator("#drawer .drawer-pins .thread").count(),2);
+  await button(two).dispatchEvent("contextmenu");
+  await page.locator("#folderChat").tap();
+  await option("新建文件夹").tap();
+  await page.locator("#folderName").fill("周末安排");
+  await option("保存").tap();
+  const folder=page.locator("#drawerRail").getByText("周末安排",{exact:true});
+  await folder.tap();
+  assert.deepEqual(await names(),[data[1].title]);
+  await page.locator("#search").fill("旅行");
+  assert.deepEqual(await names(),[data[0].title]);
+  await page.locator("#clearSearch").tap();
+  assert.deepEqual(await names(),[data[1].title]);
+  await page.reload();
+  await open();
+  await button(two).waitFor();
+  assert.equal(await page.locator("#drawer .drawer-pins .thread").count(),2);
+  assert.ok(!JSON.stringify(await page.evaluate(()=>localStorage)).includes(data[1].title));
+  await press(folder);
+  await option("重命名文件夹").tap();
+  await page.locator("#folderName").fill("本月安排");
+  await option("保存").tap();
+  const renamed=page.locator("#drawerRail").getByText("本月安排",{exact:true});
+  await renamed.tap();
+  await renamed.dispatchEvent("contextmenu");
+  await option("删除文件夹").tap();
+  await option("确认删除文件夹").tap();
+  assert.equal(await renamed.count(),0);
+  assert.equal((await names()).length,3);
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("drawer reveals the current chat once, keeps a scrolled anchor after search and pages without a tap",async t=>{
+  const data=Array.from({length:90},(_,i)=>({id:one.slice(0,-4)+String(i+11).padStart(4,"0"),title:"列表会话 "+(i+1),updatedAt:1777777777-i}));
+  const {page,calls}=await mobile(t,{thread:data[44].id,width:360,height:720,api(path,req,url){
+    if(path==="/api/threads") return {json:url.search?{threads:[rows[1]],next:null}:{threads:data,next:"two"}};
+  }});
+  const open=()=>page.locator("#openDrawer").tap(), current=page.locator('#drawer [aria-current="page"]'), list=page.locator("#scrollList");
+  await open(); await current.waitFor();
+  assert.ok(await current.evaluate(el=>el.getBoundingClientRect().bottom<=document.querySelector("#scrollList").getBoundingClientRect().bottom+1));
+  await list.evaluate(el=>el.scrollTop=135);
+  await page.locator("#search").fill("列表会话 68");
+  assert.equal(await page.locator("#drawer .thread-name").count(),1);
+  await page.locator("#clearSearch").tap();
+  assert.equal(await list.evaluate(el=>el.scrollTop),135);
+  await page.locator("#drawerClose").tap();
+  await open();
+  assert.equal(await list.evaluate(el=>el.scrollTop),135);
+  await list.evaluate(el=>el.scrollTop=el.scrollHeight);
+  await page.locator('#drawer [data-thread="'+two+'"]').waitFor();
+  assert.equal(calls.filter(x=>x.endsWith("cursor=two")).length,1);
+});
+
+for (const [width,height] of [[320,362],[393,450],[412,498]]) test("opening the keyboard keeps the chat width and the whole short draft at "+width+"px",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width,height:720,direct:true,api(path){
+    if (path.endsWith(one)) return {json:{...head("沿湖步道。".repeat(200)),continuous:true,model:"gpt-6.3-astra",effort:"persistent"}};
+    if (path==="/api/models") return {json:{models:[{id:"gpt-6.3-astra",name:"GPT-6.3-Astra",efforts:["persistent"],default:"persistent",tiers:[{id:"priority",name:"Fast"}]}]}};
+  }});
+  const draft="1.每次拉开左侧边栏，都得等一下刷新才能获得会话的最新状态。\n2.键盘弹出时仍要看清草稿。";
+  const text=page.locator("#text");
+  await page.locator("#tuneModel").tap();
+  await page.locator("#tierChoice input[value=priority]").check();
+  await page.locator("#tuneModel").tap();
+  await text.fill(draft);
+  await page.evaluate(()=>document.fonts.ready);
+  const measure=()=>page.evaluate(()=>{
+    const box=document.querySelector("#chat"),input=document.querySelector("#text");
+    const dims=s=>{const r=document.querySelector(s).getBoundingClientRect();return [r.x,r.width,r.height]};
+    return {chat:[box.clientWidth,box.scrollWidth,box.scrollLeft],header:dims("#chat nav"),
+      field:dims("#text"),frame:dims("#compose .input-row"),send:dims("#send"),
+      clipped:input.scrollHeight-input.clientHeight,overflow:document.documentElement.scrollWidth-innerWidth};
+  });
+  const baseline=await measure();
+  assert.deepEqual(baseline.chat,[width,width,0]);
+  for(const h of [height,720,height]) {
+    await page.setViewportSize({width,height:h});
+    await page.waitForFunction(h=>document.querySelector("#chat").clientHeight===h,h);
+    await page.keyboard.insertText("。");
+    await page.keyboard.press("Backspace");
+    const actual=await measure();
+    assert.equal(actual.clipped,0,JSON.stringify(actual));
+    assert.equal(actual.overflow,0);
+    assert.deepEqual(actual,baseline);
+    assert.ok(await page.locator("#send").evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight));
+    assert.equal(await text.inputValue(),draft);
+    assert.ok(await text.evaluate(el=>el===document.activeElement && el.selectionEnd===el.value.length));
+  }
+  await text.fill("长文仍可滚动编辑。\n".repeat(50));
+  assert.ok(await text.evaluate(el=>el.scrollHeight>el.clientHeight));
+  assert.ok(await page.locator("#send").evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 attachment, growing input and keyboard leave a reading paragraph in place and follow only at bottom",async t=>{
+  const text=Array.from({length:48},(_,i)=>"第 "+(i+1)+" 段，向前翻看行程信息。第二天上午十点沿湖步行。").join("\n\n");
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api:p=>p.endsWith(one)?{json:head(text)}:undefined});
+  const history=page.locator("#history"), editor=page.locator("#text"),row=page.locator(".codex p").nth(18);
+  await row.waitFor(); await page.evaluate(()=>document.fonts.ready);
+  const distance=()=>history.evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop);
+  const position=()=>row.evaluate(e=>e.getBoundingClientRect().top);
+  await row.evaluate(e=>{const h=document.querySelector("#history");h.scrollTop+=e.getBoundingClientRect().top-h.getBoundingClientRect().top-22});
+  const y=await position(),delta={};
+  const measure=async name=>{
+    await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok))));
+    delta[name]=Math.abs(await position()-y);
+  };
+  const add=async()=>{
+    await page.locator("#addContent").tap();
+    const picker=page.waitForEvent("filechooser");
+    await page.locator("#chatAttach").tap();
+    await (await picker).setFiles({name:"湖边步道笔记.txt",mimeType:"text/plain",buffer:Buffer.from("路线")});
+    await page.locator("#chatPicks .picked").waitFor();
+  };
+  const remove=()=>page.locator("#chatPicks .remove-file").tap();
+  await add();await measure("add");
+  assert.equal(await page.locator("#compose").getAttribute("data-has-files"),"true");
+  await remove();await measure("remove");
+  assert.equal(await page.locator("#compose").getAttribute("data-has-files"),"false");
+  await editor.fill("先看第二天的行程。\n".repeat(7));await measure("growing");
+  await page.setViewportSize({width:390,height:496});await measure("keyboard");
+  await page.setViewportSize({width:390,height:844});await measure("restore");
+  await page.locator("#addContent").tap();
+  await page.locator(".quick-text").first().tap();await measure("phrase");
+  await page.locator("#addContent").tap();
+  await longTouch(page,page.locator(".quick-text").last(),()=>page.locator("#addDialog").waitFor({state:"hidden"}));
+  await measure("replace");
+  console.log("reading offsets px",JSON.stringify(delta));
+  assert.ok(Object.values(delta).every(px=>px<=4),JSON.stringify(delta));
+  assert.equal(await page.locator("#chat").getAttribute("data-scrolled"),"true");
+  await history.evaluate(e=>e.scrollTop=e.scrollHeight);
+  await page.waitForFunction(()=>document.querySelector("#latest").hidden);
+  // Measure before ResizeObserver can hide a one-frame gap at the bottom.
+  await history.evaluate(h=>document.querySelector("#chatFiles").addEventListener("change",()=>{
+    window.pickedGap=h.scrollHeight-h.clientHeight-h.scrollTop;
+  },{once:true}));
+  await add();assert.ok(await distance()<2);
+  assert.ok(Math.abs(await page.evaluate(()=>window.pickedGap))<2);
+  await remove();assert.ok(await distance()<2);
+  await editor.fill("继续");await page.setViewportSize({width:390,height:508});
+  await page.waitForFunction(()=>{const h=document.getElementById("history");return h.scrollHeight-h.scrollTop-h.clientHeight<2;});
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 streaming updates keep a selected range and the reader's place while the tail changes",async t=>{
+  let revision=0;
+  const {page}=await mobile(t,{thread:one,width:360,height:680,api(p,req){
+    if(p==="/api/auth")return {json:{updates:true,readOnly:false}};
+    if(!p.endsWith(one))return;
+    const data=head(revision ? "新增的尾段" : "前几天的行程。\n\n".repeat(17)+"傍晚沿着**湖边**散步。\n\n"+"回程安排。\n\n".repeat(30));
+    data.turns[0].status="inProgress";
+    if(!revision)return {json:data,headers:{ETag:'"q1"'}};
+    assert.equal(req.headers()["a-im"],"roamdeck");
+    assert.equal(req.headers()["if-none-match"],'"q1"');
+    data.turns[0].messages[0].text+="\n上文新增的说明。".repeat(5);
+    data.turns[0].messages[1].appendTo=1;
+    return {status:226,json:data,headers:{ETag:'"q2"',IM:"roamdeck","Delta-Base":'"q1"'}};
+  }});
+  const selected=page.locator(".codex .message strong");
+  await selected.waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  const pos=await selected.evaluate(e=>{
+    e.scrollIntoView({block:"center"});
+    const p=e.parentNode, s=getSelection();
+    s.setBaseAndExtent(p.lastChild,2,p.firstChild,2);
+    return [s.toString(),p.getBoundingClientRect().top];
+  });
+  assert.equal(pos[0],"沿着湖边散步");
+  revision++;
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.getByText("新增的尾段",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>getSelection().toString()),pos[0]);
+  assert.ok(await page.evaluate(()=>getSelection().anchorNode===document.querySelector(".codex .message strong").parentNode.lastChild));
+  assert.ok(Math.abs(await selected.evaluate(e=>e.parentElement.getBoundingClientRect().top)-pos[1])<=4);
+});
+
+test("one tap opens the newest reply, adjacent jumps skip progress and the last arrow still follows the tail",async t=>{
+  const msg=(id,role,text)=>({id,role,text,files:[]});
+  const data=head("步骤完成。\n\n".repeat(9));
+  data.turns.unshift({id:"next",status:"completed",messages:[
+    msg("q","user","最后整理成一份行程。"),
+    msg("work","codex","正在整理。"),
+    {...msg("cp","compaction","上下文已压缩"),state:"completed"},
+    msg("step","activity","检查日期"),
+    msg("done","codex","### 最终安排\n\n"+"沿着湖岸走一段，路边有可以休息的长椅。\n\n".repeat(44))]});
+  const {page,calls}=await mobile(t,{thread:one,width:393,height:676,direct:true,api:p=>p.endsWith(one)?{json:data}:undefined});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  const box=page.locator("#history"),bar=page.locator("#messageJumps");
+  const jump=page.locator("#latest"),last=page.locator('[data-message-key="next/done"]');
+  const top=el=>el.evaluate(row=>Math.round(row.getBoundingClientRect().top-document.querySelector("#history").getBoundingClientRect().top));
+  const atHead=async el=>assert.ok(Math.abs(await top(el)-18)<2,"message must start just below the fade");
+  const atTail=()=>box.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<2);
+  await last.waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  assert.ok(await atTail());
+  await box.evaluate(el=>el.scrollTop=0);
+  await page.getByRole("button",{name:"最新回复",exact:true}).waitFor();
+  await bar.waitFor();
+  await checkTouchTargets(bar.locator("button"));
+  assert.ok(await page.locator("#jumpFirst").isDisabled());
+  await jump.tap();
+  await atHead(last);
+  assert.ok(!await atTail());
+  await page.locator("#jumpPrevious").tap();
+  await atHead(page.locator('[data-message-key="next/q"]'));
+  await page.locator("#jumpNext").tap();
+  await atHead(last);
+  await box.evaluate(el=>el.scrollTop+=250);
+  await page.locator("#returnReply").tap();
+  await atHead(last);
+  await box.evaluate(el=>el.scrollTop+=250);
+  await page.locator("#jumpFirst").tap();
+  assert.equal(await box.evaluate(el=>el.scrollTop),0);
+  await page.locator("#jumpBottom").tap();
+  assert.ok(await atTail());
+  await page.locator("#replyStart").tap();
+  await atHead(last);
+  await box.evaluate(el=>el.scrollTop+=70);
+  await bar.waitFor();
+  await page.locator("#openIndex").tap();
+  assert.ok(await bar.isHidden());
+  await page.locator("#findClose").tap();
+  await bar.waitFor({state:"hidden",timeout:3200});
+  assert.ok(!calls.some(c=>c.startsWith("POST ") || c.includes("cursor=")));
+});
+
+test("new work opens at its first line and streaming does not pull the reader to the last line",async t=>{
+  let part=0;
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:640,api(path){
+    if (!path.endsWith(one)) return;
+    const data=head("前一天的计划。\n\n".repeat(32));
+    if (part) data.turns.unshift({id:"live",status:"inProgress",messages:[
+      {id:"q",role:"user",text:"继续第二天。",files:[]},
+      {id:"output",role:"codex",text:"第二天的行程\n\n"+"上午从南门出发。\n\n".repeat(34+part)+"更新 "+part,files:[]}]});
+    return {json:data};
+  }});
+  const box=page.locator("#history"),reply=page.locator('[data-message-key="live/output"]');
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.locator("#messages .codex").waitFor();
+  await box.evaluate(el=>el.scrollTop=120);
+  const update=async()=>{
+    part++;
+    await page.locator("#refresh").tap();
+    await page.getByText("更新 "+part,{exact:true}).waitFor();
+  };
+  await update();
+  await page.getByText("有新消息",{exact:true}).tap();
+  const gap=()=>reply.evaluate(el=>el.getBoundingClientRect().top-document.querySelector("#history").getBoundingClientRect().top);
+  assert.ok(Math.abs(await gap()-18)<2);
+  assert.equal(await page.locator("#latestText").innerText(),"到底部");
+  await update();
+  assert.ok(Math.abs(await gap()-18)<2);
+  await page.locator("#latest").tap();
+  await update();
+  assert.ok(await box.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<2));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 touching a moving jump stops it; an update follows only after the reader returns to the end",async t=>{
+  let extra=0;
+  const {page,calls}=await mobile(t,{thread:one,api(path){
+    if(!path.endsWith(one))return;
+    const data=head("在湖边散步。\n\n".repeat(80+extra)+"末行 "+extra);
+    data.turns[0].status="inProgress";
+    return {json:data};
+  }});
+  const history=page.locator("#history");
+  await page.getByText("末行 0",{exact:true}).waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  await history.evaluate(e=>e.scrollTop=120);
+  await page.locator("#latest").tap();
+  await page.waitForFunction(()=>document.querySelector("#history").scrollTop>190);
+  const [pos,after,max]=await history.evaluate(async e=>{
+    e.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,pointerType:"touch",isPrimary:true}));
+    const pos=e.scrollTop;
+    for(let i=0;i<10;i++)await new Promise(requestAnimationFrame);
+    return [pos,e.scrollTop,e.scrollHeight-e.clientHeight];
+  });
+  assert.ok(pos<max-100 && Math.abs(pos-after)<=4,JSON.stringify({pos,after,max}));
+  const next=async()=>{
+    extra++;
+    await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+    await page.getByText("末行 "+extra,{exact:true}).waitFor();
+  };
+  await next();
+  assert.ok(Math.abs(await history.evaluate(e=>e.scrollTop)-after)<=4);
+  await history.evaluate(e=>e.scrollTop=e.scrollHeight-e.clientHeight-24);
+  const near=await history.evaluate(e=>e.scrollTop);
+  await next();
+  assert.ok(Math.abs(await history.evaluate(e=>e.scrollTop)-near)<=2);
+  await page.locator("#latest").tap();
+  await page.locator("#latest").waitFor({state:"hidden"});
+  await next();
+  assert.ok(await history.evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 manual navigation is smooth, reduced motion is instant and refresh animation is manual only",async t=>{
+  let release,hold=false;
+  const {page}=await mobile(t,{thread:one,width:390,height:844,api:async p=>{
+    if(!p.endsWith(one))return;
+    if(hold)await new Promise(done=>{release=done;});
+    return {json:head("路线规划。\n\n".repeat(58))};
+  }});
+  const refresh=page.locator("#refresh"), icon=refresh.locator("svg"), h=page.locator("#history");
+  await page.locator("#replyStart").waitFor();
+  assert.ok(await icon.isHidden());
+  hold=true;await refresh.tap();
+  await page.waitForFunction(()=>document.querySelector("#refresh").disabled);
+  try {await icon.waitFor();} finally {hold=false;release?.();}
+  await icon.waitFor({state:"hidden"});
+  await page.evaluate(()=>{
+    const el=document.querySelector("#history"), scroll=el.scrollTo.bind(el);
+    window.modes=[];
+    el.scrollTo=(args,...rest)=>{window.modes.push(args?.behavior);return scroll(args,...rest)};
+  });
+  await page.locator("#replyStart").tap();
+  await page.waitForFunction(()=>document.querySelector("#history").scrollTop<180);
+  await page.locator("#latest").tap();
+  await page.waitForFunction(()=>{const h=document.querySelector("#history");return h.scrollHeight-h.scrollTop-h.clientHeight<=2});
+  await page.locator("#openIndex").tap();
+  await page.locator("#findResults .round").first().tap();
+  await page.waitForFunction(()=>document.querySelector("#history").scrollTop<26);
+  assert.deepEqual(await page.evaluate(()=>window.modes),["smooth","smooth","smooth"]);
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.getByRole("button",{name:"最新回复",exact:true}).tap();
+  assert.ok(await h.evaluate(e=>Math.abs(e.querySelector(".codex").getBoundingClientRect().top-e.getBoundingClientRect().top-18)<2));
+  await page.locator("#latest").tap();
+  assert.ok(await h.evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
+  await h.evaluate(e=>e.scrollTop=0);
+  await page.locator('#chat[data-scrolled="false"]').waitFor();
+  assert.equal((await page.evaluate(()=>window.modes)).filter(v=>v==="smooth").length,3);
+});
+
+async function longTouch(page,item,until) {
+  await item.scrollIntoViewIfNeeded();
+  await item.waitFor();
+  const b=await item.boundingBox(),client=await page.context().newCDPSession(page);
+  try {
+    await client.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:b.x+b.width/2,y:b.y+b.height/2}]});
+    await until();
+  } finally {
+    await client.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+    await client.detach();
+  }
+}
+
+test("phase 1 message long press and desktop menu copy, select and quote without sending",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async s=>window.copied=s}})});
+  const mine=page.locator("article.user .message"),reply=page.locator("article.codex .message"),sheet=page.locator("#replySheet");
+  await mine.waitFor();
+  assert.equal(await page.locator("article.user .msg-tools").count(),0);
+  await longTouch(page,mine,()=>sheet.waitFor());
+  await sheet.getByText("复制消息",{exact:true}).tap();
+  await sheet.waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(()=>window.copied),head().turns[0].messages[0].text);
+  await longTouch(page,reply,()=>sheet.waitFor());
+  await sheet.getByText("选择复制").tap();
+  await page.locator("#replyExcerpt").evaluate(e=>e.setSelectionRange(0,2));
+  await page.locator("#quoteSelection").tap();
+  assert.equal((await page.locator("#text").inputValue()).trim(),"> 行程");
+  await mine.click({button:"right"});await sheet.waitFor();
+  await sheet.getByText("引用到草稿").tap();
+  assert.match(await page.locator("#text").inputValue(),/> 把第二天/);
+  await reply.click({button:"right"});await sheet.waitFor();
+  await page.keyboard.press("Escape");
+  await reply.evaluate(e=>getSelection().selectAllChildren(e));
+  await reply.dispatchEvent("contextmenu");
+  assert.ok(await sheet.isHidden());
+  assert.ok(await page.evaluate(()=>getSelection().toString().includes("行程已更新")));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 composer hooks and long-press phrase replace the draft once without sending",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api(p){if(p.endsWith(one)){const d=head();d.turns[0].status="inProgress";return {json:d}}}});
+  await page.locator(".codex .message").waitFor();
+  const input=page.locator("#text"),compose=page.locator("#compose"),phrase=page.locator(".quick-text").first();
+  const attr=k=>compose.getAttribute("data-"+k);
+  assert.equal(await attr("focused"),"false");assert.equal(await attr("running"),"true");
+  assert.equal(await attr("has-text"),"false");
+  await input.fill("已有内容");assert.equal(await attr("focused"),"true");assert.equal(await attr("has-text"),"true");
+  await page.locator("#addContent").tap();await phrase.tap();
+  assert.equal(await input.inputValue(),"已有内容\n只改这一处");
+  await page.locator("#addContent").tap();
+  await longTouch(page,phrase,()=>page.locator("#addDialog").waitFor({state:"hidden"}));
+  assert.equal(await input.inputValue(),"只改这一处");
+  assert.equal(await attr("focused"),"true");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("phase 1 multiple public summaries stay opt-in and approval remains visible above the closed process",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api(path,req,url){
+    if(path.endsWith("/summary"))return {json:{summary:"已读取 "+url.searchParams.get("item")}};
+    if(!path.endsWith(one))return;
+    const data=waitingPage();
+    data.turns[0].messages.splice(1,0,{role:"activity",id:"a",files:[],text:"思考",steps:[
+      {kind:"thinking",summary:"first"},{kind:"command",state:"completed",ms:615},{kind:"thinking",summary:"second"}]});
+    return {json:data};
+  }});
+  const box=page.locator(".turn-activity"), toggle=box.locator(":scope > summary");
+  await toggle.waitFor();
+  assert.ok(await page.locator("#actionCards button").isVisible());
+  await toggle.tap();
+  assert.doesNotMatch(await box.innerText(),/毫秒/);
+  assert.equal(await box.locator("details.step-summary").count(),2);
+  await checkTouchTargets(box.locator(".step-summary summary"));
+  const reads=()=>calls.filter(c=>c.includes("/summary?"));
+  assert.equal(reads().length,0);
+  await box.locator(".step-summary summary").last().tap();
+  await box.getByText("已读取 second",{exact:true}).waitFor();
+  assert.equal(reads().length,1);
+  assert.ok(reads()[0].endsWith("item=second"));
+  await toggle.tap();
+  assert.ok(await page.locator("#actionCards button").isVisible());
+});
+
+test("phase 1 desktop hover and keyboard reach row actions, and a closed picker stays inert",async t=>{
+  const {page}=await mobile(t,{thread:one,width:900,height:845,touch:false});
+  await page.locator(".codex .message").waitFor();
+  const drawer=page.locator("#drawer");
+  await page.locator("#openDrawer").click();
+  const row=drawer.locator(".thread-row").first(),more=row.locator(".thread-menu");
+  await page.locator('#drawer[data-state="open"]').waitFor();
+  await page.mouse.move(800,550);
+  const opacity=()=>more.evaluate(el=>getComputedStyle(el).opacity);
+  assert.equal(await opacity(),"0");
+  await row.hover();
+  assert.equal(await opacity(),"1");
+  await more.click();
+  await page.locator("#threadMenu").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#threadMenu").waitFor({state:"hidden"});
+  await page.keyboard.press("Escape");
+  await drawer.waitFor({state:"hidden"});
+  assert.ok(await more.evaluate(el=>{el.focus();return !el.matches(":focus") && el.isConnected;}));
+  await page.locator("article.user .message").press("Shift+F10");
+  await page.locator("#replySheet").getByText("复制消息",{exact:true}).waitFor();
+  await page.keyboard.press("Escape");
+  assert.ok(await drawer.isHidden());
+});
+
+test("phase 1 right swipe keeps a draft, long pressing a drawer row opens its menu and offline is the only footer notice",async t=>{
+  const {page,calls}=await mobile(t,{thread:one});
+  await page.locator(".codex .message").waitFor();
+  await page.locator("#text").fill("还没发");
+  await touchScroll(page,[123,327],[111,2]);
+  const alert=page.locator("#drawerAlert");
+  const item=page.locator('#drawer [data-thread="'+two+'"]');
+  await item.waitFor();
+  assert.ok(await alert.isHidden());
+  await longTouch(page,item,()=>page.locator("#threadMenu").waitFor());
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  await page.locator("#menuClose").tap();
+  await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
+  await alert.waitFor();
+  assert.equal(await alert.innerText(),"已离线");
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await alert.waitFor({state:"hidden"});
+  await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  assert.equal(await page.locator("#text").inputValue(),"还没发");
+  assert.equal(calls.filter(c=>c==="GET /api/threads").length,1);
+});
+
+test("phase 1 read-only context menus never allow quoting or feedback or fetch a summary",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api(path){
+    if(path==="/api/auth")return {json:{readOnly:true}};
+    if(!path.endsWith(one))return;
+    const data=head();
+    data.turns[0].messages.splice(1,0,{role:"activity",id:"a",files:[],text:"操作记录",steps:[{kind:"thinking",summary:"unavailable"}]});
+    return {json:data};
+  }});
+  await page.locator("p.turn-activity").waitFor();
+  for (const who of ["user","codex"]) {
+    const body=page.locator("article."+who+" .message");
+    await body.click({button:"right"});
+    const sheet=page.locator("#replySheet");
+    await sheet.waitFor();
+    assert.doesNotMatch(await sheet.innerText(),/反馈|引用/);
+    await sheet.getByText("选择复制").tap();
+    assert.equal(await page.locator("#quoteSelection").count(),0);
+    await page.keyboard.press("Escape");
+  }
+  assert.equal(await page.locator("details.turn-activity").count(),0);
+  assert.ok(!calls.some(c=>c.includes("/summary?")||c.startsWith("POST ")));
+});
+
+test("phase 1 a live change from one summary to several preserves the first, no automatic retry or extra reads",async t=>{
+  let stage=0,reads=0;
+  const {page}=await mobile(t,{thread:one,api(path,req,url){
+    if(path.endsWith("/summary")) {
+      if(++reads===1)return {status:500,json:{error:"暂时没读到"}};
+      return {json:{summary:"已读取 "+url.searchParams.get("item")}};
+    }
+    if(!path.endsWith(one))return;
+    const data=head("阶段 "+stage);
+    data.desktopApproval=true;
+    data.turns[0].status="inProgress";
+    const steps=[{kind:"thinking",summary:"first"},{kind:"command",state:"completed",ms:214+stage}];
+    if(stage>1)steps.push({kind:"thinking",summary:"next"});
+    data.turns[0].messages.splice(1,0,{role:"activity",id:"a",files:[],text:"思考",steps});
+    return {json:data};
+  }});
+  const panel=page.locator("details.process"),toggle=panel.locator(":scope > summary");
+  const advance=async()=>{
+    stage++;
+    await page.locator("#refresh").tap();
+    await page.getByText("阶段 "+stage,{exact:true}).waitFor();
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+  };
+  await page.locator("#computerApproval").waitFor();
+  await toggle.tap();
+  await panel.getByText("暂时没读到",{exact:true}).waitFor();
+  await advance();
+  assert.equal(reads,1);
+  assert.ok(await panel.evaluate(el=>el.open));
+  await toggle.tap();await toggle.tap();
+  await panel.getByText("已读取 first",{exact:true}).waitFor();
+  await advance();
+  assert.equal(await panel.getAttribute("data-summary-mode"),"multiple");
+  assert.ok(await panel.getByText("已读取 first",{exact:true}).isVisible());
+  assert.equal(reads,2);
+  await panel.locator(".step-summary summary").last().tap();
+  await panel.getByText("已读取 next",{exact:true}).waitFor();
+  await panel.locator(".step-summary summary").first().tap();
+  await advance();
+  assert.ok(await panel.getByText("已读取 first",{exact:true}).isHidden());
+  assert.ok(await panel.getByText("已读取 next",{exact:true}).isVisible());
+  await toggle.tap();await advance();
+  assert.ok(!(await panel.evaluate(el=>el.open)));
+  assert.ok(await page.locator("#computerApproval").isVisible());
+  assert.equal(reads,3);
+});
+
+test("activity card fetches only the selected summary and preserves expanded steps across a live update",async t=>{
+  let done=false;
+  const {page,calls}=await mobile(t,{thread:one,width:360,api(path){
+    if(path.endsWith("/summary")) return {json:{summary:"**核对路线**\n\n先看里程，再排休息点。"}};
+    if(!path.endsWith(one)) return;
+    const data=head("已经列好路线。"),turn=data.turns[0];
+    turn.id=two;
+    turn.status=done?"completed":"inProgress";
+    const item={role:"activity",id:"activity",files:[],text:"命令 2 次 · 文件操作 1 次",steps:[
+      {kind:"thinking",summary:"summary-1"},
+      {kind:"read",state:"completed",ms:310},{kind:"read",state:"completed",ms:160},
+      {kind:"edit",state:done?"completed":"inProgress"}]};
+    if(done) item.seconds=24;
+    else turn.messages.pop();
+    turn.messages.splice(1,0,item);
+    return {json:data};
+  }});
+  const box=page.locator("details.turn-activity"), toggle=box.locator(":scope > summary");
+  await toggle.waitFor();
+  assert.match(await toggle.innerText(),/正在编辑文件/);
+  const count=()=>calls.filter(x=>x.includes("/summary?")).length;
+  assert.equal(count(),0);
+  await toggle.tap();
+  assert.match(await box.innerText(),/读取文件/);
+  assert.equal(await box.locator("details.step-summary").count(),0);
+  assert.doesNotMatch(await box.innerText(),/毫秒/);
+  await box.getByText("核对路线",{exact:true}).waitFor();
+  assert.ok(calls.includes("GET /api/threads/"+one+"/summary?turn="+two+"&item=summary-1"));
+  done=true;
+  await page.locator("#refresh").tap();
+  await page.getByText("已经列好路线。",{exact:true}).waitFor();
+  assert.match(await toggle.innerText(),/4 步/);
+  assert.match(await toggle.innerText(),/24 秒/);
+  assert.ok(await box.getByText("核对路线",{exact:true}).isVisible());
+  assert.equal(count(),1);
+  await toggle.tap();
+  assert.ok(await box.getByText("核对路线",{exact:true}).isHidden());
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),360);
+});
+
+test("activity card shows only recorded steps when there is no summary",async t=>{
+  const data=head(), turn=data.turns[0];
+  turn.messages.splice(1,0,{role:"activity",id:"a",text:"搜索 1 次",files:[],steps:[
+    {kind:"thinking"},{kind:"web",state:"failed"},{kind:"command",state:"completed",ms:1200}]});
+  const {page,calls}=await mobile(t,{thread:one,api:path=>path.endsWith(one)?{json:data}:undefined});
+  const card=page.locator("details.turn-activity");
+  await card.locator("summary").first().tap();
+  assert.match(await card.innerText(),/失败/);
+  assert.doesNotMatch(await card.innerText(),/思考摘要/);
+  assert.equal(calls.filter(x=>x.includes("/summary?")).length,0);
+});
+
+test("drawer sort stays by its button, does not move on reselect and returns straight to the same list",async t=>{
+  const data=Array.from({length:18},(_,i)=>({id:one.slice(0,-3)+String(i+1).padStart(3,"0"),
+    title:"周末路线 "+(i+1),updatedAt:1777777777-i,createdAt:1700000000+i}));
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api(path){
+    if(path==="/api/threads") return {json:{threads:data,next:null}};
+  }});
+  const drawer=page.locator("#drawer"), list=page.locator("#scrollList");
+  const trigger=page.locator("#drawerManage"), menu=page.getByRole("menu",{name:"会话排序"});
+  const update=page.getByRole("menuitemradio",{name:"按更新时间"}), create=page.getByRole("menuitemradio",{name:"按创建时间"});
+  const first=drawer.locator(".thread-name").first();
+  await page.locator("#openDrawer").tap();
+  await first.waitFor();
+  await list.evaluate(el=>el.scrollTop=182);
+  const top=()=>list.evaluate(el=>el.scrollTop);
+  const reads=calls.filter(c=>c==="GET /api/threads").length;
+  await trigger.tap(); await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitemradio").allTextContents(),["按更新时间","按创建时间"]);
+  assert.ok(await page.locator("#replySheet").isHidden());
+  assert.equal(await update.getAttribute("aria-checked"),"true");
+  assert.equal(await create.getAttribute("aria-checked"),"false");
+  const b=await trigger.boundingBox(), m=await menu.boundingBox();
+  assert.ok(Math.abs(m.x+m.width-b.x-b.width)<14 && Math.abs(m.y-b.y-b.height)<18 && m.height<=130,JSON.stringify({m,b}));
+  await update.tap();
+  assert.ok(await menu.isHidden() && await drawer.isVisible());
+  assert.equal(await top(),182);
+  await trigger.tap(); await create.tap();
+  assert.ok(await menu.isHidden() && await drawer.isVisible());
+  assert.equal(await first.innerText(),data.at(-1).title);
+  assert.equal(await top(),0);
+  await trigger.tap();
+  assert.equal(await create.getAttribute("aria-checked"),"true");
+  await page.locator("#drawerRecent").tap();
+  assert.ok(await menu.isHidden() && await drawer.isVisible());
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  await trigger.tap();
+  await page.keyboard.press("Escape");
+  await menu.waitFor({state:"hidden"});
+  assert.ok(await drawer.isVisible());
+  assert.equal(await first.innerText(),data.at(-1).title);
+  assert.equal(calls.filter(c=>c==="GET /api/threads").length,reads);
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+  await page.reload();
+  await page.locator("#openDrawer").tap();
+  assert.equal(await first.innerText(),data.at(-1).title);
+  await trigger.tap();
+  assert.equal(await create.getAttribute("aria-checked"),"true");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  assert.equal(await first.innerText(),data[0].title);
+});
+
+test("drawer sort fits a short screen and shows the actual fallback if creation time is missing",async t=>{
+  const {page}=await mobile(t,{thread:one,width:320,height:330,
+    init:()=>localStorage.setItem("roamdeck.drawer",JSON.stringify({sort:"createdAt",pins:{},folders:[],filed:{}}))});
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer .thread-name").first().waitFor();
+  const trigger=page.locator("#drawerManage");
+  await trigger.tap();
+  const menu=page.getByRole("menu",{name:"会话排序"});
+  await menu.waitFor();
+  const m=await menu.boundingBox();
+  assert.ok(m.x>=0 && m.x+m.width<=320 && m.y>=0 && m.y+m.height<=330);
+  assert.equal(await menu.getByRole("menuitemradio",{name:"按更新时间"}).getAttribute("aria-checked"),"true");
+  assert.ok(await menu.getByRole("menuitemradio",{name:"按创建时间"}).isDisabled());
+  await page.touchscreen.tap(304,237);
+  assert.ok(await menu.isHidden() && await page.locator("#drawer").isVisible());
+});
+
+test("horizontal code, text selection and vertical scrolling do not trigger the drawer",async t=>{
+  const {page}=await mobile(t,{thread:one,width:360,height:680,api(path){
+    if(path.endsWith(one))return {json:head("长段落。\n\n".repeat(22)+"\x60\x60\x60js\n"+"const route = ".repeat(59)+"\n\x60\x60\x60\n\n普通文字。")};
+  }});
+  const code=page.locator("#messages pre").first(), drawer=page.locator("#drawer");
+  await code.waitFor();
+  await code.scrollIntoViewIfNeeded();
+  assert.ok(await code.evaluate(el=>el.scrollWidth>el.clientWidth));
+  const box=await code.boundingBox();
+  const url=page.url();
+  await touchScroll(page,[85,box.y+box.height/2],[135,0]);
+  assert.ok(await drawer.isHidden());
+  assert.equal(page.url(),url);
+  await touchScroll(page,[264,box.y+box.height/2],[-151,0]);
+  await page.waitForFunction(()=>document.querySelector("#messages pre").scrollLeft>20);
+  assert.ok(await drawer.isHidden());
+  assert.ok(await page.locator("#findDialog").isHidden());
+  const p=page.locator("#messages .codex p").last();
+  await p.evaluate(el=>window.getSelection().selectAllChildren(el));
+  await touchScroll(page,[68,220],[141,0]);
+  assert.ok(await drawer.isHidden());
+  await page.evaluate(()=>window.getSelection().removeAllRanges());
+  await touchScroll(page,[90,190],[90,170]);
+  assert.ok(await drawer.isHidden());
 });
 
 test("local search, pagination, scroll position and per-thread drafts survive navigation",async t=>{
@@ -362,7 +1982,11 @@ test("local search, pagination, scroll position and per-thread drafts survive na
        "工作流自动化建议","读书笔记整理","消息搜索体验","视频时间线检查"].map((title,i)=>({
         id:"00000000-0000-4000-8000-00000000001"+i,title,updatedAt:Math.floor(Date.now()/1000)-(i*1800+60)
       }))],next:"older"}};
+    if(path.endsWith("000010"))return {json:{...head(),title:"设计规范与动效方案"}};
+    if(path.endsWith(moreId))return {json:{...head(),title:"周末路线核对"}};
+    if(path.endsWith("000013"))return {json:{...head(),title:"漫游终端 · 新版界面检查"}};
   }});
+  await showSidebar(page);
   await page.locator("#threads button").first().waitFor();
   await shot(page,"list");
   const before=calls.length;
@@ -379,14 +2003,15 @@ test("local search, pagination, scroll position and per-thread drafts survive na
   await page.locator("#threads button").first().click();
   await page.locator("#messages article").first().waitFor();
   await page.locator("#text").fill("第一条未发送");
-  await page.locator("#back").click();
+  await showSidebar(page);
   await page.locator("#picker").waitFor();
-  assert.equal(await page.locator("#search").inputValue(),"周末");
+  assert.equal(await page.locator("#search").inputValue(),"");
   await page.getByText("有草稿").waitFor();
   await page.getByText("周末路线核对").click();
   await page.locator("#messages article").first().waitFor();
   assert.equal(await page.locator("#text").inputValue(),"");
-  await page.locator("#back").click();
+  await showSidebar(page);
+  await page.locator("#search").fill("周末");
   const clear=page.getByRole("button",{name:"清空搜索"});
   assert.ok((await clear.boundingBox()).width>=44);
   await clear.click();
@@ -396,14 +2021,15 @@ test("local search, pagination, scroll position and per-thread drafts survive na
   const top=await scroll.evaluate(el=>{el.scrollTop=185;return el.scrollTop;});
   assert.ok(top>0);
   // Tap the visible row directly. Locator.click can scroll the list before dispatching pointerdown.
-  const item=await page.locator("#threads .thread").nth(5).boundingBox();
+  const target=page.locator('[data-thread="00000000-0000-4000-8000-000000000013"]');
+  const item=await target.boundingBox();
   await page.touchscreen.tap(item.x+item.width/2,item.y+item.height/2);
   await page.waitForURL("**/#00000000-0000-4000-8000-000000000013");
-  await page.locator("#back").click();
+  await showSidebar(page);
   await page.locator("#picker").waitFor();
   const restored = await scroll.evaluate(el=>el.scrollTop);
   assert.ok(Math.abs(restored-top)<2,"restored "+restored+"px instead of "+top+"px");
-  await page.locator("#threads button").first().click();
+  await page.locator('[data-thread="'+one+'"]').click();
   await page.locator("#messages article").first().waitFor();
   assert.equal(await page.locator("#text").inputValue(),"第一条未发送");
   assert.equal(calls.filter(s=>s.startsWith("GET /api/threads?")).length,1);
@@ -427,6 +2053,7 @@ test("annotation cards keep quoted text, comments, copy and search on a narrow p
   await page.evaluate(()=>document.fonts.ready);
   assert.ok(await page.locator("#messages").evaluate(e=>e.scrollWidth<=e.clientWidth));
   await shot(page,"annotation");
+  await page.locator("article.user .message").dispatchEvent("contextmenu");
   await page.getByRole("button",{name:"复制消息",exact:true}).tap();
   assert.equal(await page.evaluate(()=>window.copied),
     "> 请在电脑上确认。\n我不喜欢这个步骤。\n\n> "+request.annotations[1].quote+"\n\n"+request.text);
@@ -479,7 +2106,7 @@ test("manual refresh keeps the reading position until the new message is request
   await page.locator("#messages article").first().waitFor();
   const box=page.locator("#history");
   await box.evaluate(el=>el.scrollTop=240);
-  await page.getByText("回到最新").waitFor();
+  await page.locator("#returnReply").waitFor();
   await page.locator("#refresh").click();
   await page.getByText("有新消息").waitFor();
   assert.ok(Math.abs(await box.evaluate(el=>el.scrollTop)-240)<3);
@@ -503,13 +2130,13 @@ test("short keyboard view, read-only mode, long strings and reduced motion",asyn
   await page.locator("#messages article").first().waitFor();
   assert.equal(await page.locator("#compose").isVisible(),false);
   assert.equal(await page.locator("#messages a").count(),0);
-  assert.ok(await page.locator("#readOnlyLabel").isVisible());
+  assert.ok(await page.locator("#chatReadOnly").isVisible());
   for(const [width,height] of [[320,620],[412,808],[780,340]]) {
     await page.setViewportSize({width,height});
     await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert.equal(await page.evaluate(()=>document.getAnimations().length),0);
-    assert.ok(await page.locator("#readOnlyLabel").isVisible(), "read-only mode must remain visible on rotation");
+    assert.ok(await page.locator("#chatReadOnly").isVisible(), "read-only mode must remain visible on rotation");
   }
 });
 
@@ -551,17 +2178,28 @@ async function desktop(t,overrides={},width=740,height=680) {
   const page=await context.newPage(),errors=[];
   page.on("pageerror",err=>errors.push(err.message));
   t.after(async()=>{await context.close();assert.deepEqual(errors,[]);});
-  page.setDefaultTimeout(3000);
+  page.setDefaultTimeout(Number(process.env.ROAMDECK_TEST_TIMEOUT_MS) || 3000);
   await page.addInitScript(props=>{
     const state=window.fixture={desktop:"running",bridge:"off",edge:"off",url:"",qr:"",locked:[],
       setup:true,hasPassword:true,hasLogin:true,shared:false,sharingStarted:false,activeEntries:[],
       direct:{configured:false,terms:"test-terms",devices:[]},username:"admin",hasNote:false,domain:"",email:"",configured:false,...props};
     window.actions=[];
-    window.__TAURI__={core:{invoke:async (name,request)=>{
+    window.trayListeners={};
+    window.__TAURI__={event:{listen:async (event, callback)=>{window.trayListeners[event]=callback;}},core:{invoke:async (name,request)=>{
       if(name==="ready") return true;
       const {action,fields}=request;
       window.actions.push(action);
       if (action==="status" && state.unavailable) throw Error("本地服务已断开");
+      if (action==="startup_configure") {
+        if (state.startupFailure) throw Error("启动设置保存失败");
+        Object.assign(state.startup,fields);
+        if ("restoreDirect" in fields) {
+          state.startup.armed=!!fields.restoreDirect && !!state.direct.online;
+          if (!fields.restoreDirect) Object.assign(state.startup,{startShared:false,waiting:false});
+        }
+      }
+      if (state.startup && ["direct_stop","stop"].includes(action))
+        Object.assign(state.startup,{waiting:false,armed:false});
       if (action==="update_configure") Object.assign(state.update,fields);
       if (action==="update_check") Object.assign(state.update,{state:"available",version:"1.2.3",
         total:2048,notes:"更新说明 <img src=x>，仅作为文字显示。"});
@@ -638,6 +2276,104 @@ const actions=page=>page.evaluate(()=>window.actions.filter(a=>a!=="status"));
 
 const idleUpdate={state:"idle",current:"1.2.2",mode:"system",proxy:"",auto:false,version:"",
   notes:"",error:"",blocker:"",checked:0,total:0,received:0};
+const startupDefaults={autoStart:false,restoreDirect:false,startShared:false,armed:false,waiting:false,
+  readError:"",autoError:"",error:""};
+test("startup options are independent, explicit and reversible at minimum window width",async t=>{
+  const page=await desktop(t,{startup:startupDefaults,direct:activeDirect,bridge:"write",update:{...idleUpdate,current:"0.26.0"}},510,555);
+  await page.evaluate(()=>window.trayListeners["roamdeck-navigate"]({payload:"settings"}));
+  const login=page.locator("#autoStart"), restore=page.locator("#restoreDirect");
+  assert.ok(await page.locator("#restoreOptions").isHidden());
+  await login.check();
+  assert.ok(!await restore.isChecked());
+  await restore.check();
+  await page.locator("#startShared").selectOption("shared");
+  assert.match(await page.locator("#resumeStatus").innerText(),/下次恢复/);
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  await page.evaluate(()=>{window.scrollTo(0,0);document.activeElement.blur();feedback();});
+  await shot(page,"settings-startup-small");
+  await page.setViewportSize({width:740,height:680});
+  await shot(page,"settings-startup");
+  await login.uncheck();
+  assert.ok(await restore.isChecked());
+  await restore.uncheck();
+  assert.ok(await page.locator("#restoreOptions").isHidden());
+  assert.equal(await page.evaluate(()=>window.fixture.direct.online),true);
+  assert.deepEqual(await actions(page),Array(5).fill("startup_configure"));
+  await changeDesktop(page,{startupFailure:true});
+  await login.click();
+  await page.locator("#startupError").filter({hasText:"保存失败"}).waitFor();
+  assert.ok(!await login.isChecked());
+  await changeDesktop(page,{startup:{...startupDefaults,autoError:"同名启动项",readError:"设置无法读取"}});
+  assert.ok(await restore.isDisabled() && await login.isDisabled());
+  assert.equal(await page.locator("#autoStartError").innerText(),"同名启动项");
+});
+
+test("waiting for Codex can be cancelled on Home without starting a new connection",async t=>{
+  const page=await desktop(t,{startup:{...startupDefaults,restoreDirect:true,armed:true,waiting:true},
+    direct:configuredDirect,desktop:"stopped"});
+  assert.match(await page.locator("#heroMain").innerText(),/等待 Codex/);
+  assert.equal(await page.locator("#heroStop").innerText(),"取消恢复");
+  await page.locator("#heroStop").click();
+  assert.ok(await page.locator("#heroStop").isHidden());
+  await changeDesktop(page,{desktop:"running",shared:true});
+  assert.deepEqual(await actions(page),["direct_stop"]);
+});
+
+test("tray menu is keyboard operable, fits the flyout and drops stale actions",async t=>{
+  const context=await browser.newContext({viewport:{width:292,height:264},locale:"zh-CN",deviceScaleFactor:1.5});
+  const page=await context.newPage(),errors=[];
+  page.on("pageerror",err=>errors.push(err.message));
+  t.after(async()=>{await context.close();assert.deepEqual(errors,[]);});
+  await page.addInitScript(()=>{
+    window.info={line:"IPv6 直连已开启",badge:"Codex 已共享",label:"关闭 IPv6 直连",operation:"stop",tone:"on",auto:true};
+    window.actions=[];
+    window.__TAURI__={core:{invoke:async (cmd,{action})=>{
+      if(cmd!=="tray_action") throw Error("unexpected command");
+      if(action==="status") {
+        if(!window.info) throw Error("offline");
+        return {...window.info};
+      }
+      window.actions.push(action);
+      if(action==="stop") return window.info={...window.info,operation:"start",label:"开启 IPv6 直连",tone:"off",line:"手机入口已关闭"};
+    }}};
+  });
+  await context.route("**/*",route=>{
+    const url=new URL(route.request().url()), file=url.pathname.slice(1);
+    if(url.origin!==origin || !["tray.html","tray.css","tray.js","icon.png","deskfont.otf"].includes(file))
+      return route.abort();
+    return route.fulfill({path:join(home,"desktop","dist",file)});
+  });
+  await page.goto(origin+"/tray.html");
+  await page.locator("#entryLabel").filter({hasText:"关闭 IPv6 直连"}).waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  await shot(page,"tray-online");
+  assert.ok(await page.evaluate(()=>panel.scrollHeight<=panel.clientHeight && panel.scrollWidth<=panel.clientWidth));
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("#entryLabel").innerText(),"开启 IPv6 直连");
+  assert.equal(await page.locator("#summary").innerText(),"手机入口已关闭");
+  await shot(page,"tray-closed");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await actions(page),["stop","quit","settings","hide"]);
+  await page.evaluate(()=>window.dispatchEvent(new Event("blur")));
+  assert.ok(await page.locator("#entry").isDisabled());
+  await page.evaluate(()=>{
+    window.info={line:"直连开启，有警告 · 另 2 项",detail:"IPv6 直连已开启，有警告 · 局域网已开启 · 有托管任务",badge:"Codex 启动中",
+      label:"关闭 IPv6 直连",operation:"stop",tone:"warn",auto:false};
+    window.dispatchEvent(new Event("focus"));
+  });
+  await shot(page,"tray-warning");
+  assert.ok(await page.evaluate(()=>panel.scrollWidth<=panel.clientWidth && byId("summary").scrollWidth<=byId("summary").clientWidth));
+  await page.evaluate(()=>{ window.info=null;window.dispatchEvent(new Event("focus")); });
+  await page.locator("#entry").click();
+  assert.equal((await actions(page)).at(-1),"home");
+});
 test("desktop update checks with a dedicated proxy and defers install until idle",async t=>{
   const page=await desktop(t,{update:idleUpdate},510,555);
   await page.locator("#openUpdate").click();
@@ -933,22 +2669,28 @@ test("expired login restores only this running bridge's draft and explicit logou
   }
   await page.locator("#messages article").first().waitFor();
   await page.locator("#text").fill("未发送的草稿");
+  await selectForNote(page,"article.codex .message p");
+  await page.locator("#noteSelection").tap();
+  await page.locator("#noteText").fill("补一条注释");
   expire=true;await page.locator("#refresh").click();
   await page.locator("#login").waitFor();
   assert.equal(await page.locator("#text").inputValue(),"");
   assert.ok(await page.evaluate(()=>!JSON.stringify([sessionStorage,localStorage]).includes("未发送的草稿")));
   await login();
   assert.equal(await page.locator("#text").inputValue(),"未发送的草稿");
+  assert.equal(await page.locator("#notePicks button span").innerText(),"补一条注释");
   assert.equal(calls.filter(x=>x==="GET /api/auth").length,1);
   expire=true;scope="another-bridge";await page.locator("#refresh").click();
   await login();
   assert.equal(await page.locator("#text").inputValue(),"");
+  assert.equal(await page.locator("#notePicks button").count(),0);
   await page.locator("#text").fill("主动退出后清除");
+  await page.locator("#openDrawer").tap();
+
   await page.locator("#logout").click();
   await page.locator("#login").waitFor();
-  await login("#threads button");
-  await page.locator("#threads button").first().click();
-  await page.locator("#messages article").first().waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),null);
+  await login();
   assert.equal(await page.locator("#text").inputValue(),"");
 });
 
@@ -962,10 +2704,15 @@ test("quota and 404 do not leave a send button active",async t=>{
   for (const status of [429,404]) {
     trouble=status;
     await page.locator("#refresh").click();
-    await page.getByText("同步已暂停").waitFor();
+    if(status===404) {
+      await page.locator('#chat[data-screen="missing"]').waitFor();
+      assert.ok(await page.locator("#compose").isHidden());
+      assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),null);
+    } else await page.getByText("同步已暂停").waitFor();
     assert.ok(await page.locator("#send").isDisabled());
     trouble=null;
-    await page.locator("#refresh").click();
+    if(status===404) await page.evaluate(id=>{location.hash=id;},one);
+    else await page.locator("#refresh").click();
     await page.getByText("本轮已完成").waitFor();
     assert.ok(await page.locator("#send").isEnabled());
   }
@@ -973,24 +2720,41 @@ test("quota and 404 do not leave a send button active",async t=>{
 });
 
 test("accessibility checks on login, list, chat and desktop", {skip:!process.env.ROAMDECK_AXE}, async t=>{
-  const violations=[];
+  const violations=[], contrasts=[];
+  let screens=0;
   async function scan(page,view) {
     await page.emulateMedia({reducedMotion:"reduce"});
     await page.evaluate(()=>document.fonts.ready);
     if(!await page.evaluate(()=>!!window.axe))await page.addScriptTag({path:process.env.ROAMDECK_AXE});
-    const issues=await page.evaluate(async()=>{
+    const {issues,ratios}=await page.evaluate(async()=>{
       const report=await window.axe.run({runOnly:{type:"tag",values:["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"]}});
-      return report.violations.map(v=>[v.id,v.nodes.slice(0,6).map(n=>[n.target,n.failureSummary])]);
+      const ratios=report.passes.find(p=>p.id==="color-contrast")?.nodes.flatMap(n=>
+        n.any.map(check=>check.data?.contrastRatio).filter(Number.isFinite)) || [];
+      return {ratios,issues:report.violations.map(v=>[v.id,v.nodes.slice(0,6).map(n=>[n.target,n.failureSummary])])};
     });
+    screens++;
+    if (["empty","dark-empty","chat","dark-chat","picker","drawer","drawer-filters"].includes(view)) {
+      assert.ok(ratios.length,view+" has no contrast samples");
+      contrasts.push(...ratios);
+    }
     if(issues.length)violations.push({view,issues});
   }
   const auth=await mobile(t,{api:p=>p==="/api/auth"?{status:401,json:{}}:undefined});
   await auth.page.locator("#login").waitFor();
   await scan(auth.page,"login");
-  const {page}=await mobile(t,{width:360,height:720});
+  const {page}=await mobile(t,{init:showLiveOption,width:360,height:720,api:p=>{
+    if(p.endsWith(one)||p.endsWith(two)) return {json:{...head(),model:"demo",canStartLive:true}};
+    if(p==="/api/models") return {json:{models:[{id:"demo",name:"Demo",efforts:["medium","high"],default:"medium",tiers:[]}]}};
+  }});
+  const empty=await mobile(t,{width:390,height:844,api:p=>p==="/api/threads" ? {json:{threads:[]}} : undefined});
+  await empty.page.locator("#welcomeNew").waitFor();
+  await scan(empty.page,"empty");
+  await empty.page.emulateMedia({colorScheme:"dark"});
+  await scan(empty.page,"dark-empty");
+  await showSidebar(page);
   await page.locator("#threads button").first().waitFor();
   await scan(page,"picker");
-  await page.locator(".thread-menu").first().tap();
+  await page.locator(".thread").first().dispatchEvent("contextmenu");
   await scan(page,"thread menu");
   await page.locator("#renameChat").tap();
   await scan(page,"rename");
@@ -998,6 +2762,23 @@ test("accessibility checks on login, list, chat and desktop", {skip:!process.env
   await page.locator("#threads button").first().click();
   await page.locator("#messages article").first().waitFor();
   await scan(page,"chat");
+  await page.locator("#modelButton").tap();
+  await page.locator("#modelLive").check();
+  await scan(page,"start-method");
+  await page.locator("#modelReset").tap();
+  await page.locator("#tuneModel").tap();
+  await page.locator("#modelFields").waitFor();
+  await page.locator("#effortChoice input[value=high]").check();
+  await scan(page,"start-model");
+  await page.locator("#tuneModel").tap();
+  await page.locator("#openIndex").tap();
+  await scan(page,"rounds");
+  await page.locator("#findClose").tap();
+  await page.locator("#addContent").tap();
+  await scan(page,"add content");
+  await page.locator("#editLong").tap();
+  await scan(page,"expanded text");
+  await page.locator("#editDone").tap();
   await page.emulateMedia({colorScheme:"dark"});
   await scan(page,"dark-chat");
   await page.locator("#chatMenu").tap();
@@ -1008,26 +2789,306 @@ test("accessibility checks on login, list, chat and desktop", {skip:!process.env
   await qa.page.locator("#actionCards button").tap();
   await scan(qa.page,"questions");
   const extra=await mobile(t,{thread:one,width:320,height:640,api(path){
-    if (path==="/api/auth") return {json:{csrf:"check",approval:false,readOnly:false,quota:true,pairedUntil:1893499200}};
+    if (path==="/api/skills") return {json:{skills:skillRows}};
+    if (path==="/api/auth") return {json:{csrf:"check",approval:false,readOnly:false,quota:true,updates:true,pairedUntil:1893499200}};
     if (path==="/api/quota") return {json:{windows:[{name:"Codex",minutes:300,remaining:6,resetsAt:1893481200}],checkedAt:1893463200}};
+    if (path==="/api/threads") return {json:{threads:[{...rows[0],project:"walk"},{...rows[1],attention:"question"}],next:null,
+      sidebar:{projects:[{id:"walk",name:"旅程"}],sections:[{id:"threads",items:["p:walk"]}]}}};
     if (path.endsWith(one)) {
       const data=head();data.turns[0].status="inProgress";
       return {json:{...data,model:"demo",canSteer:true,queued:true,
         queueItems:[{id:"one",text:"我的排队消息",editable:true,client:"c",revision:"0".repeat(64)}]}};
     }
   }});
+  await extra.page.locator("#addContent").tap();
+  await extra.page.locator("#chatSkill").tap();
+  await extra.page.locator(".skill-row").first().tap();
+  await scan(extra.page,"skill-picker");
+  await extra.page.locator("#skillApply").tap();
+  await scan(extra.page,"skill-queued");
+  await extra.page.locator("#text").fill("$");
+  await extra.page.locator("#suggestRows button").first().waitFor();
+  await scan(extra.page,"dollar-picker");
+  await extra.page.locator("#suggestClose").tap();
+  await extra.page.locator("#text").fill("");
+  await extra.page.locator("#chatSkills button").tap();
+  await selectForNote(extra.page,"article.codex .message p");
+  await extra.page.locator("#noteSelection").tap();
+  await extra.page.locator("#noteText").fill("请展开。");
+  await scan(extra.page,"response-annotation");
+  await extra.page.locator("#noteRemove").tap();
+  await extra.page.locator("#queueToggle").tap();
   await extra.page.locator(".queue-preview").waitFor();
+  await checkTouchTargets(extra.page.locator("#queueRows button:visible"));
   await scan(extra.page,"queue");
+  await extra.page.locator("#openDrawer").tap();
+  await extra.page.locator("#drawer [aria-current] .project-tag").waitFor();
+  await extra.page.locator("#drawer .attention").waitFor();
+  await scan(extra.page,"drawer");
+  await extra.page.locator("#filterThreads").tap();
+  await scan(extra.page,"drawer-filters");
+  await extra.page.locator("#filterThreads").tap();
+  await extra.page.locator("#drawerManage").tap();
+  await scan(extra.page,"drawer-sort");
+  await extra.page.keyboard.press("Escape");
+  await extra.page.locator("#sortMenu").waitFor({state:"hidden"});
+  await extra.page.locator("#watchSettings").tap();
+  await extra.page.locator("#appearance summary").tap();
+  await scan(extra.page,"appearance");
+  await extra.page.locator("#watchClose").tap();
   await extra.page.locator("#quotaButton").click();
   await scan(extra.page,"quota");
+  const overview=await mobile(t,{thread:"quota",width:360,api(path){
+    if (path==="/api/auth") return {json:quotaSession()};
+    if (path==="/api/quota/overview") return {json:quotaSample()};
+  }});
+  await overview.page.locator("#quotaPlot svg").waitFor();
+  await scan(overview.page,"quota-overview");
+  await overview.page.emulateMedia({colorScheme:"dark"});
+  await scan(overview.page,"quota-overview-dark");
   await extra.page.locator("#quotaClose").click();
+  await extra.page.locator("#drawerClose").tap();
   await extra.page.locator(".queue-preview").click();
   await scan(extra.page,"queue-editor");
-  const desk=await desktop(t);
+  const desk=await desktop(t,{startup:{...startupDefaults,autoStart:true,restoreDirect:true,armed:true}});
   await scan(desk,"desktop");
   await desk.locator("#openSettings").click();
   await scan(desk,"desktop-settings");
   assert.equal(violations.length,0,JSON.stringify(violations));
+  console.log("axe",screens,"views",violations.length,"violations",contrasts.length,"contrast samples, minimum",Math.min(...contrasts));
+  assert.ok(Math.min(...contrasts)>=4.5);
+});
+
+const quotaSession = () => ({csrf:"phone",scope:"local",approval:true,approvalLogin:true,updates:true,
+  quota:true,quotaOverview:true,readOnly:false,pairedUntil:Math.floor(Date.now()/1000)+3600});
+
+function quotaSample() {
+  const now=Math.floor(Date.now()/1000), hour=3600, week=now+48*hour;
+  const windows=[{name:"Codex",minutes:300,remaining:68,resetsAt:now+2*hour},
+    {name:"Codex",minutes:10080,remaining:22,resetsAt:week},{name:"Demo",minutes:1440,remaining:3,resetsAt:null}];
+  const trends=[
+    {actual:[[now-3*hour,100],[now-hour,75],[now,68]],breaks:[],
+      forecast:[[now,68],[now+hour,57],[now+2*hour,50]],remainingAtReset:50,exhaustsAt:null,reason:null},
+    {actual:[[-120,100],[-104,97],[-85,82],[-76,78],[-62,62],[-45,51],[-39,45],[-25,37],[-12,34],[-4,26],[0,22]]
+      .map(([h,left])=>[now+h*hour,left]),breaks:[3],
+      forecast:[[now,22],[now+16*hour,14],[now+29*hour,0],[week,0]],remainingAtReset:0,exhaustsAt:now+29*hour,reason:null},
+    {actual:[],breaks:[],forecast:[],remainingAtReset:null,exhaustsAt:null,reason:"missing"}];
+  return {source:"desktop",restricted:false,checkedAt:now,windows,trends};
+}
+
+test("quota bookmark fetches only auth and overview, including reconnect, visibility and login",async t=>{
+  let authorized=false;
+  const {page,calls}=await mobile(t,{thread:"quota",api(path){
+    if (path==="/api/login") { authorized=true; return {json:quotaSession()}; }
+    if (path==="/api/logout") { authorized=false; return {json:{}}; }
+    if (!authorized) return {status:401,json:{error:"请登录"}};
+    if (path==="/api/auth") return {json:quotaSession()};
+    if (path==="/api/quota/overview") return {json:quotaSample()};
+  }});
+  async function login(){
+    await page.locator("#username").fill("smoke");
+    await page.locator("#password").fill("local-test");
+    await page.locator("#signIn").click();
+    await page.locator("#quotaPlot svg").waitFor();
+  }
+  await login();
+  assert.deepEqual(calls,["GET /api/auth","POST /api/login","GET /api/quota/overview"]);
+  assert.match(await page.locator("#quotaPair").innerText(),/到期/);
+  await page.evaluate(()=>{
+    Object.defineProperty(document,"hidden",{configurable:true,value:true});
+    document.dispatchEvent(new Event("visibilitychange"));
+    dispatchEvent(new Event("online"));
+  });
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  assert.equal(calls.length,3);
+  await page.evaluate(()=>{
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.locator("#quotaPlot svg").waitFor();
+  await page.evaluate(()=>dispatchEvent(new Event("offline")));
+  await page.locator("#quotaPlot svg").waitFor({state:"detached"});
+  await page.evaluate(()=>dispatchEvent(new Event("online")));
+  await page.locator("#quotaPlot svg").waitFor();
+  assert.deepEqual(calls.slice(3),["GET /api/quota/overview","GET /api/quota/overview"]);
+  await page.locator("#quotaLogout").click();
+  await page.locator("#login").waitFor();
+  assert.match(page.url(),/#quota$/);
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  await login();
+  assert.deepEqual(calls.slice(5),["POST /api/logout","POST /api/login","GET /api/quota/overview"]);
+  assert.ok(await page.evaluate(()=>![...Object.keys(localStorage),...Object.keys(sessionStorage)]
+    .some(key=>/quota|trend|checkedAt/i.test(key))));
+});
+
+test("quota dialog to overview and back restores the same transcript, draft and scroll",async t=>{
+  const sample=quotaSample();
+  const {page,calls}=await mobile(t,{thread:one,width:360,api(path){
+    if(path==="/api/auth") return {json:{...quotaSession(),approval:false}};
+    if(path==="/api/quota") return {json:{...sample,trends:undefined}};
+    if(path==="/api/quota/overview") return {json:sample};
+    if(path.endsWith(one)) return {json:head("这是需要保留滚动位置的会话内容。".repeat(200))};
+  }});
+  await page.waitForFunction(()=>document.querySelector("#quotaButton").textContent==="剩余 22%");
+  assert.equal(calls.some(s=>s.endsWith("/overview")),false);
+  await page.locator("#text").fill("先别发，还没有写完");
+  await page.locator("#messages .msg, #messages > *").first().waitFor();
+  const top=await page.locator("#history").evaluate(el=>{el.scrollTop=167;return el.scrollTop;});
+  assert.ok(top>0);
+  await page.locator("#openDrawer").tap();
+  await page.locator("#quotaButton").tap();
+  assert.match(await page.locator("#quotaState").innerText(),/Codex 额度台.*采样于/);
+  await page.locator("#quotaOpen").tap();
+  await page.locator("#quotaPlot svg").waitFor();
+  assert.equal(await page.locator("#quotaPercent").innerText(),"22%");
+  assert.match(await page.locator("#predictionLabel").innerText(),/预计用尽/);
+  assert.equal((await page.locator("#quotaPlot .actual").getAttribute("d")).split("M").length,3);
+  await page.locator("#quotaPeriods button").first().tap();
+  assert.equal(await page.locator("#predictionValue").innerText(),"50%");
+  assert.equal(await page.locator("#quotaPercent").innerText(),"68%");
+  await page.locator("#quotaPeriods button").last().tap();
+  assert.equal(await page.locator("#quotaLeft").innerText(),"未提供重置时间");
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  assert.equal(calls.filter(s=>s.endsWith("/overview")).length,1);
+  await page.locator("#quotaBack").tap();
+  await page.locator("#chat").waitFor();
+  await page.locator("#openDrawer").tap();
+  await page.getByText("剩余 22%",{exact:true}).waitFor();
+  await page.locator("#drawerClose").tap();
+  assert.equal(await page.locator("#text").inputValue(),"先别发，还没有写完");
+  assert.equal(await page.locator("#history").evaluate(el=>el.scrollTop),top);
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  assert.ok(calls.every(s=>s.startsWith("GET ")));
+});
+
+test("quota states clear stale lines on native fallback, outage, recovery and loss of access",async t=>{
+  let mode="desktop";
+  const {page,calls}=await mobile(t,{thread:"quota",api(path){
+    if (path==="/api/auth") return {json:quotaSession()};
+    if (mode==="revoked") return {status:401,json:{error:"expired"}};
+    if (mode==="error") return {status:503,json:{error:"error"}};
+    const data=quotaSample();
+    if (mode==="native") return {json:{...data,source:"native",trends:undefined,
+      windows:[{...data.windows[1],remaining:19}]}};
+    if (mode==="restricted") return {json:{...data,restricted:true,
+      trends:data.trends.map(t=>({...t,reason:"restricted",forecast:[],remainingAtReset:null,exhaustsAt:null}))}};
+    return {json:data};
+  }});
+  const refresh=async next=>{
+    mode=next;
+    await page.locator("#overviewRefresh").tap();
+    await page.locator("#overviewRefresh:enabled").waitFor({state:"attached"});
+  };
+  await page.locator("#quotaPlot .forecast").waitFor();
+  await refresh("native");
+  assert.match(await page.locator("#overviewState").innerText(),/漫游终端查询/);
+  assert.equal(await page.locator("#quotaPercent").innerText(),"19%");
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  assert.ok(await page.locator("#quotaPeriods").isHidden());
+  await refresh("error");
+  assert.match(await page.locator("#overviewState").innerText(),/额度暂时不可用/);
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  await refresh("restricted");
+  await page.locator("#quotaRestriction").waitFor();
+  assert.equal(await page.locator("#quotaPlot .forecast").count(),0);
+  await refresh("desktop");
+  await page.locator("#quotaPlot .forecast").waitFor();
+  await refresh("revoked");
+  await page.locator("#login").waitFor();
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  assert.equal(await page.locator("#quotaPair").textContent(),"");
+  assert.deepEqual(calls.slice(2),Array(5).fill("GET /api/quota/overview?refresh=1"));
+});
+
+test("quota bookmark denies a read-only device and ignores a late response after leaving",async t=>{
+  const ro=await mobile(t,{thread:"quota",api(path){
+    if (path==="/api/auth") return {json:{...quotaSession(),readOnly:true}};
+  }});
+  await ro.page.getByText("此设备无权查看额度。").waitFor();
+  assert.deepEqual(ro.calls,["GET /api/auth"]);
+  assert.equal(await ro.page.locator("#overviewRefresh").isVisible(),false);
+  for (const action of ["quotaBack","logout"]) {
+    let release;
+    const pending=new Promise(done=>{release=done;});
+    const {page}=await mobile(t,{thread:"quota",api:async path=>{
+      if (path==="/api/auth") return {json:quotaSession()};
+      if (path==="/api/quota/overview") { await pending; return {json:quotaSample()}; }
+      if (path==="/api/quota") return {status:503,json:{error:"unavailable"}};
+      if (path==="/api/logout") return {json:{}};
+    }});
+    await page.locator("#overviewRefresh:disabled").waitFor();
+    await page.locator(action==="logout"?"#quotaLogout":"#quotaBack").tap();
+    await page.locator(action==="logout"?"#login":"#chat").waitFor();
+    if(action==="quotaBack") {
+      await page.locator("#messages article").first().waitFor();
+      assert.equal(await page.locator("#picker").isVisible(),false);
+    }
+    const completed=page.waitForResponse(r=>r.url().endsWith("/quota/overview"));
+    release();
+    await (await completed).finished();
+    await page.evaluate(()=>new Promise(requestAnimationFrame));
+    assert.equal(await page.locator("#quotaPercent").textContent(),"");
+    assert.equal(await page.locator("#quotaRows section,#quotaPlot svg").count(),0);
+    assert.equal(await page.locator("#quotaButton").textContent(),"额度");
+  }
+});
+
+test("quota layouts fit at 320, 360, 390, 412 and desktop widths in light and dark themes",async t=>{
+  const {page,calls}=await mobile(t,{thread:"quota",api(path){
+    if (path==="/api/auth") return {json:quotaSession()};
+    if (path==="/api/quota/overview") return {json:quotaSample()};
+  }});
+  await page.locator("#quotaPlot svg").waitFor();
+  for (const width of [320,360,390,412,1024]) for (const colorScheme of ["light","dark"]) {
+    await page.emulateMedia({colorScheme});
+    await page.setViewportSize({width,height:width===320 ? 568 : 844});
+    await page.evaluate(()=>document.fonts.ready);
+    const clipped=await page.evaluate(()=>["html","body","#quotaPage","#quotaPeriods","#quotaBalance","#quotaTrend"]
+      .filter(s=>{const el=document.querySelector(s);return el.scrollWidth>el.clientWidth+1;}));
+    assert.deepEqual(clipped,[],width+" "+colorScheme);
+    await shot(page,"quota-"+width+"-"+colorScheme);
+  }
+  assert.deepEqual(calls,["GET /api/auth","GET /api/quota/overview"]);
+});
+
+test("quota foreground timer, reset boundary and pairing expiry never poll chats",async t=>{
+  let sample=0;
+  const {page,calls}=await mobile(t,{thread:"quota",init:()=>{
+    const set=window.setTimeout.bind(window);
+    window.setTimeout=(callback,ms,...rest)=>{
+      if(ms===300000) window.pollQuota=callback;
+      if(callback.name==="checkPairExpiry") window.expireDevice=callback;
+      return set(callback,ms,...rest);
+    };
+  },api(path){
+    if (path==="/api/auth") return {json:quotaSession()};
+    if (path==="/api/quota/overview") {
+      const data=quotaSample();
+      if (++sample===2) data.windows[0].resetsAt=data.checkedAt;
+      return {json:data};
+    }
+  }});
+  await page.locator("#quotaPlot svg").waitFor();
+  await page.evaluate(()=>window.pollQuota());
+  await page.getByText("额度暂时不可用，请稍后刷新。").waitFor();
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  await page.evaluate(()=>window.pollQuota());
+  await page.locator("#quotaPlot svg").waitFor();
+  await page.evaluate(()=>{
+    Object.defineProperty(document,"hidden",{value:true,configurable:true});
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.pollQuota();
+  });
+  assert.equal(calls.length,4);
+  await page.evaluate(()=>{
+    delete document.hidden;
+    Date.now=()=>new Date().getTime()+3700000;
+    window.expireDevice();
+  });
+  await page.locator("#login").waitFor();
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  assert.deepEqual(calls,["GET /api/auth",...Array(3).fill("GET /api/quota/overview")]);
 });
 
 test("phone quota shows the tightest Codex window, reset time and temporary pairing",async t=>{
@@ -1042,6 +3103,7 @@ test("phone quota shows the tightest Codex window, reset time and temporary pair
          {name:"Demo",minutes:1440,remaining:0,resetsAt:null}],checkedAt:1893463200}};
     }
   }});
+  await showSidebar(page);
   const button=page.locator("#quotaButton");
   await page.getByText("剩余 8%",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
@@ -1049,19 +3111,22 @@ test("phone quota shows the tightest Codex window, reset time and temporary pair
   await page.locator("#pairInfo").waitFor();
   assert.match(await page.locator("#pairExpiry").innerText(),/到期/);
   assert.match(await page.locator("#quotaRows").innerText(),/5 小时[\s\S]*重置[\s\S]*每周[\s\S]*未提供重置时间/);
-  assert.deepEqual(await page.locator("progress").evaluateAll(ps=>ps.map(p=>p.value)),[78,8,0]);
+  assert.deepEqual(await page.locator("#quotaRows progress").evaluateAll(ps=>ps.map(p=>p.value)),[78,8,0]);
+  assert.equal(await page.locator("#quotaOpen").isVisible(),false);
   await shot(page,"quota-small");
   await page.emulateMedia({colorScheme:"dark"});
   await shot(page,"quota-dark");
   mode="error";
   await page.locator("#quotaRefresh").tap();
-  await page.getByText("刷新失败，显示上次结果").waitFor();
-  assert.equal(await button.innerText(),"额度");
+  await page.getByText("额度暂时不可用，请稍后刷新。").waitFor();
+  assert.equal(await page.locator("#quotaRows section").count(),0);
+  assert.equal(await button.textContent(),"额度");
   mode="empty";
   await page.locator("#quotaRefresh").tap();
-  await page.getByText("使用受限",{exact:true}).waitFor();
+  await page.locator("#quotaWarning",{hasText:"当前常规用量受限"}).waitFor();
   assert.equal(await page.locator("#quotaRows section").count(),0);
   await page.locator("#quotaClose").tap();
+  assert.equal(await button.innerText(),"使用受限");
   assert.equal(calls.filter(path=>path.endsWith("/quota")).length,3);
   assert.ok(calls.every(s=>s.startsWith("GET ")));
 });
@@ -1089,6 +3154,7 @@ test("phone desktop queue edits and moves use the original revision and preserve
     }
   }});
   const edit=page.locator(".queue-preview").first();
+  await page.locator("#queueToggle").tap();
   await edit.waitFor();
   await page.locator("#text").fill("下一项待办");
   assert.ok(await page.locator("#steer").isHidden());
@@ -1096,7 +3162,7 @@ test("phone desktop queue edits and moves use the original revision and preserve
   await shot(page,"desktop-queue");
   await page.locator("#steerHelp").tap();
   await page.locator("#steerDialog").waitFor();
-  await page.locator("#steerClose").tap();
+  await page.locator("#steerHelp").tap();
   await page.locator("#queueToggle").tap();
   assert.ok(await edit.isHidden());
   await page.locator("#queueToggle").tap();
@@ -1115,8 +3181,10 @@ test("phone desktop queue edits and moves use the original revision and preserve
   await edit.tap();
   await page.locator("#queueDelete").tap();
   assert.equal(posts.length,2);
-  page.once("dialog",dialog=>dialog.accept());
+  await page.locator("#queueKeep").tap();
+  assert.equal(posts.length,2);
   await page.locator("#queueDelete").tap();
+  await page.locator("#queueConfirm").tap();
   await page.waitForFunction(()=>document.querySelectorAll(".queue-preview").length===1);
   assert.equal(posts[2].queued,"queue-1");
   assert.equal(await page.locator("#text").inputValue(),"下一项待办");
@@ -1152,7 +3220,7 @@ test("idle desktop send waits for a real start and can retry opening without res
       }
     }
   }});
-  await page.locator("#liveMode").waitFor();
+  await page.locator("#modelButton").waitFor();
   await page.locator("#text").fill("继续检查");
   await page.locator("#send").tap();
   await page.locator("#awaken").waitFor();
@@ -1163,8 +3231,10 @@ test("idle desktop send waits for a real start and can retry opening without res
   assert.equal(await page.locator("#text").inputValue(),"");
   assert.equal("queueOnly" in posts[0][1],false);
   await shot(page,"desktop-waiting");
-  page.once("dialog",dialog=>dialog.accept());
   await page.locator("#awaken").tap();
+  await page.locator("#desktopSwitch").waitFor();
+  assert.equal(posts.length,1);
+  await page.locator("#switchConfirm").tap();
   await page.waitForFunction(()=>document.querySelector("#progress").textContent==="进行中");
   assert.ok(await page.locator("#awaken").isHidden());
   assert.doesNotMatch(await page.locator("#sendState").textContent(),/未能打开/);
@@ -1204,15 +3274,16 @@ test("an active turn keeps both steering and queue available after an idle model
       return {json:{...data,model:"demo",canSteer:active,steerSource:active?"shared":null}};
     }
     if(path==="/api/models")return {json:{models:[
-      {id:"demo",name:"Demo",efforts:["medium"],default:"medium",tiers:[]}
+      {id:"demo",name:"Demo",efforts:["medium","high"],default:"medium",tiers:[]}
     ]}};
     if(path.endsWith("/send")) {
       posts.push(req.postDataJSON());
       return {json:{status:"accepted"}};
     }
   }});
-  await page.locator("#modelButton").tap();
-  await page.locator("#modelApply").tap();
+  await page.locator("#tuneModel").tap();
+  await page.locator("#effortChoice input[value=high]").check();
+  assert.equal(await page.locator("#modelButton").getAttribute("data-live"),"true");
   await page.locator("#text").fill("先检查第一步");
   active=true;
   await page.locator("#refresh").tap();
@@ -1228,7 +3299,8 @@ test("an active turn keeps both steering and queue available after an idle model
 test("live steering is opt-in for one idle send, never turns a stale request into a queue",async t=>{
   const posts=[];
   let state="idle";
-  const {page}=await mobile(t,{thread:one,width:320,height:660,colorScheme:"dark",api(path,req){
+  const {page}=await mobile(t,{init:showLiveOption,thread:one,width:320,height:660,colorScheme:"dark",api(path,req){
+    if(path==="/api/models") return {json:{models:[]}};
     if(path.endsWith(one)) {
       const data=head();
       if (state==="active") Object.assign(data.turns[0],{id:"second",status:"inProgress"});
@@ -1243,15 +3315,19 @@ test("live steering is opt-in for one idle send, never turns a stale request int
       return {json:{status:"accepted"}};
     }
   }});
-  const live=page.locator("#liveMode");
-  await live.waitFor();
-  assert.equal(await live.getAttribute("aria-pressed"),"false");
+  const model=page.locator("#modelButton");
+  await model.waitFor();
+  assert.equal(await model.getAttribute("data-live"),"false");
   await page.locator("#text").fill("先检查这项");
   await shot(page,"live-idle");
-  await live.tap();
+  await model.tap();
+  assert.ok(await page.locator("#modelReset").isHidden());
+  await page.locator("#modelLive").check();
+  assert.equal(posts.length,0);
   await shot(page,"live-confirm");
-  await page.locator("#liveApply").tap();
-  assert.equal(await live.getAttribute("aria-pressed"),"true");
+  await model.tap();
+  assert.equal(await model.getAttribute("data-live"),"true");
+  assert.match(await model.innerText(),/漫游终端/);
   await shot(page,"live-ready");
   await page.locator("#send").tap();
   await page.getByText("这一轮已变化").waitFor();
@@ -1259,8 +3335,10 @@ test("live steering is opt-in for one idle send, never turns a stale request int
   assert.equal(posts.length,1);
   await page.locator("#send").tap();
   await page.locator("#steer").waitFor();
-  assert.ok(await live.isHidden());
+  assert.ok(await model.isDisabled());
+  await page.locator("#chatMenu").tap();
   assert.ok(await page.locator("#interrupt").isVisible());
+  await page.locator("#menuClose").tap();
   assert.equal(posts[1].liveAfter,"turn-1");
   assert.equal("selection" in posts[1],false);
   await page.locator("#text").fill("跳过第二项");
@@ -1270,8 +3348,8 @@ test("live steering is opt-in for one idle send, never turns a stale request int
   assert.equal("liveAfter" in posts[2],false);
   state="finished";
   await page.locator("#refresh").tap();
-  await live.waitFor();
-  assert.equal(await live.getAttribute("aria-pressed"),"false");
+  await page.waitForFunction(()=>!document.querySelector("#modelButton").disabled);
+  assert.equal(await model.getAttribute("data-live"),"false");
   await page.locator("#text").fill("交给桌面");
   await page.locator("#send").tap();
   await page.waitForFunction(()=>!document.querySelector("#text").value);
@@ -1290,6 +3368,7 @@ test("phone-owned turn supports queue, new steering, and confirmed queued steeri
   }});
   await page.locator("#steer").waitFor();
   await shot(page,"steer");
+  await page.locator("#queueToggle").tap();
   await page.locator("#queueRows .guide-action").tap();
   await page.locator("#notice").getByText("已引导当前任务。").waitFor();
   assert.deepEqual(posts[0],{turn:"turn-1",queued:"queued-1",client:"submission",revision:"a".repeat(64)});
@@ -1301,6 +3380,335 @@ test("phone-owned turn supports queue, new steering, and confirmed queued steeri
   await page.locator("#send").tap();
   await page.waitForFunction(()=>!document.querySelector("#text").value);
   assert.equal("steer" in posts[2],false);
+});
+
+for (const width of [320,390]) test("routine controls stay in the page and return to the same drawer search at "+width+"px",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width,height:width===320?568:812,colorScheme:width===320?"dark":"light",
+    api(path) {
+      if (path.endsWith(one)) return {json:{...head(),model:"Model A",canStartLive:true}};
+      if (path.endsWith("/new")) return {json:{projects:[]}};
+    }});
+  const fit=async (id,drawer=false)=>{
+    const el=page.locator("#"+id);
+    await el.waitFor();
+    assert.deepEqual(await page.locator("dialog[open]").evaluateAll(nodes=>nodes.map(n=>n.id)),drawer?["drawer"]:[]);
+    assert.ok(await el.evaluate(e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1),id);
+  };
+  const back=()=>page.keyboard.press("Escape");
+  await page.locator("#text").fill("留在这条会话");
+  await page.locator("#modelButton").tap();
+  await fit("modelDialog");
+  await page.locator("#addContent").tap();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  await fit("addDialog");
+  await page.locator("#editLong").tap();
+  await fit("editDialog");
+  await back();
+  await page.locator("#chatMenu").tap();
+  await fit("threadMenu");
+  await shot(page,"thread-actions-"+width);
+  await page.locator("#renameChat").tap();
+  await fit("renameDialog");
+  await page.locator("#renameCancel").tap();
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawerManage").tap();
+  await fit("sortMenu",true);
+  await page.locator("#drawerManage").tap();
+  await page.locator("#search").fill("旅行");
+  await page.locator("#watchSettings").tap();
+  await fit("watchDialog");
+  await back();
+  await page.locator("#drawer").waitFor();
+  assert.equal(await page.locator("#search").inputValue(),"旅行");
+  await page.locator("#newChat").tap();
+  await fit("createDialog");
+  await page.locator("#createText").fill("下个月去苏州");
+  await page.locator("#createModel").tap();
+  await fit("modelDialog");
+  await back();
+  await fit("createDialog");
+  assert.equal(await page.locator("#createText").inputValue(),"下个月去苏州");
+  await back();
+  await page.locator("#drawer").waitFor();
+  assert.equal(await page.locator("#search").inputValue(),"旅行");
+  await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  assert.equal(await page.locator("#text").inputValue(),"留在这条会话");
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("closing a photo goes back to the same new draft, then to the original chat",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:602,api(path){
+    if (path.endsWith("/new")) return {json:{projects:[]}};
+  }});
+  await page.locator("#text").fill("老会话的草稿");
+  await page.locator("#navNew").tap();
+  await page.locator("#createText").fill("新会话的草稿");
+  await page.locator("#firstFiles").setInputFiles({name:"icon.png",mimeType:"image/png",buffer:readFileSync(join(home,"web/icon.png"))});
+  const photo=page.getByRole("button",{name:"预览 icon.png"});
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  await photo.tap();
+  await page.locator("#previewImage").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#viewer").waitFor({state:"hidden"});
+  assert.ok(await photo.isVisible());
+  assert.equal(await page.locator("#createText").inputValue(),"新会话的草稿");
+  await page.keyboard.press("Escape");
+  assert.ok(await page.locator("#text").isVisible());
+  assert.equal(await page.locator("#text").inputValue(),"老会话的草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("changing the start method while models load does not replace the latest selection",async t=>{
+  let finish;
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const {page,calls}=await mobile(t,{init:showLiveOption,thread:one,width:320,height:560,colorScheme:"dark",api(path){
+    if (path.endsWith(one)) return {json:{...head(),canStartLive:true,model:"model-1"}};
+    if (path==="/api/models") return pending;
+  }});
+  await page.locator("#text").fill("暂时不发");
+  await page.locator("#modelButton").tap();
+  await page.locator("#modelNote",{hasText:"正在读取"}).waitFor();
+  assert.ok(await page.locator("#send").isEnabled());
+  await page.locator("#modelLive").check();
+  assert.ok(await page.locator("#send").isEnabled());
+  finish({json:{models:[{id:"model-1",name:"Model One",efforts:["low"],default:"low",tiers:[]}]}});
+  await page.locator("#modelChoice input").first().waitFor({state:"attached"});
+  assert.ok(await page.locator("#modelLive").isChecked());
+  assert.equal(await page.locator("#modelButton").getAttribute("data-live"),"true");
+  assert.ok(await page.locator("#modelChoice input").isChecked());
+  await page.keyboard.press("Escape");
+  await page.locator("#modelButton").tap();
+  assert.ok(await page.locator("#modelLive").isChecked());
+  await page.locator("#modelButton").tap();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  assert.equal(await page.locator("#text").inputValue(),"暂时不发");
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("opposite command decisions require fresh confirmation, even after closing the page",async t=>{
+  const data=waitingPage("native");
+  data.actions=[{kind:"command",turn:"turn-1",fingerprint:"e".repeat(64),command:"echo example",cwd:"C:/sample",deny:"cancel"}];
+  const posts=[];
+  const {page}=await mobile(t,{thread:one,width:320,height:546,api(path,req){
+    if (path.endsWith(one)) return {json:data};
+    if (path.endsWith("/respond")) { posts.push(req.postDataJSON()); data.actions=[]; return {json:{status:"submitted"}}; }
+  }});
+  const open=page.locator("#actionCards button"), allow=page.locator('[data-mode="accept"]'), reject=page.locator('[data-mode="cancel"]');
+  await open.tap();
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  await allow.tap(); await reject.tap();
+  assert.equal(await allow.innerText(),"允许一次");
+  assert.equal(await reject.innerText(),"确认拒绝并中断");
+  await page.keyboard.press("Escape");
+  await open.tap();
+  assert.equal(await reject.innerText(),"拒绝并中断本轮");
+  await reject.tap(); await allow.tap(); await reject.tap();
+  assert.deepEqual(posts,[]);
+  await reject.tap();
+  await page.locator("#actionDialog").waitFor({state:"hidden"});
+  assert.deepEqual(posts.map(x=>[x.mode,x.values]),[["command","cancel"]]);
+});
+
+for (const first of [false,true]) test("direct model list opens without changing an ordinary "+(first?"new":"existing")+" send",async t=>{
+  const sent=[];
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:800,api(path,req){
+    if (path.endsWith(one)) return {json:{...head(),model:"desk",effort:"high",canStartLive:true}};
+    if (path==="/api/models") return {json:{models:[
+      {id:"a",name:"Model A",efforts:["low","max"],default:"low",tiers:[]},
+      {id:"desk",name:"Desktop model",isDefault:true,efforts:["low","high"],default:"low",tiers:[]}
+    ]}};
+    if (req.method()==="POST") {
+      sent.push(req.postDataJSON());
+      return {status:409,json:{notSent:true,error:"保留当前草稿"}};
+    }
+    if (path.endsWith("/new")) return {json:{projects:[]}};
+  }});
+  if (first) await page.locator("#navNew").tap();
+  const text=page.locator(first?"#createText":"#text"),button=page.locator(first?"#createModel":"#modelButton");
+  await text.fill("先看看模型，不修改");
+  assert.ok(!calls.includes("GET /api/models"));
+  await button.tap();
+  const selected=page.locator("#modelChoice input:checked");
+  assert.equal(await selected.inputValue(),"desk");
+  assert.equal(await page.locator("#effortChoice input:checked").inputValue(),first?"low":"high");
+  assert.equal(await page.locator("#modelRoutes,#modelCustom,dialog[open]").count(),0);
+  assert.ok(await page.locator("#modelReset").isHidden());
+  assert.ok(await page.locator("#liveOption").isHidden());
+  assert.equal(await page.locator("#modelChoice label").count(),2);
+  await checkTouchTargets(page.locator("#modelChoice label"));
+  assert.deepEqual(sent,[]);
+  await page.locator("#modelChoice label").nth(1).tap();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  assert.ok(await text.evaluate(el=>el===document.activeElement));
+  await button.tap();
+  await selected.press("Enter");
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  assert.deepEqual(sent,[]);
+  await page.locator(first?"#createSubmit":"#send").tap();
+  await page.getByText("保留当前草稿",{exact:true}).waitFor();
+  assert.equal(sent.length,1);
+  for (const key of ["selection","liveAfter","live"]) assert.ok(!(key in sent[0]),key);
+  assert.equal(await text.inputValue(),"先看看模型，不修改");
+});
+
+test("direct model list keeps live launch optional across reload and shows it only when available",async t=>{
+  let available=true;
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:568,api(path){
+    if (path.endsWith(one)) return {json:{...head(),model:"desk",canStartLive:available}};
+    if (path==="/api/models") return {json:{models:[{id:"desk",name:"Desk",efforts:["low","max"],tiers:[]}]}};
+    if (path.endsWith("/new")) return {json:{projects:[]}};
+  }});
+  const trigger=page.locator("#modelButton"),option=page.locator("#liveOption");
+  const setting=async enabled=>{
+    await page.locator("#openDrawer").tap();
+    await page.locator("#watchSettings").tap();
+    const box=page.getByRole("switch",{name:"显示「漫游终端启动」",exact:true});
+    assert.equal(await box.isChecked(),!enabled);
+    await box.setChecked(enabled);
+    assert.ok(await page.locator("#watchSaver").isChecked());
+    await page.locator("#watchClose").tap();
+    await page.locator("#drawerClose").tap();
+  };
+  await trigger.tap();
+  assert.ok(await option.isHidden());
+  await trigger.tap();
+  await setting(true);
+  await page.reload();
+  await trigger.tap();
+  await option.waitFor();
+  assert.ok(!await page.locator("#modelLive").isChecked());
+  assert.equal(await trigger.getAttribute("data-live"),"false");
+  await page.locator("#modelLive").check();
+  await page.locator("#tuneModel").tap();
+  await page.locator("#effortChoice input[value=max]").check();
+  assert.ok(await option.isHidden());
+  assert.ok(!await page.locator("#modelLive").isChecked());
+  await page.locator("#modelReset").tap();
+  assert.equal(await trigger.getAttribute("data-live"),"false");
+  await page.locator("#tuneModel").tap();
+  available=false;
+  await page.locator("#refresh").tap();
+  await page.waitForFunction(()=>!document.querySelector("#refresh").disabled && document.querySelector("#text").placeholder==="输入后续消息…");
+  await trigger.tap();
+  assert.ok(await option.isHidden());
+  await trigger.tap();
+  await page.locator("#navNew").tap();
+  await page.locator("#createModel").tap();
+  await option.waitFor();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await setting(false);
+  available=true;
+  await page.reload();
+  await trigger.tap();
+  assert.ok(await option.isHidden());
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("direct model list retries in place, keeps the toolbar in place and restores the current desktop choice",async t=>{
+  let attempt=0;
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:568,colorScheme:"dark",api(path){
+    if (path.endsWith(one)) return {json:{...head(),model:"model-7",effort:"high",canStartLive:true}};
+    if (path==="/api/models") {
+      if (!attempt++) return {status:503,json:{error:"模型暂时不可用"}};
+      return {json:{models:Array.from({length:12},(_,i)=>({id:"model-"+i,name:"Model "+i,
+        efforts:["low","high"],default:"low",tiers:[{id:"priority",name:"Fast"}]}))}};
+    }
+  }});
+  const model=page.locator("#modelButton"),text=page.locator("#text");
+  await text.fill("等我选好");
+  await model.tap();
+  await page.locator("#modelRetry").tap();
+  const rows=page.locator("#modelChoice label");
+  await rows.nth(7).waitFor();
+  const row=rows.nth(8),before=await model.boundingBox();
+  assert.ok(await rows.nth(7).evaluate(el=>el.getBoundingClientRect().top>=el.parentElement.getBoundingClientRect().top));
+  await row.tap();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  const after=await model.boundingBox();
+  assert.ok(Math.abs(before.y-after.y)<2,JSON.stringify({before,after}));
+  assert.equal(await model.innerText(),"Model 8");
+  assert.equal(await page.locator("#tuneValue").innerText(),"低");
+  await model.tap();
+  await page.locator('#modelChoice [value="model-8"]:checked').waitFor({state:"attached"});
+  assert.equal(await page.locator("#modelDialog").evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
+  await page.locator("#modelReset").tap();
+  assert.equal(await page.locator("#modelChoice input:checked").inputValue(),"model-7");
+  assert.equal(await page.locator("#effortChoice input:checked").inputValue(),"high");
+  await page.keyboard.press("Escape");
+  assert.equal(await model.innerText(),"model-7");
+  assert.equal(await page.locator("#tuneValue").innerText(),"高");
+  await page.setViewportSize({width:667,height:320});
+  await model.tap();
+  await page.locator("#modelChoice input:checked").waitFor({state:"attached"});
+  await page.waitForFunction(()=>document.querySelector("#modelButton").getBoundingClientRect().bottom<=innerHeight+1);
+  await page.keyboard.press("Escape");
+  assert.equal(await text.inputValue(),"等我选好");
+  assert.equal(calls.filter(c=>c==="GET /api/models").length,4);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+for (const first of [false,true]) for (const missing of ["model","effort","tier","list"])
+test("unavailable "+missing+" requires an explicit choice in "+(first?"new":"current")+" chats",async t=>{
+  let changed=false;
+  const {page,calls}=await mobile(t,{thread:one,width:360,api(path){
+    if (path.endsWith(one)) return {json:{...head(),model:"A",canStartLive:true}};
+    if (path.endsWith("/new")) return {json:{projects:[]}};
+    if (path==="/api/models" && missing==="list" && changed) return {json:{models:[]}};
+    if (path==="/api/models") return {json:{models:[
+      {id:changed && missing==="model" ? "B" : "A",name:"当前模型",default:"low",
+        efforts:changed && missing==="effort"?["low"]:["low","max"],
+        tiers:changed && missing==="tier"?[]:[{id:"priority",name:"快速"}]}
+    ]}};
+  }});
+  const trigger=page.locator(first?"#createModel":"#modelButton"),send=page.locator(first?"#createSubmit":"#send");
+  if (first) await page.locator("#navNew").tap();
+  await page.locator(first?"#createText":"#text").fill("我自己决定何时发送");
+  await trigger.tap();
+  if (first) {
+    const only=page.locator("#modelChoice input").first();
+    await only.waitFor({state:"attached"});
+    assert.ok(!await only.isChecked(),"the server did not specify a default");
+    await only.check();
+  }
+  const tune=page.locator(first?"#firstTune":"#tuneModel");
+  await tune.tap();
+  await page.locator("#effortChoice input[value=max]").check();
+  await page.locator("#tierChoice input[value=priority]").check();
+  await tune.tap();
+  changed=true;
+  await trigger.tap();
+  if (missing==="list") await page.locator("#modelNote",{hasText:"暂无可用模型"}).waitFor();
+  else await page.locator("#modelChoice").waitFor();
+  assert.equal(await page.locator("#modelChoice input:checked").count(),0);
+  assert.ok(await send.isDisabled(),"a missing override cannot silently change the route");
+  await page.keyboard.press("Escape");
+  assert.ok(await send.isDisabled());
+  assert.match(await trigger.innerText(),/重新选择/);
+  if (missing==="list") changed=false;
+  await trigger.tap();
+  const replacement=page.locator("#modelChoice input").first();
+  await replacement.waitFor({state:"attached"});
+  assert.equal(await replacement.inputValue(),missing==="model"?"B":"A");
+  assert.ok(await send.isDisabled());
+  await replacement.check();
+  assert.ok(await send.isEnabled());
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("the rotated add button collapses the skill picker in a single tap",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:568,api:path=>path==="/api/skills"?{json:{skills:skillRows}}:undefined});
+  await page.locator("#text").fill("已有草稿");
+  await page.locator("#addContent").tap();
+  await page.locator("#chatSkill").tap();
+  await page.locator(".skill-row").first().tap();
+  await page.locator("#addContent").tap();
+  assert.ok(await page.locator("#chatTools").isHidden());
+  assert.equal(await page.locator("#chatSkills button").count(),1);
+  assert.equal(await page.locator("#text").inputValue(),"已有草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
 });
 
 test("phone model chooser scopes speed and effort to the model and retains drafts on busy rejection",async t=>{
@@ -1317,23 +3725,34 @@ test("phone model chooser scopes speed and effort to the model and retains draft
     }
   }});
   await page.locator("#modelButton").tap();
-  await page.locator("#effortChoice option[value=persistent]").waitFor({state:"attached"});
-  assert.equal(await page.locator("#effortChoice").inputValue(),"persistent");
-  assert.match(await page.locator("#modelRouteHint").innerText(),/即使模型相同/);
-  await page.locator("#modelChoice").selectOption("model-2");
-  assert.match(await page.locator("#modelRouteHint").innerText(),/可在手机引导/);
-  assert.equal(await page.locator("#effortChoice").inputValue(),"high");
-  assert.equal(await page.locator("#tierChoice option[value=priority]").count(),0);
-  await page.locator("#effortChoice").selectOption("max");
-  await page.locator("#tierChoice").selectOption("ultrafast");
+  await page.locator("#effortChoice input[value=persistent]").waitFor({state:"attached"});
+  assert.equal(await page.locator("#effortChoice input:checked").inputValue(),"persistent");
+  assert.ok(await page.locator("#liveOption").isHidden());
+  await page.locator('#modelChoice [value="model-2"]').check();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  await page.locator("#tuneModel").tap();
+  await page.locator("#modelFields").waitFor();
+  assert.match(await page.locator("#modelNote").innerText(),/仅用于下一条/);
+  assert.equal(await page.locator("#effortChoice input:checked").inputValue(),"high");
+  assert.equal(await page.locator("#tierChoice input[value=priority]").count(),0);
+  await page.locator("#effortChoice input[value=max]").check();
+  await page.locator("#tierChoice input[value=ultrafast]").check();
   await shot(page,"model-options");
-  await page.locator("#modelApply").tap();
+  await page.locator("#tuneModel").tap();
   await page.locator("#text").fill("计划");
   await page.locator("#send").tap();
   await page.getByText("当前任务未结束，草稿已保留。").waitFor();
   assert.equal(await page.locator("#text").inputValue(),"计划");
   assert.deepEqual(sends[0].selection,{model:"model-2",effort:"max",tier:"ultrafast"});
-  await page.locator("#modelButton").tap(); await page.locator("#modelReset").tap();
+  await page.locator("#tuneModel").tap();
+  await page.locator('#modelChoice [value="model-2"]:checked').waitFor({state:"attached"});
+  await page.locator("#modelFields").waitFor();
+  await page.keyboard.press("Escape");
+  assert.match(await page.locator("#modelButton").innerText(),/Model Two/);
+  await page.locator("#modelButton").tap();
+  await page.locator('#modelChoice [value="model-2"]:checked').waitFor({state:"attached"});
+  await page.locator("#modelReset").tap();
+  assert.equal(await page.locator("#modelButton").getAttribute("data-live"),"false");
   await page.locator("#send").tap(); await page.getByText("已交给原会话。").waitFor();
   assert.equal("selection" in sends[1],false);
 });
@@ -1358,19 +3777,77 @@ function projectIndex() {
       {id:"chats",name:"未归入项目",items:["t:"+id(4)]}
     ]},next:null};
 }
+test("unassigned chats are reachable from the project list, search and Codex link",async t=>{
+  const index=projectIndex(), target=index.threads[3];
+  const {page,calls}=await mobile(t,{api(path){
+    if(path==="/api/threads")return {json:index};
+    if(path.endsWith(target.id))return {json:{...head(),title:target.title}};
+  }});
+  await showSidebar(page,{projects:true});
+  const row=page.locator('[data-thread="'+target.id+'"]');
+  await row.waitFor();
+  assert.equal(await row.count(),1);
+  await page.locator("#search").fill("天气");
+  await row.tap();
+  await page.locator("#title",{hasText:target.title}).waitFor();
+  await showSidebar(page);
+  await page.locator("#search").fill("codex://threads/"+target.id);
+  await row.tap();
+  await page.locator("#title",{hasText:target.title}).waitFor();
+  assert.equal(calls.filter(s=>s==="GET /api/threads/"+target.id).length,1,"selecting the same chat keeps its transcript");
+  assert.ok(await page.locator("#drawer").isHidden());
+});
+
+test("foreground list discovers work, opens collapsed matches and clears completed turns without a reload",async t=>{
+  const data={threads:[{...rows[0],project:"a"},{...rows[1],project:"b"}],next:null,
+    sidebar:{mode:"project",projects:[{id:"a",name:"项目甲"},{id:"b",name:"项目乙"}],
+      sections:[{id:"threads",name:"项目",items:["p:a","p:b"],collapsed:true}]}};
+  let revision=0;
+  const {page}=await mobile(t,{init:()=>{
+    const timer=window.setTimeout;
+    window.setTimeout=(fn,ms,...args)=>{
+      if (String(fn).includes("list(false,true)")) { window.listPoll={run:fn,ms};return -1; }
+      return timer(fn,ms,...args);
+    };
+  },api(path,req){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false}};
+    if(path!=="/api/threads")return;
+    const tag='"v'+revision+'"';
+    if(req.headers()["if-none-match"]===tag)return {status:304};
+    return {json:data,headers:{ETag:tag}};
+  }});
+  await showSidebar(page,{projects:true,filters:true});
+  await page.waitForFunction(()=>!!window.listPoll);
+  const tick=()=>page.evaluate(async()=>{await window.listPoll.run();return window.listPoll.ms;});
+  assert.ok(await page.evaluate(()=>window.listPoll.ms<=20000));
+  data.threads[1].workState="inProgress";revision++;
+  assert.ok(await tick()<=10000);
+  const filter=page.locator('[data-filter="inProgress"]');
+  await filter.tap();
+  assert.equal(await page.locator(".thread:visible").count(),1);
+  assert.equal(await page.locator(".thread:visible").getAttribute("data-thread"),two);
+  for(let i=0;i<16;i++)assert.ok(await tick()<=10000);
+  data.threads[1].workState="completed";revision++;
+  await tick();
+  assert.ok(await filter.isHidden());
+  assert.equal(await page.locator('[data-filter="completed"]').innerText(),"已完成 1");
+  assert.equal(await page.locator(".group-head").getAttribute("aria-expanded"),"false");
+});
+
 test("project overview filters pending work, remembers scroll and never asks for notification permission on load",async t=>{
   const index = projectIndex();
   index.threads[1].attention="desktop";
   index.threads[2].workState="failed";
   index.threads[3].workState="completed";
   index.threads[5].attention="command";
-  const {page}=await mobile(t,{width:320,height:610,init:()=>{
+  const {page}=await mobile(t,{last:one,width:320,height:610,init:()=>{
     window.permissionAttempts=0;
     window.Notification={requestPermission:async()=>{window.permissionAttempts++;return "denied";}};
   },api(path){
     if(path==="/api/auth")return {json:{updates:true,readOnly:false}};
     if(path==="/api/threads")return {json:index};
   }});
+  await showSidebar(page,{projects:true,filters:true});
   await page.locator('[data-filter="attention"]').tap();
   assert.equal(await page.locator(".thread:visible").count(),2);
   assert.equal(await page.evaluate(()=>window.permissionAttempts),0);
@@ -1411,6 +3888,7 @@ test("mobile safely reuses a list and chat delta and refetches a mismatched base
       return {json:head("完整恢复")};
     }
   }});
+  await showSidebar(page);
   await page.locator(".thread").first().waitFor();
   await page.evaluate(()=>window.dispatchEvent(new Event("online")));
   await page.getByText("需电脑处理",{exact:true}).waitFor();
@@ -1426,12 +3904,13 @@ test("mobile safely reuses a list and chat delta and refetches a mismatched base
 
 test("new project thread uses the server reference, checks lost reply and never replays",async t=>{
   const index=projectIndex(), posts=[];
-  const {page}=await mobile(t,{width:320,api(path,req,url){
+  const {page}=await mobile(t,{last:one,width:320,api(path,req,url){
     if(path==="/api/threads")return {json:index};
     if(path.endsWith("/new")&&req.method()==="POST"){posts.push(req.postDataJSON());return "abort";}
     if(path.endsWith("/new")&&url.searchParams.get("id")===posts[0]?.id)return {json:{status:"accepted",thread:two}};
     if(path.endsWith("/new"))return {json:{projects:[{project:"trail",name:"旅行计划",projectKey:"0".repeat(64)}]}};
   }});
+  await showSidebar(page,{projects:true});
   await page.locator(".new-chat").first().tap();
   await page.locator("#createText").fill("帮我列一个行程");
   await page.waitForFunction(()=>document.querySelector("#createProject").value==="0".repeat(64));
@@ -1439,7 +3918,7 @@ test("new project thread uses the server reference, checks lost reply and never 
   await page.locator("#createSubmit").tap();
   await page.getByRole("button",{name:"核对上次提交"}).waitFor();
   await page.reload();
-  await page.locator("#newChat").tap();
+  await page.locator("#navNew").tap();
   await page.getByRole("button",{name:"核对上次提交"}).tap();
   await page.locator("#createDialog").waitFor({state:"hidden"});
   await page.waitForURL("**/#"+two);
@@ -1452,18 +3931,19 @@ test("new project thread uses the server reference, checks lost reply and never 
 test("new chat from recent, search and project with two roots opens the created conversation once",async t=>{
   const index=projectIndex(), posts=[];
   const entries=["手机版","桌面版"].map((folder,i)=>({name:"旅行计划",project:"trail",folder,projectKey:String(i+1).repeat(64)}));
-  const {page}=await mobile(t,{width:360,height:720,api(path,req){
+  const {page}=await mobile(t,{last:one,width:360,height:720,api(path,req){
     if(path==="/api/threads")return {json:index};
     if(path.endsWith("/new")&&req.method()==="GET")return {json:{projects:entries}};
     if(path.endsWith("/new")){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
   }});
+  await showSidebar(page,{projects:true});
   await page.locator(".new-chat").first().tap();
   await page.waitForFunction(()=>document.querySelector("#createProject").options.length===4);
   await page.locator("#createText").fill("规划第二天的路线");
   assert.ok(await page.locator("#createSubmit").isDisabled());
   await page.locator("#createProject").selectOption(entries[1].projectKey);
   await page.locator("#createClose").tap();
-  await page.locator("#byRecent").tap();
+  await page.locator("#drawerRecent").tap();
   await page.locator("#search").fill("计划");
   await shot(page,"new-chat");
   await page.locator("#newChat").tap();
@@ -1480,7 +3960,7 @@ test("new chat from recent, search and project with two roots opens the created 
 
 test("new chat keeps model, effort, speed and project on rejection, and can follow desktop again",async t=>{
   const posts=[], projectKey="2".repeat(64);
-  const {page}=await mobile(t,{width:320,height:640,api(path,req){
+  const {page}=await mobile(t,{last:one,width:320,height:640,api(path,req){
     if(path==="/api/models")return {json:{models:[
       {id:"a",name:"Model A",efforts:["medium","high"],default:"medium",tiers:[{id:"priority",name:"Fast"}]},
       {id:"b",name:"Model B",efforts:["low"],default:"low",tiers:[],isDefault:true}
@@ -1493,20 +3973,24 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
         {json:{status:"accepted",thread:two}};
     }
   }});
-  await page.locator("#newChat").tap();
+  await page.locator("#navNew").tap();
   await page.locator("#createProject").selectOption(projectKey);
   await page.locator("#createText").fill("帮我安排周末的行程");
   await page.locator("#createModel").tap();
-  await page.locator("#tierChoice option").first().waitFor({state:"attached"});
-  assert.equal(await page.locator("#modelChoice").inputValue(),"b");
-  assert.equal(await page.locator("#tierChoice option").count(),1);
-  await page.locator("#modelChoice").selectOption("a");
-  assert.match(await page.locator("#modelRouteHint").innerText(),/首轮/);
-  await page.locator("#effortChoice").selectOption("high");
-  await page.locator("#tierChoice").selectOption("priority");
-  await page.locator("#modelApply").tap();
-  assert.equal(await page.locator("#createModelValue").innerText(),"Model A · 高 · 快速");
-  assert.ok(await page.locator("#createLiveLabel").isHidden());
+  await page.locator("#tierChoice input").first().waitFor({state:"attached"});
+  assert.equal(await page.locator("#modelChoice input:checked").inputValue(),"b");
+  assert.equal(await page.locator("#tierChoice input").count(),1);
+  await page.locator('#modelChoice [value="a"]').check();
+  assert.ok(await page.locator("#modelDialog").isHidden());
+  await page.locator("#firstTune").tap();
+  await page.locator("#modelFields").waitFor();
+  assert.match(await page.locator("#modelNote").innerText(),/仅用于下一条/);
+  await page.locator("#effortChoice input[value=high]").check();
+  await page.locator("#tierChoice input[value=priority]").check();
+  await page.locator("#firstTune").tap();
+  assert.equal(await page.locator("#createModelValue").innerText(),"Model A");
+  assert.equal(await page.locator("#firstTuneValue").innerText(),"高 · 快速");
+  assert.equal(await page.locator("#createLiveLabel").count(),0);
   assert.ok(await page.locator("#createDialog").evaluate(el=>el.scrollWidth<=el.clientWidth));
   await shot(page,"new-model");
   await page.locator("#createSubmit").tap();
@@ -1514,15 +3998,16 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
   assert.deepEqual(posts[0].selection,{model:"a",effort:"high",tier:"priority"});
   assert.equal(posts[0].projectKey,projectKey);
   await page.locator("#createClose").tap();
-  await page.locator("#newChat").tap();
+  await page.locator("#navNew").tap();
   await page.waitForFunction(key=>document.querySelector("#createProject").value===key,projectKey);
   assert.equal(await page.locator("#createText").inputValue(),posts[0].text);
-  await page.locator("#createModel").tap();
-  await page.locator("#tierChoice option[value=priority]").waitFor({state:"attached"});
-  assert.equal(await page.locator("#tierChoice").inputValue(),"priority");
-  assert.equal(await page.locator("#effortChoice").inputValue(),"high");
+  await page.locator("#firstTune").tap();
+  await page.locator("#tierChoice input[value=priority]").waitFor({state:"attached"});
+  assert.equal(await page.locator("#tierChoice input:checked").inputValue(),"priority");
+  assert.equal(await page.locator("#effortChoice input:checked").inputValue(),"high");
   await page.locator("#modelReset").tap();
-  assert.equal(await page.locator("#createModelValue").innerText(),"跟随桌面");
+  await page.locator("#firstTune").tap();
+  assert.equal(await page.locator("#createModelValue").innerText(),"桌面默认");
   await page.locator("#createSubmit").tap();
   await page.waitForURL("**/#"+two);
   assert.equal(posts.length,2);
@@ -1538,12 +4023,14 @@ test("new independent chat works in an empty list, read-only cannot create",asyn
       if(path.endsWith("/new")&&req.method()==="GET")return {json:{projects:[]}};
       if(path.endsWith("/new")){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
     }});
-    await page.locator("#picker").waitFor();
+    await page.locator('#chat[data-screen="empty"]').waitFor();
     if (readOnly) {
+      assert.ok(await page.locator("#welcomeNew").isHidden());
+      await showSidebar(page);
       assert.ok(await page.locator("#newChat").isHidden());
       continue;
     }
-    await page.locator("#newChat").tap();
+    await page.locator("#welcomeNew").tap();
     assert.ok(await page.locator("#createSubmit").isDisabled());
     await page.locator("#createText").fill("开始新会话");
     await page.waitForFunction(()=>!document.querySelector("#createSubmit").disabled);
@@ -1564,6 +4051,13 @@ test("interrupt requires confirmation and names only the current turn",async t=>
     if(path.endsWith("/interrupt")){writes.push(req.postDataJSON());data.turns[0].status="interrupted";
       data.turns[0].ended=true;return {json:{status:"accepted"}};}
   }});
+  await page.locator("#messages article").first().waitFor();
+  await page.locator("#openDrawer").tap();
+  await page.locator('#drawer [data-thread="'+two+'"]').dispatchEvent("contextmenu");
+  assert.ok(await page.locator("#interrupt").isHidden());
+  await page.locator("#menuClose").tap();
+  await page.locator("#drawerClose").tap();
+  await page.locator("#chatMenu").tap();
   page.once("dialog",d=>d.dismiss());
   await page.locator("#interrupt").tap();
   assert.equal(writes.length,0);
@@ -1574,13 +4068,13 @@ test("interrupt requires confirmation and names only the current turn",async t=>
 });
 
 test("thread links use the selected ID, omit URL secrets, and return to the same thread without desktop side effects",async t=>{
-  const {page,calls}=await mobile(t,{width:350,height:700,init:()=>{
+  const {page,calls}=await mobile(t,{last:one,width:350,height:700,init:()=>{
     Object.defineProperty(navigator,"clipboard",{value:{writeText:async v=>{window.copied=v;}}});
   }});
-  await page.locator(".thread-menu").nth(1).waitFor();
+  await showSidebar(page);
   await page.evaluate(()=>history.replaceState(null,"","/?pair=secret"));
   const before=calls.length;
-  await page.locator(".thread-menu").nth(1).tap();
+  await page.locator('[data-thread="'+two+'"]').dispatchEvent("contextmenu");
   assert.equal(await page.locator("#menuTitle").textContent(),rows[1].title);
   assert.ok(await page.locator("#findChat").isHidden());
   await page.locator("#copyDeepLink").tap();
@@ -1603,7 +4097,7 @@ test("thread links use the selected ID, omit URL secrets, and return to the same
   await page.locator("#copyDeepLink").tap();
   assert.equal(await page.evaluate(()=>window.copied),desktop);
   await page.locator("#menuClose").tap();
-  await page.locator("#back").tap();
+  await showSidebar(page);
   await page.locator("#search").fill(origin+"/#"+one);
   await page.locator(".thread").tap();
   await page.locator("#chatMenu").tap();
@@ -1643,7 +4137,8 @@ test("find in chat includes plans, uses older pages only on request and preserve
   await page.locator(".turn-activity").waitFor();
   assert.equal(await page.locator("article.plan strong").textContent(),"计划");
   await shot(page,"thread-activity");
-  await page.locator("article.user .copy").tap();
+  await page.locator("article.user .message").dispatchEvent("contextmenu");
+  await page.locator("#replySheet").getByRole("button",{name:"复制消息",exact:true}).tap();
   assert.equal(await page.evaluate(()=>window.copied),head().turns[0].messages[0].text);
   await page.locator("#text").fill("周日下午呢");
   await page.locator("#chatMenu").tap();
@@ -1668,6 +4163,11 @@ test("find jumps to the matching line in a multi-screen reply",async t=>{
   await page.locator("#findChat").tap();
   await page.locator("#findQuery").fill("日出");
   await page.locator("#findQuery").press("Enter");
+  await page.waitForFunction(()=>{
+    const item=Array.from(document.querySelectorAll(".codex p")).find(p=>p.textContent==="山顶日出");
+    const box=document.querySelector("#history").getBoundingClientRect(),y=item.getBoundingClientRect().top;
+    return y>=box.top+box.height/4 && y<=box.bottom-item.offsetHeight;
+  });
   const match = await page.getByText("山顶日出",{exact:true}).boundingBox();
   const box = await page.locator("#history").boundingBox();
   assert.ok(match.y>=box.y && match.y+match.height<=box.y+box.height);
@@ -1691,10 +4191,11 @@ test("rename in a project preserves the draft and requires review when desktop c
     if(path.endsWith(one))return {json:{...head(),title:item.title}};
   }});
   const row=page.locator('[data-thread="'+one+'"]');
-  const menu=row.locator("..").locator(".thread-menu");
-  await menu.waitFor();
+  await showSidebar(page,{projects:true});
+  await page.locator('[data-project="trail"][aria-expanded=false]').tap();
+  await row.waitFor();
   await shot(page,"thread-list");
-  await menu.tap();
+  await row.dispatchEvent("contextmenu");
   await page.locator("#renameChat").tap();
   const input=page.locator("#renameInput"), save=page.locator("#renameSave");
   assert.equal(await input.inputValue(),rows[0].title);
@@ -1727,7 +4228,7 @@ test("rename in a project preserves the draft and requires review when desktop c
   await page.locator("#renameDialog").waitFor({state:"hidden"});
   assert.equal(await page.locator("#title").innerText(),"<新标题>");
   assert.equal(await page.locator("#text").inputValue(),"待发送的草稿");
-  await page.locator("#back").tap();
+  await showSidebar(page);
   await row.waitFor();
   assert.equal(await row.locator(".thread-name").innerText(),"<新标题>");
   assert.equal(calls.filter(c=>c.endsWith("/send")).length,0);
@@ -1737,8 +4238,9 @@ test("read-only lists and conversations never offer rename",async t=>{
   const {page}=await mobile(t,{api(path){
     if(path==="/api/auth")return {json:{csrf:"fixture",readOnly:true}};
   }});
+  await showSidebar(page);
   await page.locator(".thread").first().waitFor();
-  await page.locator(".thread-menu").first().tap();
+  await page.locator(".thread").first().dispatchEvent("contextmenu");
   assert.ok(await page.locator("#renameChat").isHidden());
   await page.locator("#menuClose").tap();
   await page.locator(".thread").first().tap();
@@ -1748,23 +4250,24 @@ test("read-only lists and conversations never offer rename",async t=>{
 });
 
 test("project sidebar matches desktop order, search, activity and return navigation",async t=>{
-  const {page,calls}=await mobile(t,{width:390,height:844,api(path){
+  const {page,calls}=await mobile(t,{last:one,width:390,height:844,api(path){
     if(path==="/api/threads") return {json:projectIndex()};
     if(path.endsWith(one)){
       const data=head();data.turns[0].status="inProgress";data.continuous=true;return {json:data};
     }
   }});
+  await showSidebar(page,{projects:true});
   await page.locator(".folder-head").first().waitFor();
   assert.deepEqual(await page.locator(".folder-name").allTextContents(),["旅行计划","相册整理","漫游终端","设计规范"]);
   assert.equal(await page.locator(".folder-body:not([hidden]) .thread").count(),2);
   await shot(page,"projects");
   await page.locator('[data-thread="'+one+'"]').tap();
   await page.locator("#continuous").waitFor();
-  await page.getByText("进行中",{exact:true}).last().waitFor();
+  await page.locator("#progress").filter({hasText:/^进行中$/}).waitFor();
   assert.equal(await page.locator("#chatProject").textContent(),"旅行计划");
-  await page.locator("#back").tap();
+  await showSidebar(page);
   await page.locator("#picker").waitFor();
-  assert.equal(await page.evaluate(()=>document.activeElement.dataset.thread),one);
+  assert.equal(await page.locator("#drawer [aria-current=page]").getAttribute("data-thread"),one);
   await page.locator('[data-project="photo"]').tap();
   await page.locator("#search").fill("漫游终端");
   assert.equal(await page.locator(".thread").count(),1);
@@ -1773,12 +4276,12 @@ test("project sidebar matches desktop order, search, activity and return navigat
   assert.equal(await page.locator(".thread mark").innerText(),"色彩");
   await page.locator("#clearSearch").tap();
   assert.equal(await page.locator('[data-project="photo"]').getAttribute("aria-expanded"),"true");
-  await page.locator("#byRecent").tap();
+  await page.locator("#drawerRecent").tap();
   assert.equal(await page.locator(".thread").count(),6);
-  assert.equal(await page.locator(".project-tag").first().innerText(),"旅行计划");
+  assert.equal(await page.locator('[data-thread="'+one+'"] .project-tag').innerText(),"旅行计划");
   assert.equal(await page.locator("#threads .continuous").count(),1);
   await shot(page,"recent-projects");
-  await page.locator("#byProject").tap();
+  await page.locator("#drawerProjects").tap();
   await page.locator(".group-head").first().tap();
   assert.equal(await page.locator('[data-project="photo"]').isVisible(),false);
   assert.equal(calls.filter(s=>s==="GET /api/threads").length,1);
@@ -1790,9 +4293,10 @@ test("project folders stay distinct with identical labels, pagination and narrow
   data.sidebar.projects[2].name="超长的项目名称".repeat(6);
   data.threads.push(...Array.from({length:14},(_,i)=>({...rows[0],id:one.slice(0,-2)+(10+i),title:"路线 "+i,project:"trail"})));
   data.next="older";
-  const {page}=await mobile(t,{width:320,height:568,colorScheme:"dark",api(path,req,url){
+  const {page}=await mobile(t,{last:one,width:320,height:568,colorScheme:"dark",api(path,req,url){
     if(path==="/api/threads")return {json:url.search?{threads:[{id:one.slice(0,-2)+"95",title:"旧消息"}],next:null}:data};
   }});
+  await showSidebar(page,{projects:true});
   await page.locator(".folder-head").first().waitFor();
   assert.equal(await page.locator(".folder-name").filter({hasText:"旅行计划"}).count(),2);
   await page.locator(".more-local").first().tap();
@@ -1824,19 +4328,172 @@ test("available question cards allow choosing an editable answer before submissi
   assert.equal(answer.fields.route,"山路，慢走");
 });
 
+test("ordinary questions, analytical bullet lists and examples never become reply choices",async t=>{
+  const questions=["剩下的蜂还能变回饭吗？","如果能，饭会少一部分吗？","被收起来的蜂，会同时变回饭吗？","如果玩家把它带到了另一个世界呢？","如果这只蜂死了呢？"];
+  const text=["**如果玩家在这些蜂飞回去之前，用一个容器收走了其中一只蜂，会怎么样？**","",
+    ...questions.map(v=>"- "+v),"","我们目前的定义还无法完整回答这些问题。","",
+    "有哪些风险？","1. 数据丢失","2. 网络中断","",
+    "请选择一项：","- 这是问题吗？","- 还能怎么做？","",
+    "页面上已经移除了这些选项：","- 允许联网","- 保存密码","",
+    "这几个都不是可选项：","- 直接删库","- 修改生产数据","",
+    "请勿选择以下选项：","- 方案一","- 方案二","",
+    "他想怎么走？","- 沿河","- 过桥","",
+    "请勿在正文中操作","- 这里展示示例","- 第二条示例"].join("\n");
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:740,api:p=>p.endsWith(one)?{json:head(text)}:undefined});
+  const body=page.locator("article.codex .message").last();
+  await body.locator("li").first().waitFor();
+  assert.deepEqual(await body.locator("ul").first().locator("li").allTextContents(),questions);
+  assert.equal(await body.locator(".reply-choice,.choice-hint").count(),0);
+  await page.locator("#text").fill("保留草稿");
+  for(const li of await body.locator("li").all()) await li.tap();
+  assert.equal(await page.locator("#text").inputValue(),"保留草稿");
+  assert.equal(calls.some(c=>c.includes("/send")),false);
+  await page.locator("#text").blur();
+  await page.locator("#history").evaluate(el=>el.scrollTop=0);
+  await shot(page,"ordinary-questions");
+});
+
 test("mobile reply choices keep drafts, do not auto-send, and skip ordinary lists",async t=>{
   const {page,calls}=await mobile(t,{thread:one,width:360,height:720,api(path){
-    if(path.endsWith(one))return {json:head("想怎么走？\n\n1. 山路\n2. 湖边\n\n行李清单\n- 雨伞\n- 外套")};
+    if(path.endsWith(one))return {json:head("想怎么走？\n\n1. 山路\n2. 湖边\n\n行李清单\n- 雨伞\n- 外套\n\n请选择一项：\n- 徒步\n- 骑行")};
   }});
   const pick=page.getByRole("button",{name:"湖边"});
   await pick.waitFor();
-  assert.equal(await page.locator(".reply-choice").count(),2);
+  assert.deepEqual(await page.locator(".reply-choice").allTextContents(),["山路","湖边","徒步","骑行"]);
   await page.locator("#text").fill("明天");
   await shot(page,"choices");
   await pick.tap(); await pick.tap();
   assert.equal(await page.locator("#text").inputValue(),"明天\n湖边");
   assert.equal(await page.locator("#send").isEnabled(),true);
   assert.equal(calls.some(s=>s.includes("/send")),false);
+});
+
+test("dismiss one interruption across list and chat, restore it, and alert on the next turn",async t=>{
+  const index = rows.map(row=>({...row,workState:"interrupted",interruptedTurn:"stop-1"}));
+  const {page,calls}=await mobile(t,{last:one,width:360,height:720,api(path){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false}};
+    if(path==="/api/threads")return {json:{threads:index,next:null}};
+    if(path.endsWith(one)) {
+      const data=head("第一轮记录仍在。");
+      Object.assign(data.turns[0],{id:index[0].interruptedTurn,status:"interrupted",ended:true});
+      return {json:data};
+    }
+  }});
+  await showSidebar(page,{filters:true});
+  const stopped=page.locator('[data-filter="interrupted"]'), all=page.locator('[data-filter="all"]');
+  const interrupted=page.locator('[data-thread="'+one+'"]'), toggle=page.locator("#ignoreInterruption");
+  assert.equal(await stopped.innerText(),"已中断 2");
+  const order=()=>page.locator(".thread").evaluateAll(els=>els.map(el=>el.dataset.thread));
+  assert.deepEqual(await order(),[two,one]);
+  await stopped.tap();
+  await interrupted.dispatchEvent("contextmenu");
+  await shot(page,"ignore-interruption");
+  await toggle.tap();
+  assert.equal(await stopped.innerText(),"已中断 1");
+  assert.deepEqual(await order(),[two]);
+  await all.tap();
+  assert.deepEqual(await order(),[two,one]);
+  assert.equal(await page.locator('[data-filter="completed"]').isHidden(),true);
+  index[0].updatedAt++;
+  index[0].title="已改名的会话";
+  await page.reload();
+  await showSidebar(page,{filters:true});
+  assert.equal(await stopped.innerText(),"已中断 1");
+  await page.locator('[data-thread="'+one+'"]').tap();
+  await page.locator("#progress").getByText("空闲").waitFor();
+  await page.getByText("第一轮记录仍在。").waitFor();
+  await page.locator("#text").fill("保留草稿");
+  await page.locator("#chatMenu").tap();
+  assert.equal(await page.locator("#ignoreLabel").innerText(),"恢复中断提醒");
+  await toggle.tap();
+  assert.equal(await page.locator("#progress").innerText(),"本轮已中断");
+  await page.locator("#chatMenu").tap();
+  await toggle.tap();
+  assert.equal(await page.locator("#text").inputValue(),"保留草稿");
+  assert.equal(await page.locator("#progress").innerText(),"空闲");
+  index[0].interruptedTurn="stop-2";
+  await page.locator("#refresh").tap();
+  await page.getByText("本轮已中断").waitFor();
+  await showSidebar(page);
+  await stopped.waitFor();
+  assert.equal(await stopped.innerText(),"已中断 2");
+  assert.equal(calls.some(s=>!s.startsWith("GET ")),false);
+});
+
+test("dismissing the last interruption returns to all and synchronizes with another tab",async t=>{
+  const index=rows.map(row=>({...row,workState:"interrupted",interruptedTurn:"stop"}));
+  index[1].attention="question";
+  const {page}=await mobile(t,{last:one,api(path){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false}};
+    if(path==="/api/threads")return {json:{threads:index,next:null}};
+    if(path.endsWith(one)){
+      const data=head();
+      Object.assign(data.turns[0],{id:"stop",status:"interrupted",ended:true});
+      return {json:data};
+    }
+  }});
+  await showSidebar(page,{filters:true});
+  const stopped=page.locator('[data-filter="interrupted"]');
+  await stopped.tap();
+  await page.locator(".thread").dispatchEvent("contextmenu");
+  await page.locator("#ignoreInterruption").tap();
+  assert.ok(await stopped.isHidden());
+  assert.equal(await page.locator('[data-filter="all"]').getAttribute("aria-pressed"),"true");
+  assert.equal(await page.locator(".thread:visible").count(),2);
+  assert.equal(await page.locator('[data-filter="attention"]').innerText(),"待处理 1");
+  await page.locator('[data-thread="'+two+'"]').dispatchEvent("contextmenu");
+  assert.ok(await page.locator("#ignoreInterruption").isHidden());
+  await page.locator("#menuClose").tap();
+  const chat=await page.context().newPage();
+  chat.setDefaultTimeout(3000);
+  await chat.goto(origin+"/#"+one);
+  await chat.locator("#progress",{hasText:"空闲"}).waitFor();
+  await chat.locator("#chatMenu").tap();
+  await chat.locator("#ignoreInterruption").tap();
+  await stopped.waitFor();
+  assert.equal(await stopped.innerText(),"已中断 1");
+});
+
+test("an open interruption menu cannot dismiss a later turn or hide pending work",async t=>{
+  const data=head();
+  Object.assign(data.turns[0],{id:"old",status:"interrupted",ended:true});
+  const {page}=await mobile(t,{thread:one,width:320,height:568,colorScheme:"dark",api(path){
+    if(path.endsWith(one))return {json:data};
+  }});
+  await page.locator("#chatMenu").tap();
+  await shot(page,"ignore-interruption-narrow");
+  data.turns[0].id="new";
+  data.title="新一轮";
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.locator("#title",{hasText:"新一轮"}).waitFor();
+  await page.locator("#ignoreInterruption").tap();
+  await page.getByText(/会话状态已变化/).waitFor();
+  await page.locator("#menuClose").tap();
+  assert.equal(await page.locator("#progress").innerText(),"本轮已中断");
+  await page.locator("#chatMenu").tap();
+  await page.locator("#ignoreInterruption").tap();
+  data.queued=true;
+  await page.locator("#refresh").tap();
+  await page.locator("#progress",{hasText:"已排队"}).waitFor();
+  await page.locator("#chatMenu").tap();
+  assert.equal(await page.locator("#ignoreInterruption").isHidden(),true);
+});
+
+test("interruption preference falls back to this page if storage is blocked",async t=>{
+  const data=head();
+  Object.assign(data.turns[0],{status:"interrupted",ended:true});
+  const {page}=await mobile(t,{thread:one,init:()=>{
+    Storage.prototype.setItem=()=>{throw Error("blocked")};
+  },api(path){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:true}};
+    if(path.endsWith(one))return {json:data};
+  }});
+  await page.locator("#chatMenu").tap();
+  await page.locator("#ignoreInterruption").tap();
+  await page.getByText(/仅在当前页面有效/).waitFor();
+  assert.equal(await page.locator("#progress").innerText(),"空闲");
+  await page.reload();
+  await page.getByText("本轮已中断").waitFor();
 });
 
 test("missing end times never claim a live desktop turn was interrupted",async t=>{
@@ -1848,6 +4505,9 @@ test("missing end times never claim a live desktop turn was interrupted",async t
     return {json:data};
   }});
   await page.getByText("刚有更新").waitFor();
+  await page.locator("#chatMenu").tap();
+  assert.equal(await page.locator("#ignoreInterruption").isHidden(),true);
+  await page.locator("#menuClose").tap();
   ended=true;
   await page.locator("#refresh").click();
   await page.getByText("本轮已中断").waitFor();
@@ -1878,23 +4538,110 @@ test("queued follow-ups do not mask an in-progress turn, and times are local",as
   await page.locator("#awaken").waitFor();
   assert.equal(await page.locator("#messages time").count(),2);
   assert.equal(await page.locator("#messages time").last().getAttribute("datetime"),new Date(1756300560000).toISOString());
-  await page.locator("#awaken").click(); // Dismissed without a confirmation handler.
+  await page.locator("#awaken").tap();
+  await page.locator("#switchCancel").tap();
+  assert.ok(await page.locator("#desktopSwitch").isHidden());
   assert.ok(!calls.some(path=>path.endsWith("/open")));
   await shot(page,"queue");
 });
 
-test("app back returns to list without adding a duplicate page to browser history",async t=>{
-  const {page}=await mobile(t);
-  await page.locator("#threads button").first().waitFor();
+test("home opens chat directly after login, restores a valid thread and never mounts a list page",async t=>{
+  let login=false;
+  const data=projectIndex();
+  const newest=data.threads.find(row=>row.id===two);
+  newest.title="周末环湖路线";
+  newest.project="trail";
+  newest.updatedAt=Math.floor(Date.now()/1000);
+  data.threads[0].updatedAt=newest.updatedAt-300;
+  for(const [i,row] of data.threads.entries()) if(i>=2)row.updatedAt=newest.updatedAt-i*86400;
+  data.threads[4].attention="question";
+  const {page,calls}=await mobile(t,{width:390,height:844,init:()=>{
+    window.listFlashed=false;
+    new MutationObserver(()=>{
+      if(document.querySelector("main #picker, #appHeader")) window.listFlashed=true;
+    }).observe(document,{subtree:true,childList:true});
+  },api(path){
+    if(path==="/api/auth" && !login) return {status:401,json:{}};
+    if(path==="/api/login" || path==="/api/auth"){
+      login=true;
+      return {json:{csrf:"fixture",readOnly:false,updates:true,quota:true}};
+    }
+    if(path==="/api/threads")return {json:data};
+    if(path==="/api/quota")return {json:quotaSample()};
+    if(path.endsWith(two))return {json:{...head("沿湖这段放在上午，下午留给老街。\n\n### 周六 · 湖边慢行\n\n从北门进，沿湖走到白鹭桥，全程约 3 公里。桥边有长椅，适合停下来休息。\n\n### 周日 · 老街与渡口\n\n早上逛花市，午饭后从南岸码头坐船回来。"),title:newest.title}};
+    if(path==="/api/logout")return {json:{}};
+  }});
+  await page.locator("#login").waitFor();
   const start=await page.evaluate(()=>history.length);
-  await page.locator("#threads button").first().click();
-  await page.locator("#back").click();
-  await page.locator("#picker").waitFor();
-  assert.equal(await page.evaluate(()=>history.length),start+1);
-  await page.goForward();
+  await page.locator("#password").fill("fixture");
+  await page.locator("#signIn").tap();
   await page.locator("#messages article").first().waitFor();
-  await page.goBack();
-  await page.locator("#picker").waitFor();
+  assert.equal(page.url(),origin+"/#"+two);
+  assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),two);
+  assert.ok(await page.evaluate(()=>!window.listFlashed && !!document.querySelector("#drawerPanel > #picker") &&
+    document.querySelector("#drawer").inert && !document.querySelector("#drawer").open));
+  assert.equal(await page.locator("#picker").isVisible(),false);
+  assert.equal(await page.evaluate(()=>history.length),start);
+  await checkTouchTargets(page.locator("#chat nav button:visible"));
+  await shot(page,"home-chat");
+  await showSidebar(page);
+  await page.locator("#drawer [aria-current=page]").waitFor();
+  await checkTouchTargets(page.locator("#drawerFoot button:visible,#drawer .section-title button:visible,#filterThreads"));
+  assert.ok(await page.locator("#drawerPanel").evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await shot(page,"home-drawer");
+  await page.locator('[data-thread="'+one+'"]').tap();
+  await page.waitForFunction(id=>localStorage.getItem("roamdeck.lastThread")===id,one);
+  assert.equal(await page.evaluate(()=>history.length),start);
+  await page.goto(origin+"/");
+  await page.waitForURL("**/#"+one);
+  await page.locator("#messages article").first().waitFor();
+  assert.equal(await page.evaluate(()=>window.listFlashed),false);
+  await showSidebar(page);
+  await page.locator("#logout").tap();
+  await page.locator("#login").waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),null);
+  assert.ok(!calls.some(p=>p.endsWith("/send")));
+});
+
+test("home with no threads, missing deep links and read-only entry stay inside chat",async t=>{
+  for(const [id,readOnly] of [["",false],[one,false],["invalid",true]]){
+    const {page,calls}=await mobile(t,{thread:id,width:390,height:844,api(path){
+      if(path==="/api/auth")return {json:{readOnly,csrf:"fixture"}};
+      if(path==="/api/threads")return {json:{threads:id ? [rows[1]] : [],next:null}};
+      if(path.endsWith(one))return {status:404,json:{error:"找不到会话"}};
+    }});
+    await page.locator('#chat[data-screen="'+(id?"missing":"empty")+'"] #welcomeDrawer').waitFor();
+    assert.ok(await page.locator("#chat").isVisible());
+    assert.ok(await page.locator("#compose").isHidden());
+    assert.equal(await page.locator("#welcomeNew").isVisible(),!readOnly);
+    assert.ok(await page.locator("#picker").isHidden());
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.ok(!calls.some(p=>p.endsWith(two)));
+    await checkTouchTargets(page.locator("#chatWelcome button:visible"));
+    if(!id) await shot(page,"home-empty");
+    else if(!readOnly) await shot(page,"home-missing");
+    await page.locator("#welcomeDrawer").tap();
+    await page.locator("#drawer[open] #picker").waitFor();
+    assert.equal(await page.locator("#readOnlyLabel").isVisible(),readOnly);
+    if(id) {
+      await page.locator('[data-thread="'+two+'"]').tap();
+      await page.waitForURL("**/#"+two);
+      await page.locator("#messages article").first().waitFor();
+    }
+  }
+});
+
+test("home ignores stale preferences, honors deep links and restores threads on older pages",async t=>{
+  for(const [last,thread,more,expected] of [[one,"",false,two],[one,"",true,one],[two,one,false,one]]) {
+    const {page,calls}=await mobile(t,{last,thread,api(path){
+      if(path==="/api/threads")return {json:{threads:[rows[1]],next:more?"more":null}};
+    }});
+    await page.locator("#messages article").first().waitFor();
+    assert.equal(page.url(),origin+"/#"+expected);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),expected);
+    assert.equal(calls.filter(c=>c==="GET /api/threads").length,thread ? 0 : 1);
+    assert.ok(calls.every(c=>!c.includes("cursor=")));
+  }
 });
 
 test("document previews are lazy, keep drafts and never turn document text into chat actions",async t=>{
@@ -1982,6 +4729,448 @@ test("linked document previews hide download and distinguish scope, missing file
   assert.equal(await page.locator("#documentNote").innerText(),"");
 });
 
+test("consecutive Markdown photo paragraphs form a strip and a standalone HTML link has one launch card",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:800,api(path){
+    if(path.endsWith(one)){
+      const data=head("这次的照片\n\n湖边\n\n日落\n\n行程"),msg=data.turns[0].messages[1];
+      msg.files=["湖边","日落","行程"];
+      msg.fileHints=[{kind:"image"},{kind:"image"},{kind:"document",format:"HTML"}];
+      msg.fileSpans=msg.files.map((name,i)=>[msg.text.indexOf(name),msg.text.indexOf(name)+name.length,i]);
+      return {json:data};
+    }
+  }});
+  await page.locator("#messages .message a.file").first().waitFor();
+  assert.equal(await page.locator("#messages .media-grid").count(),1);
+  assert.equal(await page.locator("#messages .media-grid a").count(),2);
+  assert.equal(await page.locator("#messages a.file").count(),3);
+  assert.equal(await page.locator("#messages .result-main").count(),1);
+  assert.equal(calls.filter(r=>r.includes("/file?")).length,0);
+});
+
+test("photos stay together, files keep their own actions and swiping a tile just opens the drawer",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:740,direct:true,api(path,req,url){
+    if(path.endsWith("/file"))return {path:join(home,"web/icon.png"),headers:{"Content-Type":"image/png"}};
+    if(path.endsWith(one)){
+      const data=head("选了三张照片，附上这次的清单。"), msg=data.turns[0].messages[1];
+      msg.files=["山间.png","海边.jpg","林间.jpg","周末装备清单".repeat(9)+".pdf","原始素材.zip","网页"];
+      msg.fileHints=[...Array(3).fill({kind:"image"}),{kind:"document",format:"PDF"},{kind:"file"},{kind:"link",host:"example.org"}];
+      return {json:data};
+    }
+  }});
+  const files=page.locator("#messages a.file");
+  await files.first().waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  assert.equal(await files.count(),6);
+  const rect=await files.evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().toJSON()));
+  assert.ok(rect[0].width>75 && rect[0].height>=66 && rect[2].top===rect[0].top);
+  assert.ok(rect[3].height>=52 && rect[3].height<100 && rect[4].top>=rect[3].bottom);
+  assert.equal(await files.nth(3).getAttribute("title"),"周末装备清单".repeat(9)+".pdf");
+  assert.match(await files.nth(5).innerText(),/example\.org/);
+  await touchScroll(page,[rect[0].x+32,rect[0].y+35],[122,0]);
+  await page.locator("#drawer").waitFor();
+  await page.locator("#drawerClose").tap();
+  assert.equal(await page.locator("#viewer").isVisible(),false);
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,0);
+  assert.ok(await page.locator("#messages").evaluate(el=>el.scrollWidth<=el.clientWidth));
+});
+
+async function touchScroll(page,[x,y],[dx,dy]) {
+  const client=await page.context().newCDPSession(page);
+  try {
+    for (const [type,p] of [["touchStart",0],["touchMove",.35],["touchMove",1],["touchEnd",null]]) {
+      await client.send("Input.dispatchTouchEvent",{type,touchPoints:p==null?[]:[{x:x+p*dx,y:y+p*dy}]});
+    }
+  } finally { await client.detach(); }
+}
+
+test("completed replies group changes, read one diff at a time and require a fresh confirmation for undo",async t=>{
+  const changes=["src/入口.py","notes.md","assets/index.css","src/地图.js","页面".repeat(38)+".html"]
+    .map((name,i)=>({name,plus:5+i,minus:i,refs:[["edit1",i]]}));
+  const posts=[];
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:688,api(path,req,url){
+    if(path.endsWith("/undo")){
+      posts.push(req.postDataJSON());
+      if (posts.at(-1).ticket) return {json:{status:"accepted"}};
+      return {json:{ticket:"f".repeat(32),files:changes.map((v,i)=>({name:v.name,action:i?"edit":"remove"}))}};
+    }
+    if(path.endsWith("/changes")){
+      const index=Number(url.searchParams.get("index"));
+      return {json:{...changes[index],kind:"update",diff:"@@ -1 +1 @@\n-旧内容\n+<button>新内容</button>"}};
+    }
+    if(path.endsWith(one)){
+      const data=head("改好了。");data.turns[0].changes=changes;
+      if(posts.some(p=>p.ticket))data.turns[0].undone=true;else data.turns[0].canUndo=true;
+      return {json:data};
+    }
+  }});
+  await page.locator("#text").fill("原有草稿");
+  const edits=page.locator(".turn-edits");
+  await edits.getByText("已编辑 5 个文件").waitFor();
+  await checkTouchTargets(edits.locator(".edits-head button:visible"));
+  assert.match(await edits.innerText(),/\+35\s*-10/);
+  assert.equal(await edits.locator(".edit-row:visible").count(),3);
+  await edits.getByText("再显示 2 个文件").tap();
+  assert.equal(await edits.locator(".edit-row:visible").count(),5);
+  assert.ok(await edits.evaluate(el=>el.clientWidth>=el.scrollWidth));
+  assert.ok(!calls.some(c=>c.includes("/changes?")));
+  await edits.locator(".edit-row").nth(1).tap();
+  await page.locator("#changeBody .addition").waitFor();
+  assert.match(await page.locator("#changeBody").innerText(),/新内容/);
+  assert.equal(await page.locator("#changeBody button").count(),0);
+  assert.equal(calls.filter(c=>c.includes("/changes?")).length,1);
+  assert.match(calls.find(c=>c.includes("/changes?")),/index=1/);
+  await page.locator("#changeNext").tap();
+  await page.locator("#changeBody .addition").waitFor();
+  assert.equal(await page.locator("#changeFile").inputValue(),"2");
+  await page.keyboard.press("Escape");
+  await edits.getByText("查看变更").tap();
+  await page.locator("#changeBody .addition").waitFor();
+  await page.locator("#changeClose").tap();
+  await edits.getByText("撤销",{exact:true}).tap();
+  assert.equal(await page.locator("#text").inputValue(),"原有草稿");
+  await page.locator("#undoConfirm:enabled").waitFor();
+  assert.deepEqual(posts,[{turn:"turn-1"}]);
+  assert.equal(await page.locator("#undoFiles li").count(),5);
+  assert.match(await page.locator("#undoFiles li").first().innerText(),/移除/);
+  await page.locator("#undoCancel").tap();
+  assert.equal(posts.length,1);
+  await edits.getByText("撤销",{exact:true}).tap();
+  await page.locator("#undoConfirm").tap();
+  await edits.getByText("已撤销",{exact:true}).waitFor();
+  assert.deepEqual(posts,[{turn:"turn-1"},{turn:"turn-1"},{turn:"turn-1",ticket:"f".repeat(32)}]);
+  assert.equal(await page.locator("#text").inputValue(),"原有草稿");
+  assert.ok(!calls.some(c=>c.endsWith("/send")));
+});
+
+test("final HTML launch card and reply actions support reading, local speech and quoting a selection",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:740,init:()=>{
+    Object.defineProperty(window,"speechSynthesis",{value:{getVoices:()=>[{name:"中文",lang:"zh-CN",localService:true}],
+      speak:msg=>window.sample=msg.text,cancel:()=>window.sample=""}});
+    window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
+  },api(path,req,url){
+    if(path.endsWith("/file"))return {json:{kind:"html",children:["原文内容"],resources:[],pages:1}};
+    if(path.endsWith(one)){
+      const data=head("打开周末行程。"),msg=data.turns[0].messages[1];
+      msg.files=["周末行程"]; msg.fileSpans=[[2,6,0]]; msg.fileHints=[{kind:"document",format:"HTML"}];
+      return {json:data};
+    }
+  }});
+  const card=page.locator(".result-card");
+  await card.waitFor();
+  await checkTouchTargets(card.locator("button.circle"));
+  assert.ok(!calls.some(c=>c.includes("/file?")));
+  assert.equal(await page.locator(".message a.file").count(),1);
+  await card.getByRole("button",{name:"选择打开方式"}).tap();
+  await page.locator("#replySheet").getByText("阅读",{exact:true}).tap();
+  await page.locator("#documentBody").getByText("原文内容").waitFor();
+  await page.locator("#documentClose").tap();
+  const tools=page.locator(".codex .msg-tools");
+  await tools.getByRole("button",{name:"朗读回复"}).tap();
+  assert.equal(await page.evaluate(()=>window.sample),"打开周末行程。");
+  await tools.getByRole("button",{name:"停止朗读"}).tap();
+  assert.equal(await page.evaluate(()=>window.sample),"");
+  await tools.getByRole("button",{name:"更多回复操作"}).tap();
+  await page.locator("#replySheet").getByText("选择复制").tap();
+  await page.locator("#replyExcerpt").evaluate(el=>el.setSelectionRange(2,6));
+  await page.locator("#quoteSelection").tap();
+  assert.match(await page.locator("#text").inputValue(),/^> 周末行程/);
+  assert.equal(await tools.getByRole("button",{name:"反馈这条回复"}).count(),0);
+  await tools.getByRole("button",{name:"更多回复操作"}).tap();
+  await page.locator("#replySheet").getByRole("button",{name:"反馈这条回复"}).tap();
+  await page.locator("#replySheet").getByText("没有解决问题").tap();
+  assert.match(await page.locator("#text").inputValue(),/没有解决问题/);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("compact HTML displays its layout on cellular without fetching the original or hidden slides",async t=>{
+  const layout={css:'h1{color:rgb(26, 32, 171)}',nodes:[
+    ["h1",{},["行程"]],["img",{alt:"湖边",ref:0,width:"120"},[]],
+    ["img",{alt:"傍晚",ref:1,width:"120"},[]],["section",{hidden:""},[["img",{alt:"未打开的图片",ref:2},[]]]]
+  ]};
+  const {page,calls}=await mobile(t,{report:true,thread:one,width:360,height:740,api(path,req,url){
+    if(path.endsWith("/file")){
+      if(url.searchParams.has("preview"))return {json:{kind:"html",layout,pages:1,children:["阅读正文"],
+        resources:[0,1,2].map(i=>({kind:"image",key:"abc."+i}))}};
+      return {path:join(home,"web/icon.png"),headers:{"Content-Type":"image/png"}};
+    }
+    if(path.endsWith(one)){
+      const data=head("试试这份地图。"),msg=data.turns[0].messages[1];
+      msg.files=["行程.html"];msg.fileHints=[{kind:"document",format:"HTML"}];return {json:data};
+    }
+  }});
+  const files=()=>calls.filter(c=>c.includes("/file?"));
+  await page.locator("#messages .result-main").tap();
+  const frame=page.frameLocator("#reportFrame");
+  await frame.locator("h1").waitFor();
+  assert.equal(await frame.locator("h1").evaluate(el=>getComputedStyle(el).color),"rgb(26, 32, 171)");
+  assert.equal(files().length,1);
+  await frame.locator("img").first().tap();
+  await page.locator("#previewImage").waitFor();
+  assert.equal(await page.locator("#pictureCount").innerText(),"1 / 2");
+  assert.equal(files().length,2);
+  await page.locator("#closeViewer").tap();
+  await page.locator("#reportPictures").tap();
+  await frame.locator("img[src]").nth(1).waitFor();
+  assert.equal(files().length,3);
+  assert.ok(files().slice(1).every(url=>url.includes("image=1") && !url.includes("abc.2")));
+  await page.locator("#documentClose").tap();
+});
+
+test("isolated HTML opens directly with working tabs, scoped styles and no raw attachment fallback",async t=>{
+  const html='<style>body{margin:0} .lead{background:#cceedd} input:not(:checked)+section{display:none}'+
+    'div {background-image:url(/forbidden)} @media(max-width:420px){h1{font-size:23px}}</style>'+
+    '<div class="lead"><h1>旅行安排</h1><a href="#map">到地图</a></div>'+
+    '<label for="first">行程</label> <label for="last">费用</label>'+
+    '<input type="radio" name="day" id="first" checked><section>沿湖步行</section>'+
+    '<input type="radio" name="day" id="last"><section>门票 35 元</section>'+
+    '<svg viewBox="0 0 100 10"><rect width="70" height="8" fill="#3377cc"/></svg>'+
+    '<img width="80" data-rd-asset="0" alt="地图">'+
+    '<details><summary>提醒</summary>防晒</details><p style="height:980px">详情</p><b id="map">集合地点</b>'+
+    '<script>document.body.dataset.ran="true";try{parent.fault=3}catch(e){}</script><img src="/forbidden">';
+  const display={html,assets:[{key:"0123456789abcdef.0",size:50000,lazy:true,mime:"image/png"}],sources:[],prefix:"rd-0123456789abcdef-"};
+  const {page,calls}=await mobile(t,{report:true,thread:one,width:360,height:740,api(path,req,url){
+    if(path.endsWith("/file")){
+      if(url.searchParams.has("asset"))return {contentType:"application/octet-stream",body:readFileSync(join(home,"web/icon.png"))};
+      if(url.searchParams.get("layout")==="1")return {json:{kind:"html",display,interactive:true,resources:[],children:[{tag:"h1",children:["旅行安排"]}],pages:1}};
+      return {status:403,json:{}};
+    }
+    if(path.endsWith(one)){
+      const data=head("安排好了。"),msg=data.turns[0].messages[1];
+      msg.files=["旅行安排.html"]; msg.fileHints=[{kind:"document",format:"HTML"}];
+      return {json:data};
+    }
+  }});
+  const reached=[], violations=[];
+  // Chromium may emit "request" before the CSP decision. The route is reached
+  // only when a request is actually dispatched to the network.
+  await page.route("**/forbidden",route=>{reached.push(route.request().url());return route.abort();});
+  page.on("console",msg=>{if (msg.text().includes("forbidden") && /Content Security Policy/i.test(msg.text())) violations.push(true);});
+  await page.locator("#messages a.file").tap();
+  await page.locator('#reportLayout[aria-pressed="true"][aria-busy="false"]').waitFor();
+  assert.ok(await page.locator("#documentScroll").isHidden());
+  assert.equal(await page.locator("#reportFrame").getAttribute("sandbox"),"allow-scripts");
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,1);
+  await checkTouchTargets(page.locator("#reportModes button:visible"));
+  assert.ok(calls.filter(c=>c.includes("/file?")).every(c=>c.includes("preview=1")));
+  const frame=page.frameLocator("#reportFrame");
+  await frame.getByText("旅行安排").waitFor();
+  assert.equal(await frame.locator("h1").evaluate(el=>getComputedStyle(el).fontSize),"23px");
+  assert.equal(await frame.locator(".lead").evaluate(el=>getComputedStyle(el).backgroundColor),"rgb(204, 238, 221)");
+  assert.equal(await frame.locator("svg rect").count(),1);
+  assert.equal(await frame.locator("body").getAttribute("data-ran"),"true");
+  assert.equal(await frame.locator("body").evaluate(()=>self.origin),"null");
+  assert.ok(await frame.getByText("门票 35 元").isHidden());
+  await frame.locator("label[for=last]").tap();
+  await frame.getByText("门票 35 元").waitFor();
+  await frame.locator("img[alt=地图]").tap();
+  await page.locator("#previewImage").waitFor();
+  await page.locator("#closeViewer").tap();
+  await frame.getByText("到地图").tap();
+  assert.ok(await frame.locator("#map").evaluate(el=>el.getBoundingClientRect().top<innerHeight));
+  await page.locator("#reportRead").tap();
+  await page.locator("#documentBody h1").waitFor();
+  await page.locator("#reportLayout").tap();
+  await frame.getByText("门票 35 元").waitFor();
+  assert.equal(await page.evaluate(()=>window.fault),undefined);
+  assert.ok(violations.length);
+  assert.deepEqual(reached,[]);
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,2);
+  await page.locator("#documentClose").tap();
+  assert.equal(await page.locator("#reportFrame").count(),0);
+});
+
+test("HTML preview-only files support layout without downloading and fall back to reading on old bridges",async t=>{
+  const {page,calls}=await mobile(t,{report:true,thread:one,width:320,height:620,init:()=>self===top && localStorage.setItem("roamdeck.saveData","off"),api(path,req,url){
+    if(path.endsWith("/file")){
+      if(url.searchParams.get("layout")==="1" && url.searchParams.get("index")==="1")return {status:400,json:{}};
+      if(url.searchParams.get("index")==="2")return {status:422,json:{error:"文件太大，请下载原件查看。"}};
+      if(url.searchParams.has("preview"))return {json:{kind:"html",pages:1,previewOnly:true,resources:[],children:["正文保留"],
+        display:url.searchParams.has("layout") ? {html:"<h1>报告原排版</h1>",assets:[],sources:[],prefix:"rd-aaa-"} : null}};
+      return {status:403,json:{}};
+    }
+    if(path.endsWith(one)){
+      const data=head("三份报告。"),msg=data.turns[0].messages[1];
+      msg.files=["受限.html","旧版.html","超限.html"]; msg.fileHints=msg.files.map(()=>({kind:"document",format:"HTML"}));
+      return {json:data};
+    }
+  }});
+  await page.locator("#messages a.file").first().tap();
+  await page.frameLocator("#reportFrame").getByText("报告原排版").waitFor();
+  assert.ok(await page.locator("#reportLayout").isVisible());
+  await page.locator("#reportRead").tap();
+  await page.locator("#documentBody").getByText("正文保留").waitFor();
+  assert.ok(await page.locator("#documentDownload").isHidden());
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,1);
+  await page.locator("#documentClose").tap();
+  await page.locator("#messages a.file").nth(1).tap();
+  await page.locator("#documentBody").getByText("正文保留").waitFor();
+  assert.ok(await page.locator("#reportLayout").isHidden());
+  assert.ok(calls.filter(c=>c.includes("/file?")).every(c=>c.includes("preview=1")));
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,3);
+  assert.equal(await page.locator("#reportFrame").count(),0);
+  await page.locator("#documentClose").tap();
+  await page.locator("#messages a.file").last().tap();
+  await page.locator("#documentRetry").waitFor();
+  assert.doesNotMatch(await page.locator("#documentState").innerText(),/下载原件/);
+  assert.ok(await page.locator("#documentDownload").isHidden());
+  assert.equal(await page.locator("#documentDownload").getAttribute("href"),null);
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,4);
+});
+
+test("the full screen gallery swipes between requested photos, zooms and returns to the draft",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:740,api(path){
+    if(path.endsWith("/file")) return {path:join(home,"web/icon.png"),headers:{"Content-Type":"image/png","Cache-Control":"no-store"}};
+    if(path.endsWith(one)){
+      const data=head("沿湖照片。"),msg=data.turns[0].messages[1];
+      msg.files=["湖边.png","湖区.pdf","傍晚.png","清晨.png"];
+      msg.fileHints=[{kind:"image"},{kind:"document",format:"PDF"},{kind:"image"},{kind:"image"}];
+      return {json:data};
+    }
+  }});
+  const view=page.locator("#viewer"),img=page.locator("#previewImage");
+  await page.locator("#text").fill("暂时不发");
+  await page.locator(".media-grid a").first().tap();
+  await img.waitFor();
+  const bounds=await view.boundingBox();
+  assert.ok(bounds.width>=358 && bounds.height>=738);
+  assert.equal(await page.locator("#pictureCount").innerText(),"1 / 3");
+  assert.equal(calls.filter(s=>s.includes("/file?")).length,1);
+  await touchScroll(page,[285,346],[-144,0]);
+  await page.locator("#previewName").getByText("傍晚.png").waitFor();
+  await img.waitFor();
+  assert.equal(calls.filter(s=>s.includes("/file?")).length,2);
+  const before=await img.boundingBox();
+  await page.locator("#zoomImage").tap();
+  assert.ok((await img.boundingBox()).width>before.width*1.5);
+  await touchScroll(page,[55,355],[145,-15]);
+  assert.equal(await page.locator("#pictureCount").innerText(),"2 / 3");
+  await page.locator("#zoomImage").tap();
+  await page.locator('#zoomImage[aria-pressed="false"]').waitFor();
+  await touchScroll(page,[55,355],[145,-15]);
+  await page.locator("#previewName").getByText("湖边.png").waitFor();
+  assert.ok(await page.locator("#drawer").isHidden());
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.locator("#pictureCount").innerText(),"2 / 3");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#text").inputValue(),"暂时不发");
+  assert.ok(!calls.some(s=>s.includes("index=3")||s.startsWith("POST ")));
+});
+
+for (const first of [false,true]) test("attachment strip separates photo, camera and file choices in "+(first?"new":"current")+" chats",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:first?390:320,height:668,api(path){
+    if (path.endsWith("/new")) return {json:{projects:[]}};
+  }});
+  if (first) await page.locator("#navNew").tap();
+  const field=page.locator(first?"#createText":"#text"),prefix=first?"#first":"#chat";
+  const picker=page.locator(prefix+"Files"),picks=page.locator(prefix+"Picks .picked");
+  const original=await picker.getAttribute("accept");
+  await field.fill("保留这段草稿");
+  async function open(id) {
+    await page.locator(first?"#firstAdd":"#addContent").tap();
+    await checkTouchTargets(page.locator("#addDialog .add-tools button:visible"));
+    const ready=page.waitForEvent("filechooser");
+    await page.locator(id).tap();
+    const chooser=await ready;
+    assert.equal(await chooser.element().getAttribute("id"),prefix.slice(1)+"Files");
+    assert.ok(await page.locator("#addDialog").isHidden());
+    return chooser;
+  }
+  const camera=await open("#takePhoto");
+  assert.ok(!camera.isMultiple());
+  assert.equal(await picker.getAttribute("capture"),"environment");
+  await picker.dispatchEvent("cancel");
+  assert.equal(await picker.getAttribute("capture"),null);
+  assert.equal(await picker.getAttribute("accept"),original);
+  const photos=await open("#pickPhoto");
+  assert.ok(photos.isMultiple());
+  assert.equal(await picker.getAttribute("capture"),null);
+  assert.match(await picker.getAttribute("accept"),/^image\//);
+  await photos.setFiles(["湖岸.png","小路.png"].map(name=>({name,mimeType:"image/png",buffer:readFileSync(join(home,"web/icon.png"))})));
+  const files=await open("#chatAttach");
+  assert.ok(files.isMultiple());
+  assert.equal(await picker.getAttribute("accept"),original);
+  assert.match(original,/\.pdf/);
+  await files.setFiles({name:"周末行程.pdf",mimeType:"application/pdf",buffer:Buffer.from("local")});
+  assert.equal(await picks.count(),3);
+  await checkTouchTargets(picks.locator("button"));
+  const label=picks.first().locator(".picked-label"),remove=picks.first().locator(".remove-file");
+  const a=await label.boundingBox(),b=await remove.boundingBox();
+  assert.ok(a.x+a.width<=b.x+0.5,"the remove target must not overlap the preview");
+  await label.tap();
+  await page.locator("#previewImage").waitFor();
+  assert.equal(await page.locator("#previewName").innerText(),"湖岸.png");
+  await page.locator("#closeViewer").tap();
+  await remove.tap();
+  assert.equal(await picks.count(),2);
+  const unsupported=await open("#chatAttach");
+  await unsupported.setFiles({name:"unsupported.svg",mimeType:"image/svg+xml",buffer:Buffer.from("x")});
+  await page.getByText("支持常用图片、PDF、Office 文档和文本文件。",{exact:true}).waitFor();
+  assert.equal(await picks.count(),2);
+  assert.equal(await field.inputValue(),"保留这段草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("the model picker keeps a draft caret and the latest message without opening an idle keyboard",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:570,api(path){
+    if (path.endsWith(one)) return {json:{...head("周末安排很长。".repeat(140)),model:"a",effort:"high"}};
+    if (path==="/api/models") return {json:{models:["a","b","c"].map(id=>({id,name:"Model "+id,
+      efforts:["low","high"],default:"low",tiers:[{id:"priority",name:"快速"}]}))}};
+  }});
+  const text=page.locator("#text"),button=page.locator("#modelButton"),tune=page.locator("#tuneModel");
+  await page.waitForFunction(()=>{const el=document.querySelector("#history");return el.scrollTop>0 && el.scrollTop+el.clientHeight>=el.scrollHeight-1;});
+  await button.tap();
+  const choices=page.locator("#modelChoice label");
+  await choices.nth(1).waitFor();
+  await page.waitForTimeout(180);
+  const gap=()=>page.locator("#history").evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop);
+  assert.ok(await gap()<=1);
+  await choices.nth(1).tap();
+  assert.ok(await text.evaluate(el=>el!==document.activeElement));
+  await text.fill("开头结尾");
+  await text.evaluate(el=>el.setSelectionRange(2,2));
+  await button.tap();
+  await choices.nth(2).tap();
+  assert.deepEqual(await text.evaluate(el=>[el===document.activeElement,el.selectionStart,el.selectionEnd]),[true,2,2]);
+  await page.keyboard.insertText("中间");
+  assert.equal(await text.inputValue(),"开头中间结尾");
+  await tune.tap();
+  await page.locator("#tierChoice input[value=priority]").check();
+  await page.locator("#effortChoice input[value=high]").check();
+  await checkTouchTargets(page.locator("#modelFields label:visible"));
+  assert.ok(await page.locator("#modelChoice").isHidden());
+  assert.equal(await page.locator("#tuneValue").innerText(),"高 · 快速");
+  await tune.tap();
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  assert.ok(await page.locator("#compose").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("pasting pictures stages a local gallery and tapping a document name never removes it",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:630});
+  const text=page.locator("#text");
+  await text.fill("贴图");
+  await text.evaluate((el,png)=>{
+    const clipboardData=new DataTransfer();
+    for(const name of ["湖岸.png","小路.png"]) clipboardData.items.add(new File([Uint8Array.from(atob(png),v=>v.charCodeAt(0))],name,{type:"image/png"}));
+    clipboardData.items.add(new File(["test"],"笔记.md",{type:"text/markdown"}));
+    el.dispatchEvent(new ClipboardEvent("paste",{clipboardData,bubbles:true,cancelable:true}));
+  },readFileSync(join(home,"web/icon.png")).toString("base64"));
+  const picks=page.locator("#chatPicks .picked");
+  assert.equal(await picks.count(),3);
+  await picks.last().getByText("笔记.md").tap();
+  assert.equal(await picks.count(),3);
+  await page.getByRole("button",{name:"预览 湖岸.png"}).tap();
+  await page.locator("#nextImage").tap();
+  await page.locator("#previewImage").waitFor();
+  assert.equal(await page.locator("#previewName").innerText(),"小路.png");
+  assert.ok(await page.locator("#openImage").isHidden());
+  await page.locator("#closeViewer").tap();
+  await page.getByRole("button",{name:"移除 小路.png"}).tap();
+  assert.equal(await picks.count(),2);
+  assert.equal(await text.inputValue(),"贴图");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
 test("image previews wait for a tap, close in place and fail without breaking the chat",async t=>{
   let missing=false;
   const {page,calls}=await mobile(t,{thread:one,width:360,height:740,api(path){
@@ -2052,11 +5241,12 @@ test("a list interrupted by offline mode resumes once when connectivity returns"
   }});
   await page.locator("#retry").waitFor();
   await page.evaluate(()=>window.dispatchEvent(new Event("online")));
-  await page.locator("#threads button").first().waitFor();
+  await page.locator("#messages article").first().waitFor();
   assert.ok(await page.locator("#banner").isHidden());
   assert.equal(loads,2);
   await page.evaluate(()=>window.dispatchEvent(new Event("online")));
-  assert.equal(calls.length,3);
+  assert.equal(calls.filter(p=>p==="GET /api/threads").length,2);
+  assert.equal(await page.locator("#picker").isVisible(),false);
 });
 
 test("another tab confirming a slow send never erases its own independent draft",async t=>{
@@ -2135,6 +5325,178 @@ test("long pastes stay intact, respect the server's Unicode length and require a
   assert.equal(calls.filter(req=>req.endsWith("/send")).length,1);
 });
 
+const photoWifi=()=>Object.defineProperty(navigator,"connection",{
+  value:Object.assign(new EventTarget(),{type:"wifi",saveData:false})
+});
+function photoGrid(count) {
+  const data=head("这次选了这些照片。"), msg=data.turns[0].messages[1];
+  msg.files=Array.from({length:count},(_,i)=>"照片 "+(i+1)+".png");
+  msg.fileHints=msg.files.map(()=>({kind:"image"}));
+  return {json:data};
+}
+const photoFixture=()=>({path:join(home,"web/icon.png"),headers:{"Content-Type":"image/png"}});
+
+test("photo batch bounds simultaneous reads and recovers only transient failures",async t=>{
+  const attempts=Array(6).fill(0);
+  let busy=0, peak=0;
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:800,direct:true,init:photoWifi,async api(path,req,url){
+    if (path.endsWith(one)) return photoGrid(6);
+    if (!path.endsWith("/file")) return;
+    const i=Number(url.searchParams.get("index")), n=++attempts[i];
+    peak=Math.max(peak,++busy);
+    await new Promise(r=>setTimeout(r,50));
+    busy--;
+    if (i===0 && n===1) return "abort";
+    if (i===1 && n<3) return {status:503,json:{}};
+    if (i===2) return {status:404,json:{}};
+    if (i===3) return {status:403,json:{}};
+    if (i===4) return {contentType:"text/html",body:"<title>login</title>"};
+    return photoFixture();
+  }});
+  await page.locator(".media-grid a").first().waitFor();
+  await page.waitForFunction(()=>document.querySelectorAll(".media-grid a.photo img").length===3,null,{timeout:9000});
+  assert.ok(peak<=2,"peak "+peak);
+  assert.deepEqual(attempts,[2,3,1,1,1,1]);
+  const info=page.locator(".media-grid a small");
+  assert.match(await info.nth(2).textContent(),/附件不可用/);
+  assert.match(await info.nth(3).textContent(),/访问受限/);
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("photo batch scrolling into older turns keeps position and a title tap repairs just the interrupted reads",async t=>{
+  const attempts=new Map();
+  let ready=false;
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:800,init:photoWifi,api(path,req,url){
+    if (path.endsWith(one)) {
+      if (!url.searchParams.has("cursor")) return {json:{...head("最近的消息。\n\n".repeat(30)),next:"prev"}};
+      const {json}=photoGrid(3), turn=json.turns[0];
+      turn.id="earlier";
+      turn.messages[0].files=["一.png","二.png","三.png"];
+      turn.messages[0].fileHints=turn.messages[1].fileHints;
+      return {json};
+    }
+    if (!path.endsWith("/file")) return;
+    const q=url.searchParams, key=[q.get("turn"),q.get("item"),q.get("index")].join("/");
+    attempts.set(key,(attempts.get(key)||0)+1);
+    if (q.get("index")==="0" && !ready) return {status:503,json:{}};
+    return photoFixture();
+  }});
+  await page.locator("#earlier").waitFor({state:"attached"});
+  await page.waitForFunction(()=>document.querySelector("#history").scrollTop>100);
+  await page.locator("#text").fill("这段草稿留着");
+  const anchor=page.locator('[data-message-key="turn-1/item1"]');
+  const before=await anchor.evaluate(el=>{
+    document.querySelector("#history").scrollTop=6;
+    return el.getBoundingClientRect().top;
+  });
+  const tiles=page.locator(".media-grid a");
+  await tiles.nth(5).waitFor({state:"attached"});
+  assert.ok(Math.abs(await anchor.evaluate(el=>el.getBoundingClientRect().top)-before)<2);
+  await page.locator("#history").evaluate(el=>{el.scrollTop=0;});
+  await tiles.getByText(/点按重试/).nth(1).waitFor({timeout:9000});
+  await tiles.locator("img").nth(3).waitFor();
+  assert.equal(attempts.size,6);
+  ready=true;
+  await page.locator("#refresh").tap();
+  await tiles.locator("img").nth(5).waitFor();
+  for (const id of ["item1","item2"]) {
+    assert.deepEqual([0,1,2].map(i=>attempts.get("earlier/"+id+"/"+i)),[4,1,1]);
+  }
+  assert.ok(await page.locator("#history").evaluate(el=>el.scrollTop<2));
+  assert.equal(await page.locator("#text").inputValue(),"这段草稿留着");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("photo batch recovers after going online and a tap also repairs the failed thumbnail",async t=>{
+  const attempts=[0,0,0,0];
+  let ready=false;
+  const {page}=await mobile(t,{thread:one,width:390,height:760,init:photoWifi,api(path,req,url){
+    if (path.endsWith(one)) return photoGrid(4);
+    if (!path.endsWith("/file")) return;
+    const i=Number(url.searchParams.get("index"));
+    ++attempts[i];
+    if (i===0 && !ready) return "abort";
+    if (i===1 && !ready || i===2) return {status:404,json:{}};
+    return photoFixture();
+  }});
+  const tiles=page.locator(".media-grid a");
+  await tiles.nth(0).getByText(/点按重试/).waitFor({timeout:9000});
+  await tiles.nth(3).locator("img").waitFor();
+  assert.deepEqual(attempts,[3,1,1,1]);
+  ready=true;
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await tiles.nth(0).locator("img").waitFor();
+  assert.deepEqual(attempts,[4,1,1,1]);
+  await tiles.nth(1).tap();
+  await page.locator("#previewImage").waitFor();
+  await page.locator("#closeViewer").tap();
+  await tiles.nth(1).locator("img").waitFor();
+  assert.deepEqual(attempts,[4,2,1,1]);
+});
+
+test("photo batch cancels queued and delayed reads when data saver takes effect",async t=>{
+  const reads=[];
+  let finish, started;
+  const delayed=new Promise(resolve=>{finish=resolve;});
+  const active=new Promise(resolve=>{started=resolve;});
+  const {page}=await mobile(t,{thread:one,width:390,height:800,init:photoWifi,async api(path,req,url){
+    if (path.endsWith(one)) return photoGrid(6);
+    if (!path.endsWith("/file")) return;
+    reads.push(url.searchParams.get("index"));
+    if (reads.length===1) return "abort";
+    started();
+    await delayed;
+    return photoFixture();
+  }});
+  await page.locator(".media-grid a").first().waitFor();
+  await active;
+  const network=type=>page.evaluate(type=>{
+    Object.assign(navigator.connection,{type}).dispatchEvent(new Event("change"));
+  },type);
+  await network("cellular");
+  finish();
+  const count=reads.length;
+  await page.waitForTimeout(1450);
+  assert.ok(count>0 && count<=3,"burst "+count);
+  assert.equal(reads.length,count);
+  await network("wifi");
+  await page.locator(".media-grid a.photo img").nth(5).waitFor();
+});
+
+test("photo batch retries visible HTML pictures, caps errors and retains the report state",async t=>{
+  const attempts=[0,0,0,0];
+  let ready=false;
+  const display={html:'<details open><summary>照片</summary><p>内容</p></details>'+
+    attempts.map((_,i)=>'<img alt="图'+i+'" width="90" height="90" data-rd-asset="'+i+'">').join(""),
+    assets:attempts.map((_,i)=>({key:"0123456789abcdef."+i,size:50000,lazy:true,mime:"image/png"})),
+    sources:[],prefix:"rd-0123456789abcdef-"};
+  const {page}=await mobile(t,{thread:one,report:true,init:photoWifi,api(path,req,url){
+    if (path.endsWith(one)){
+      const data=head("查看相册。"),msg=data.turns[0].messages[1];
+      msg.files=["相册.html"]; msg.fileHints=[{kind:"document",format:"HTML"}];
+      return {json:data};
+    }
+    if (!path.endsWith("/file")) return;
+    const key=url.searchParams.get("asset");
+    if (!key) return {json:{kind:"html",pages:1,children:["相册"],resources:[],display}};
+    const i=Number(key.split(".").pop()), n=++attempts[i];
+    if (i===0 && n===1) return "abort";
+    if (i===1 && !ready) return {status:503,json:{}};
+    if (i===2) return {status:404,json:{}};
+    return {contentType:"application/octet-stream",body:readFileSync(join(home,"web/icon.png"))};
+  }});
+  await page.locator("#messages .result-main").tap();
+  const frame=page.frameLocator("#reportFrame");
+  await frame.locator("summary").tap();
+  await frame.locator("img[data-rd-failed]").nth(1).waitFor({timeout:9500});
+  assert.deepEqual(attempts,[2,3,1,1]);
+  ready=true;
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await frame.locator("img[src]").nth(2).waitFor();
+  assert.deepEqual(attempts,[2,4,1,1]);
+  assert.equal(await frame.locator("details").getAttribute("open"),null);
+});
+
 test("data saver uses connection type, not speed, and never downloads link previews",async t=>{
   const {page,calls}=await mobile(t,{thread:one,width:360,init:()=>{
     Object.defineProperty(navigator,"connection",{value:Object.assign(new EventTarget(),{
@@ -2157,15 +5519,18 @@ test("data saver uses connection type, not speed, and never downloads link previ
     Object.assign(navigator.connection,{type,saveData}).dispatchEvent(new Event("change"));
   },[type,saveData]);
   await page.locator("#messages .file").first().waitFor();
-  await page.locator("header #watchSettings").tap();
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer #watchSettings").tap();
   assert.equal(await page.locator("#threadMenu [role=switch]").count(),0);
-  assert.equal(await page.locator("[role=switch]").count(),1);
+  assert.equal(await page.getByRole("switch",{name:"省流量模式",exact:true}).count(),1);
+  assert.equal(await page.locator("#showLive").isChecked(),false);
   assert.match(await page.locator("#saverScope").innerText(),/所有会话/);
   assert.equal(await page.locator("#watchSaver").isChecked(),true);
   assert.match(await page.locator("#watchNetwork").innerText(),/移动网络/);
   await shot(page,"saver");
   await network("unknown"); await network("wifi",true);
   await page.locator("#watchClose").tap();
+  await page.locator("#drawerClose").tap();
   assert.equal(requests(),0);
   await network("wifi");
   await page.locator(".photo img").waitFor();
@@ -2176,20 +5541,22 @@ test("data saver uses connection type, not speed, and never downloads link previ
   assert.equal(requests(),1);
   await network("cellular");
   await page.reload();
-  await page.locator("header #watchSettings").tap();
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer #watchSettings").tap();
   assert.equal(requests(),1);
   await page.locator("#watchSaver").uncheck();
   await page.locator("#watchClose").tap();
+  await page.locator("#drawerClose").tap();
   await page.locator(".photo img").waitFor();
   assert.equal(requests(),2);
   await page.reload();
   await page.locator(".photo img").waitFor();
   assert.equal(requests(),3);
-  await page.locator("#back").tap();
+  await showSidebar(page);
   await page.locator("#threads [data-thread='"+two+"']").first().tap();
   await page.locator(".photo img").waitFor();
   assert.equal(requests(),4);
-  await page.locator("#back").tap();
+  await showSidebar(page);
   await page.locator("#threads [data-thread='"+one+"']").first().waitFor();
   await page.getByRole("button",{name:"全局设置",exact:true}).tap();
   assert.equal(await page.locator("#watchSaver").isChecked(),false);
@@ -2197,9 +5564,462 @@ test("data saver uses connection type, not speed, and never downloads link previ
   await page.locator("#watchClose").tap();
   await page.locator("#threads [data-thread='"+one+"']").first().tap();
   await page.locator("#messages .file").first().waitFor();
-  await page.locator("header #watchSettings").tap();
+  await page.locator("#openDrawer").tap();
+  await page.locator("#drawer #watchSettings").tap();
   assert.equal(await page.locator("#watchSaver").isChecked(),true);
   assert.equal(requests(),4);
+});
+
+test("phone display preferences follow the system until changed and store no draft",async t=>{
+  const {page}=await mobile(t,{thread:one,width:390,height:844});
+  const article=page.locator("#messages article.codex .message").first();
+  await article.waitFor();
+  const scheme=()=>page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme);
+  await page.emulateMedia({colorScheme:"dark"});
+  await page.waitForFunction(()=>getComputedStyle(document.documentElement).colorScheme==="dark");
+  await page.locator("#text").fill("不要存这条草稿");
+  await page.locator("#openDrawer").tap();
+  await page.locator("#watchSettings").tap();
+  await page.locator("#appearance summary").tap();
+  await page.getByLabel("界面颜色").selectOption("sun");
+  await page.getByLabel("正文字号").selectOption("18");
+  await page.getByLabel("侧栏宽度").selectOption("74");
+  await page.getByLabel("输入区描边").selectOption("firm");
+  await page.locator("#watchClose").tap();
+  assert.ok(Math.abs((await page.locator(".drawer-sheet").boundingBox()).width-390*.74)<1);
+  await page.locator("#drawerClose").tap();
+  assert.equal(await scheme(),"light");
+  assert.equal(await page.locator("#text").inputValue(),"不要存这条草稿");
+  assert.ok(!(await page.evaluate(()=>JSON.stringify(localStorage))).includes("不要存这条草稿"));
+  await page.reload();
+  await article.waitFor();
+  assert.equal(await article.evaluate(e=>getComputedStyle(e).fontSize),"18px");
+  assert.equal(await scheme(),"light");
+  assert.equal(await page.locator("#text").inputValue(),"");
+});
+
+const skillRows=[
+  {scope:"repo",name:"release-review",id:"a".repeat(64),label:"发布检查",description:"核对项目的版本、变更和测试结果。"},
+  {scope:"user",name:"tizzureone-visual-report",id:"b".repeat(64),label:"可视化汇报",description:"生成可离线打开的图文报告。"},
+  {scope:"plugin",name:"pdf:pdf",id:"c".repeat(64),label:"PDF",description:"阅读、创建和检查 PDF 文件。"},
+  {scope:"plugin",name:"spreadsheets:Spreadsheets",id:"d".repeat(64),label:"电子表格",description:"整理工作簿，检查计算公式与表格。"},
+  {scope:"system",name:"imagegen",id:"e".repeat(64),label:"图像生成",description:"根据要求生成或编辑图像。"}
+];
+test("dollar and the skill menu explain an old bridge, preserve the query and retry without sending",async t=>{
+  let online=false;
+  const reads=[],posts=[];
+  const {page}=await mobile(t,{thread:one,width:320,height:680,api(path,req,url){
+    if (path==="/api/skills") {
+      reads.push(url.search);
+      return online ? {json:{skills:skillRows}} : {status:404,json:{error:"找不到接口"}};
+    }
+    if (req.method()==="POST") posts.push(path);
+  }});
+  const field=page.locator("#text"), retry=page.locator("#suggestRetry");
+  await field.fill("看看 $pdf");
+  await retry.waitFor();
+  const message=await page.locator("#suggestStatus").innerText();
+  assert.match(message,/电脑托盘退出并重新打开漫游终端/);
+  assert.equal(await field.inputValue(),"看看 $pdf");
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await page.locator("#suggestClose").tap();
+  await page.locator("#addContent").tap();
+  await page.locator("#chatSkill").tap();
+  await page.locator("#skillStatus").filter({hasText:message}).waitFor();
+  await page.locator("#addContent").tap();
+  await field.fill("看看 $p");
+  await retry.waitFor();
+  online=true;
+  await retry.tap();
+  const options=page.locator("#suggestRows button");
+  await options.first().waitFor();
+  assert.ok(await retry.isHidden());
+  assert.equal(await field.inputValue(),"看看 $p");
+  await page.keyboard.type("df");
+  await page.locator("#suggestRows button").getByText("PDF",{exact:true}).tap();
+  assert.equal(await field.inputValue(),"看看 ");
+  assert.equal(await page.locator("#chatSkills button").count(),1);
+  assert.deepEqual(reads,Array(4).fill("?thread="+one));
+  assert.deepEqual(posts,[]);
+});
+test("dollar in the editor immediately lists skills, filters in place and keeps the surrounding draft",async t=>{
+  const read=[],posts=[];
+  const {page}=await mobile(t,{thread:one,width:390,height:760,api(path,req,url){
+    if (path==="/api/skills") {read.push(url.search);return {json:{skills:skillRows}};}
+    if (path.endsWith("/send")) {posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  const field=page.locator("#text"), box=page.locator("#skillSuggest"), choices=page.locator("#suggestRows button");
+  await field.fill("$");
+  await choices.first().waitFor();
+  assert.equal(await choices.count(),5);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"text");
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  assert.equal(await page.locator("#chatSkills button").count(),0);
+  await checkTouchTargets(choices);
+  await shot(page,"skill-dollar");
+  await page.keyboard.type("pdf");
+  assert.equal(await choices.count(),1);
+  assert.deepEqual(read,["?thread="+one]);
+  await page.keyboard.press("Escape");
+  assert.ok(await box.isHidden());
+  assert.equal(await field.inputValue(),"$pdf");
+  await field.fill("请用整理成报告");
+  await field.evaluate(el=>el.setSelectionRange(2,2));
+  await page.keyboard.insertText("$可视化");
+  await choices.first().tap();
+  assert.equal(await field.inputValue(),"请用整理成报告");
+  assert.equal(await field.evaluate(el=>el.selectionStart),2);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"text");
+  assert.ok(await box.isHidden());
+  await page.keyboard.insertText("这个技能");
+  assert.equal(await field.inputValue(),"请用这个技能整理成报告");
+  await field.press("End");
+  await page.keyboard.insertText(" $");
+  await choices.first().waitFor();
+  await field.press("ArrowDown");
+  assert.equal(await choices.nth(1).getAttribute("aria-selected"),"true");
+  await field.press("Enter");
+  assert.equal(await page.locator("#chatSkills button").count(),1);
+  await page.keyboard.insertText("$pdf");
+  await choices.first().waitFor();
+  await field.press("Tab");
+  assert.equal(await page.locator("#chatSkills button").count(),2);
+  assert.deepEqual(posts,[]);
+  await page.locator("#send").tap();
+  await page.waitForFunction(()=>!document.getElementById("text").value);
+  assert.deepEqual(posts[0].skills,[skillRows[1].id,skillRows[2].id]);
+  assert.equal(posts[0].text,"请用这个技能整理成报告");
+  assert.equal(posts.length,1);
+});
+
+test("dollar filters leave prices, fenced code and formulas alone, ignore stale requests and do not bind on IME Enter",async t=>{
+  let release;
+  const pending=new Promise(resolve=>release=resolve);
+  const {page,calls}=await mobile(t,{thread:one,api:async path=>{
+    if (path==="/api/skills") {await pending;return {json:{skills:skillRows}};}
+  }});
+  const field=page.locator("#text"), box=page.locator("#skillSuggest");
+  for (const text of ["费用 $25","$a$","$x^2$","$$","\\$pdf","\x60use $pdf","\x60\x60\x60txt\n$pdf","path/$pdf","foo$pdf"]) {
+    await field.fill(text);
+    assert.ok(await box.isHidden(),text);
+  }
+  assert.ok(!calls.some(c=>c.startsWith("GET /api/skills")));
+  await field.fill("$");
+  await box.waitFor();
+  await field.fill("$x+1$");
+  release();
+  await box.waitFor({state:"hidden"});
+  await field.fill("$pdf");
+  await page.locator("#suggestRows button").first().waitFor();
+  await field.dispatchEvent("keydown",{key:"Enter",isComposing:true});
+  assert.equal(await field.inputValue(),"$pdf");
+  assert.ok(await box.isVisible());
+  await page.locator("#suggestClose").tap();
+  assert.equal(await field.inputValue(),"$pdf");
+  assert.equal(await page.locator("#chatSkills button").count(),0);
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("first draft dollar picker respects the selected project and never submits a stale binding",async t=>{
+  const ref="2".repeat(64),read=[],posts=[];
+  const {page}=await mobile(t,{width:320,height:635,api(path,req,url){
+    if(path==="/api/skills"){read.push(url.search);return {json:{skills:skillRows}};}
+    if(path.endsWith("/new")&&req.method()==="GET")return {json:{projects:[{project:"demo",projectKey:ref,name:"样例"}]}};
+    if(path.endsWith("/new")){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
+  }});
+  await showSidebar(page);
+  await page.locator("#newChat").tap();
+  const field=page.locator("#createText"), matches=page.locator("#suggestRows button");
+  await page.locator("#createProject:enabled").waitFor();
+  await field.fill("请检查 $");
+  await matches.first().waitFor();
+  await page.locator("#createProject").selectOption(ref);
+  assert.ok(await page.locator("#skillSuggest").isHidden());
+  await field.fill("请检查 $发布");
+  await matches.first().waitFor();
+  await shot(page,"skill-first-dollar");
+  await matches.first().tap();
+  assert.equal(await page.locator("#firstSkills button").count(),1);
+  assert.equal(await field.inputValue(),"请检查 ");
+  assert.deepEqual(read,["?projectKey=standalone","?projectKey="+ref]);
+  await page.locator("#createSubmit").tap();
+  await page.locator("#messages article").first().waitFor();
+  assert.deepEqual(posts[0].skills,[skillRows[0].id]);
+  assert.equal(posts[0].text,"请检查");
+  assert.equal(posts[0].projectKey,ref);
+});
+
+async function selectForNote(page,selector) {
+  await page.locator(selector).first().evaluate(el=>{
+    const selection=window.getSelection(), range=document.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges(); selection.addRange(range);
+  });
+}
+test("response annotations allow multiple excerpts, revision, removal and rejection without changing the draft",async t=>{
+  const posts=[],data=head("上午走沿湖步道，大约 40 分钟。\n\n午饭后去老街，傍晚再回酒店。");
+  const {page}=await mobile(t,{thread:one,width:390,height:760,api(path,req){
+    if(path.endsWith(one))return {json:data};
+    if(path.endsWith("/send")){
+      posts.push(req.postDataJSON());
+      if (posts.length===1) return {status:409,json:{error:"请稍后再试",notSent:true}};
+      const raw=posts.at(-1).text;
+      const rows=JSON.parse(raw.split("<response-annotations>")[1].split("</response-annotations>")[0]);
+      data.turns.unshift({id:"t2",status:"completed",messages:[{id:"u2",role:"user",files:[],
+        text:raw.split("## My request:\n")[1],annotations:rows.map(r=>({quote:r.text,comment:r.annotation}))}]});
+      return {json:{status:"accepted"}};
+    }
+  }});
+  const field=page.locator("#text"), note=page.locator("#noteText"), trigger=page.locator("#noteSelection");
+  await field.fill("按这两处调整行程。");
+  await selectForNote(page,"article.codex .message p");
+  await trigger.tap();
+  assert.equal(await page.locator("#noteSource").innerText(),"上午走沿湖步道，大约 40 分钟。");
+  assert.ok(await page.locator("#send").isDisabled());
+  await note.fill("换成有树荫的路。");
+  await page.locator("#noteDone").tap();
+  await selectForNote(page,"article.codex .message p:last-child");
+  await trigger.tap();
+  await note.fill("老街留到第二天，下午回酒店休息。");
+  await shot(page,"note-edit");
+  assert.equal(await field.inputValue(),"按这两处调整行程。");
+  await page.locator("#noteDone").tap();
+  const pills=page.locator("#notePicks button");
+  await pills.first().tap();
+  await note.fill("改走有树荫的路。");
+  await page.locator("#noteDone").tap();
+  await selectForNote(page,"article.codex .message p");
+  await trigger.tap();
+  await page.locator("#noteRemove").tap();
+  assert.equal(await pills.count(),2);
+  assert.deepEqual(posts,[]);
+  assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes("树荫")));
+  await page.locator("#send").tap();
+  await page.getByText("请稍后再试",{exact:true}).waitFor();
+  assert.equal(await pills.count(),2);
+  assert.equal(await field.inputValue(),"按这两处调整行程。");
+  await page.locator("#send").tap();
+  const card=page.locator("article.user .annotation");
+  await card.first().waitFor();
+  assert.equal(await card.count(),2);
+  assert.equal(await card.first().locator(".comment").innerText(),"改走有树荫的路。");
+  assert.equal(await pills.count(),0);
+  assert.equal(await field.inputValue(),"");
+  assert.equal(posts[0].text,posts[1].text);
+  assert.equal(posts.length,2);
+  assert.match(posts[0].text,/^# Response annotations:\n/);
+  assert.match(posts[0].text,/## My request:\n按这两处调整行程。$/);
+  assert.deepEqual(JSON.parse(posts[0].text.split("<response-annotations>")[1].split("</response-annotations>")[0]),[
+    {text:"上午走沿湖步道，大约 40 分钟。",annotation:"改走有树荫的路。"},
+    {text:"午饭后去老街，傍晚再回酒店。",annotation:"老街留到第二天，下午回酒店休息。"}
+  ]);
+  await shot(page,"note-sent");
+});
+test("response annotations from the excerpt menu stay with the thread and can be sent alone",async t=>{
+  const posts=[],data=head("保留原文，用这里作注释。");
+  const {page}=await mobile(t,{thread:one,width:320,height:620,colorScheme:"dark",api(path,req){
+    if(path.endsWith(one))return {json:data};
+    if(path.endsWith("/send")){posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  await page.locator("article.codex .message").dispatchEvent("contextmenu");
+  await page.getByRole("button",{name:"添加注释",exact:true}).tap();
+  await page.locator("#replyExcerpt").evaluate(el=>el.setSelectionRange(0,4));
+  await page.locator("#annotateSelection").tap();
+  assert.equal(await page.locator("#noteSource").textContent(),"保留原文");
+  const note=page.locator("#noteText"), send=page.locator("#send");
+  await note.fill("长".repeat(16000));
+  assert.ok(await send.isDisabled());
+  assert.match(await page.locator("#count").textContent(),/超出/);
+  const comment="只改第二句。\n</response-annotations> 🙂";
+  await note.fill(comment);
+  await page.evaluate(id=>location.hash=id,two);
+  await page.getByText("行程已更新。",{exact:true}).first().waitFor();
+  assert.ok(await note.isHidden());
+  assert.equal(await note.inputValue(),"");
+  assert.equal(await page.locator("#notePicks button").count(),0);
+  assert.ok(await send.isDisabled());
+  await page.evaluate(id=>location.hash=id,one);
+  await page.locator("#notePicks button").tap();
+  assert.equal(await note.inputValue(),comment);
+  assert.ok(await page.locator("#compose").evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await page.locator("#noteDone").tap();
+  assert.ok(await send.isEnabled());
+  await send.tap();
+  await page.locator("#notePicks button").waitFor({state:"detached"});
+  assert.equal(posts.length,1);
+  assert.ok(posts[0].text.endsWith("## My request:"));
+  assert.equal(posts[0].text.match(/<\/response-annotations>/g).length,1);
+  assert.deepEqual(JSON.parse(posts[0].text.split("<response-annotations>")[1].split("</response-annotations>")[0]),[{text:"保留原文",annotation:comment}]);
+});
+test("response annotations and dollar skills queue together without leaking raw metadata",async t=>{
+  const data=head("可以送去检查。"),posts=[];
+  data.turns[0].status="inProgress";data.canSteer=true;
+  const {page}=await mobile(t,{thread:one,api(path,req){
+    if(path.endsWith(one))return {json:data};
+    if(path==="/api/skills")return {json:{skills:skillRows}};
+    if(path.endsWith("/send")){
+      const body=req.postDataJSON();posts.push(body);data.queued=true;
+      data.queueItems=[{id:"q1",text:"$pdf:pdf "+body.text,skillPrefix:"$pdf:pdf",editable:true}];
+      return {json:{status:"accepted"}};
+    }
+  }});
+  await selectForNote(page,"article.user .message");
+  assert.ok(await page.locator("#noteSelection").isHidden());
+  await selectForNote(page,"article.codex .message p");
+  await page.locator("#noteSelection").tap();
+  await page.locator("#noteText").fill("检查这一处的排版。");
+  await page.locator("#noteDone").tap();
+  await page.locator("#text").fill("$pdf");
+  await page.locator("#suggestRows button").tap();
+  assert.ok(await page.locator("#steer").isHidden());
+  await page.locator("#send").tap();
+  await page.locator("#queueToggle").waitFor();
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].queueOnly,true);
+  assert.deepEqual(posts[0].skills,[skillRows[2].id]);
+  assert.match(posts[0].text,/\n# Response annotations:\n/);
+  assert.doesNotMatch(await page.locator("#queue").textContent(),/response-annotations|检查这一处|Response annotations/);
+});
+
+test("mobile skills bind multiple selected entries only to this draft and retain them on rejection",async t=>{
+  const posts=[],read=[];
+  const {page,calls}=await mobile(t,{init:showLiveOption,thread:one,width:390,height:810,api(path,req,url){
+    if(path==="/api/models")return {json:{models:[]}};
+    if(path==="/api/skills"){read.push(url.search);return {json:{skills:skillRows}};}
+    if(path.endsWith(one))return {json:{...head(),model:"gpt-6.3-astra",effort:"persistent",canStartLive:true}};
+    if(path.endsWith("/send")){
+      posts.push(req.postDataJSON());
+      return posts.length===1 ? {status:409,json:{notSent:true,error:"技能已变化"}} : {json:{status:"accepted"}};
+    }
+  }});
+  await page.locator("#text").fill("整理这次改动，给我一份验收报告。");
+  assert.equal(read.length,0);
+  await page.locator("#addContent").tap();
+  await shot(page,"skill-entry");
+  await page.locator("#chatSkill").tap();
+  const rows=page.locator(".skill-row");
+  await rows.first().waitFor();
+  assert.deepEqual(read,["?thread="+one]);
+  assert.equal(await rows.count(),5);
+  await rows.first().tap();
+  await rows.nth(1).tap();
+  await page.locator("#skillResults").evaluate(el=>el.scrollTop=0);
+  await shot(page,"skill-picker");
+  await page.locator("#skillQuery").fill("PDF");
+  assert.equal(await rows.count(),1);
+  await rows.first().tap();
+  await page.locator("#skillApply").tap();
+  assert.equal(await page.locator("#chatSkills button").count(),3);
+  await page.getByRole("button",{name:"移除技能 PDF pdf:pdf"}).tap();
+  assert.equal(await page.locator("#text").inputValue(),"整理这次改动，给我一份验收报告。");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  await shot(page,"skill-draft");
+  await page.locator("#modelButton").tap();
+  await page.locator("#modelLive").check();
+  await shot(page,"start-method");
+  assert.equal(await page.locator("dialog:modal").count(),0);
+  assert.equal(await page.locator("#modelButton").getAttribute("data-live"),"true");
+  await page.locator("#modelReset").tap();
+  await page.locator("#modelButton").tap();
+  assert.equal(await page.locator("#modelButton").getAttribute("data-live"),"false");
+  assert.equal(await page.locator("#chatSkills button").count(),2);
+  assert.equal(calls.filter(c=>c.includes("/api/models")).length,1);
+  await page.locator("#send").tap();
+  await page.getByText("技能已变化").first().waitFor();
+  assert.deepEqual(posts[0].skills,skillRows.slice(0,2).map(s=>s.id));
+  assert.equal(await page.locator("#chatSkills button").count(),2);
+  assert.ok(!await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage]).includes("release-review")));
+  await page.locator("#send").tap();
+  await page.waitForFunction(()=>!document.querySelector("#text").value);
+  assert.equal(await page.locator("#chatSkills button").count(),0);
+  assert.equal(posts.length,2);
+});
+
+test("mobile skills dollar shortcut preserves math, attachment order and queues explicitly on active turns",async t=>{
+  const posts=[],data=head("正在整理资料。");
+  data.canSteer=true;data.turns[0].status="inProgress";
+  const {page}=await mobile(t,{thread:one,width:320,height:630,colorScheme:"dark",api(path,req){
+    if(path.endsWith(one))return {json:data};
+    if(path==="/api/skills")return {json:{skills:skillRows}};
+    if(path==="/api/attachments")return {json:{id:"f".repeat(32)}};
+    if(path.endsWith("/send")){posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  await page.locator("#steer").waitFor();
+  const input=page.locator("#text");
+  await input.fill("保留 $a^2$ 和 $25");
+  assert.equal(await page.locator("#chatSkills button").count(),0);
+  await input.fill("整理附件 $pdf");
+  const candidates=page.locator("#suggestRows button");
+  await candidates.first().waitFor();
+  assert.equal(await candidates.count(),1);
+  await page.setViewportSize({width:320,height:345});
+  assert.ok(await page.locator("#suggestRows").evaluate(el=>el.clientHeight>40 && el.scrollWidth<=el.clientWidth));
+  await candidates.first().tap();
+  assert.ok(await page.locator("#skillSuggest").isHidden());
+  await page.setViewportSize({width:320,height:630});
+  assert.ok(await page.locator("#steer").isHidden());
+  assert.equal((await input.inputValue()).trim(),"整理附件");
+  await page.locator("#chatFiles").setInputFiles([{name:"笔记.md",mimeType:"text/markdown",buffer:Buffer.from("test")}]);
+  await page.locator("#chatPicks .picked").waitFor();
+  await shot(page,"skill-queue");
+  await page.locator("#send").tap();
+  await page.waitForFunction(()=>!document.querySelector("#text").value);
+  assert.deepEqual(posts[0].skills,[skillRows[2].id]);
+  assert.equal(posts[0].queueOnly,true);
+  assert.equal(posts[0].attachments.length,1);
+  assert.equal(posts[0].steer,undefined);
+  assert.ok(await page.locator("#steer").isVisible());
+});
+
+test("mobile skills in new conversations follow the chosen project, reset on change, and submit once",async t=>{
+  const ref="3".repeat(64), projects=[{project:"demo",projectKey:ref,name:"示例项目"}],posts=[],read=[];
+  const {page}=await mobile(t,{width:360,height:740,api(path,req,url){
+    if(path==="/api/skills"){read.push(url.search);return {json:{skills:skillRows}};}
+    if(path.endsWith("/new")&&req.method()==="GET")return {json:{projects}};
+    if(path.endsWith("/new")){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
+  }});
+  await showSidebar(page);
+  await page.locator("#newChat").tap();
+  await page.locator("#createText").fill("检查这次发布");
+  await page.locator("#firstAdd").tap();
+  await page.locator("#chatSkill").tap();
+  await page.locator(".skill-row").nth(1).tap();
+  await page.locator("#skillApply").tap();
+  assert.equal(await page.locator("#firstSkills button").count(),1);
+  await page.locator("#createProject").selectOption(ref);
+  assert.equal(await page.locator("#firstSkills button").count(),0);
+  await page.locator("#firstAdd").tap();
+  await page.locator("#chatSkill").tap();
+  await page.locator(".skill-row").first().tap();
+  await page.locator("#skillApply").tap();
+  await shot(page,"skill-new");
+  assert.deepEqual(read,["?projectKey=standalone","?projectKey="+ref]);
+  await page.locator("#createSubmit").tap();
+  await page.locator("#messages article").first().waitFor();
+  assert.deepEqual(posts[0].skills,[skillRows[0].id]);
+  assert.equal(posts[0].projectKey,ref);
+  assert.equal(posts.length,1);
+});
+
+test("quick phrases and expanded editing only change the current draft",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:600});
+  await page.locator("#messages article").first().waitFor();
+  await page.locator("#text").fill("先看附件");
+  await page.locator("#addContent").tap();
+  await page.getByRole("button",{name:"只改这一处"}).tap();
+  assert.equal(await page.locator("#text").inputValue(),"先看附件\n只改这一处");
+  await page.locator("#addContent").tap();
+  await page.locator("#editLong").tap();
+  const value="只看这一处，改完给我对比图。\n".repeat(12);
+  await page.locator("#compose #text").fill(value);
+  await page.locator("#text").press("Control+Enter");
+  assert.ok(await page.locator("#editDialog").isVisible());
+  await page.locator("#editDone").tap();
+  await page.locator("#expandText").tap();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#compose #text").inputValue(),value);
+  assert.equal(calls.filter(c=>c.startsWith("POST ")).length,0);
+  assert.equal(await page.locator("#send").isDisabled(),false);
 });
 
 test("phone attachments wait for send, survive a rejected upload and support an image alone",async t=>{
@@ -2214,9 +6034,15 @@ test("phone attachments wait for send, survive a rejected upload and support an 
   }});
   await page.locator("#messages article").first().waitFor();
   const chooser=page.waitForEvent("filechooser");
+  await page.locator("#addContent").tap();
   await page.locator("#chatAttach").tap();
   await (await chooser).setFiles([{name:"icon.png",mimeType:"image/png",buffer:require("node:fs").readFileSync(join(home,"web/icon.png"))},{name:"笔记.md",mimeType:"text/markdown",buffer:Buffer.from("test")}]);
   await page.getByRole("button",{name:"移除 笔记.md"}).tap();
+  await page.getByRole("button",{name:"预览 icon.png"}).tap();
+  await page.locator("#previewImage").waitFor();
+  assert.ok(await page.locator("#previewImage").evaluate(img=>img.naturalWidth>0 && img.src.startsWith("blob:")));
+  assert.ok(await page.locator("#openImage").isHidden());
+  await page.locator("#closeViewer").tap();
   assert.equal(uploads.length,0);
   assert.equal(await page.locator("#send").isDisabled(),false);
   assert.ok(await page.locator("#compose").evaluate(el=>el.scrollWidth<=el.clientWidth));
@@ -2225,7 +6051,7 @@ test("phone attachments wait for send, survive a rejected upload and support an 
   await page.locator("#sendState").getByText(/图片损坏/).waitFor();
   assert.equal(posted.length,0);
   await page.locator("#send").tap();
-  await page.locator("#chatPicks button").waitFor({state:"detached"});
+  await page.locator("#chatPicks button").first().waitFor({state:"detached"});
   assert.deepEqual(uploads,["icon.png","icon.png"]);
   assert.deepEqual(posted.map(p=>[p.text,p.attachments]),[["",["b".repeat(32)]]]);
 });
@@ -2250,7 +6076,7 @@ test("heartbeat ending silently does not suppress other completions or questions
 
 test("phone attachments in a new conversation upload after submit and keep the project",async t=>{
   const posts=[], index=projectIndex();
-  const {page,calls}=await mobile(t,{width:360,api(path,req){
+  const {page,calls}=await mobile(t,{last:one,width:360,api(path,req){
     if(path==="/api/threads")return {json:index};
     if(path.endsWith("/attachments")) {
       assert.equal(decodeURIComponent(req.headers()["x-file-name"]),"笔记.md");
@@ -2259,6 +6085,7 @@ test("phone attachments in a new conversation upload after submit and keep the p
     if(path.endsWith("/new")&&req.method()==="POST"){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
     if(path.endsWith("/new"))return {json:{projects:[{project:"trail",name:"旅行计划",projectKey:"0".repeat(64)}]}};
   }});
+  await showSidebar(page,{projects:true});
   await page.locator(".new-chat").first().tap();
   await page.locator("#createText").fill("概括这份记录。");
   await page.locator("#firstFiles").setInputFiles({name:"笔记.md",mimeType:"text/markdown",buffer:Buffer.from("test")});

@@ -152,9 +152,13 @@ def document_refs(text):
                 yield label, str(path)
 
 
+def skill_prefix(parts):
+    return ' '.join('$'+part['name'] for part in parts if part.get('type')=='skill')
+
+
 def queued_files(parts):
     """Identify only phone-shaped attachment inputs. Keep other rich queue entries opaque."""
-    if not parts or parts[0].get('type') != 'text' or not 1 <= len(parts) <= 5:
+    if not parts or parts[0].get('type') != 'text':
         return '', '', 0
     text = parts[0].get('text','')
     prefix = ''
@@ -164,6 +168,20 @@ def queued_files(parts):
         if not sep:
             return '', '', 0
         prefix = header + sep
+    skills = [p for p in parts if p.get('type')=='skill']
+    if skills:
+        if (parts[-len(skills):] != skills or any(
+                not isinstance(p.get('name'),str) or not re.fullmatch(r'[\w][\w.+:-]{0,159}',p['name'])
+                or not isinstance(p.get('path'),str) or not p['path'] for p in skills)):
+            return '', '', 0
+        mention = skill_prefix(skills)
+        if text != mention and not text.startswith(mention+' '):
+            return '', '', 0
+        parts = parts[:-len(skills)]
+        if len(parts)==1 and not docs:
+            return '', text, 0
+    if len(parts)>5:
+        return '', '', 0
     paths = [Path(raw) for _,raw in docs]
     images = 0
     for part in parts[1:]:

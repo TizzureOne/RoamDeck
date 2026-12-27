@@ -1,0 +1,76 @@
+@font-face {
+  font-family: RoamDeckUI;
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("deskfont.otf") format("opentype");
+  font-display: swap;
+}
+* { box-sizing: border-box }
+html,body { margin: 0; height: 100%; background: transparent }
+body {
+  padding: 8px;
+  user-select: none;
+  font: 14px/1.4 RoamDeckUI,"Microsoft YaHei UI",sans-serif;
+  color: #f1f4ff;
+}
+main {
+  --light: #b0bbd6;
+  height: 100%;
+  border-radius: 17px;
+  background: #171c30;
+  border: 1px solid #394362;
+  box-shadow: 0 3px 9px #01051a3d;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+[data-tone="on"] { --light: #6fe0b7 }
+[data-tone="busy"] { --light: #b0bcff }
+[data-tone="warn"] { --light: #ffcb82 }
+header {
+  padding: 12px 15px 11px;
+  border-bottom: 1px solid #313959;
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  background: radial-gradient(ellipse at 8% 0%, #30407b85, transparent 90%), #1d243c;
+}
+img { border-radius: 10px; flex: none }
+header > div { min-width: 0; flex: 1 }
+.brand { display: flex; align-items: center; justify-content: space-between; gap: 4px }
+strong { font-size: 15px; letter-spacing: .03em; font-weight: 650 }
+#desktop { color: #c1cbef; font-size: 11.5px }
+p { margin: 4px 0 0; font-size: 12px; color: var(--light); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+p::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 7px 2px 1px; border-radius: 50%; background: currentColor }
+[role="menu"] { padding: 6px }
+button {
+  font: inherit;
+  cursor: pointer;
+  height: 39px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: transparent;
+  border: 0;
+  border-radius: 9px;
+  padding: 0 12px;
+  color: inherit;
+}
+svg { width: 18px; height: 18px; color: #b5c1ff; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linejoin: round; stroke-linecap: round }
+.tail { margin-left: auto; color: #aebada; font-size: 12px }
+svg.tail { width: 15px; height: 15px }
+[role="separator"] { height: 1px; background: #313959; margin: 5px 10px }
+button:disabled { opacity: .55; cursor: default }
+button:enabled:hover,.keyboard button:focus-visible { background: #2a355b; color: #fff }
+button:focus { outline: none }
+.keyboard button:focus-visible { outline: 2px solid #a3b6ff; outline-offset: -2px }
+button:enabled:active { background: #364678 }
+[data-action="quit"] svg { color: #ffaab5 }
+[data-action="quit"]:is(:hover,:focus-visible) { background: #452739; color: #ffbcc6 }
+@media (prefers-reduced-motion:no-preference) {
+  button { transition: background-color .12s, color .12s }
+  main.show { animation: appear .13s ease-out }
+  @keyframes appear { from { transform: translateY(3px); opacity: .65 } to { transform: none; opacity: 1 } }
+}
+@media (forced-colors:active) {
+  main,button:focus-visible { border: 1px solid ButtonText }
+  button:enabled:hover { outline: 1px solid Highlight }
+}

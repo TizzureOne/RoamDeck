@@ -23,6 +23,7 @@ from direct_settings import DirectError, TERMS, PORT, read_config, configure as 
 from lan import LanGateway, firewall, private_networks
 from native import Native, NativeReader
 from ngrok_link import account_settings
+from startup import Startup
 from updates import Updater, UpdateError
 from vendor.bridge_auth import password_record
 from windows_runtime import desktop_paths, desktop_running, desktop_shared, protect
@@ -67,6 +68,9 @@ class Host:
     def __init__(self, state, port=8791):
         self.state, self.port = state, port
         self.updater = Updater(state, atomic)
+        self.startup = Startup(state)
+        self.resume_started = False
+        self.share_deadline = 0
         self.preferences = state / 'desktop-settings.bin'
         self.settings = {}
         self.settings_error = ''
@@ -307,14 +311,17 @@ class Host:
                     if Devices(self.state,Provider(old,self.state).domain,None).view()['devices']:
                         raise DirectError('更换域名前，请先在已授权的浏览器中撤销旧域名的授权。')
                 configure_direct(self.state, fields)
+                self.startup.forget()
             elif action == 'direct_start':
+                self.startup.waiting = False
+                self.startup.error = ''
                 if not self.direct:
                     if not read_config(self.state):
                         raise DirectError('请先设置直连域名。')
                     started_here = not self.gateway
                     self.start(False, backup=True, pairing=True)
                     try:
-                        direct = Direct(self.state, self.gateway, qr_for)
+                        direct = Direct(self.state, self.gateway, qr_for, on_listening=self.startup.listening)
                         direct.start()
                     except Exception:
                         if started_here:
@@ -323,6 +330,7 @@ class Host:
                     self.direct = direct
             elif action == 'direct_stop':
                 self.stop_direct()
+                self.startup.forget()
             elif action == 'direct_retry' and self.direct:
                 self.direct.refresh()
             elif action == 'direct_pair' and self.direct and self.direct.view()['online']:
@@ -344,6 +352,8 @@ class Host:
                 if action == 'direct_remove' and self.direct:
                     raise DirectError('请先关闭直连入口。')
                 ipv6_firewall(action=='direct_allow')
+                if action == 'direct_remove':
+                    self.startup.forget()
             elif action == 'direct_terms':
                 os.startfile(TERMS)
             elif action == 'direct_provider':
@@ -352,6 +362,58 @@ class Host:
                 raise DirectError('当前直连操作不可用，请先确认入口状态。')
         except DirectError as exc:
             raise ActionError(str(exc)) from None
+
+    def start_shared(self, *, automatic=False):
+        paths = desktop_paths()
+        if not paths or desktop_running(paths[0]):
+            raise ActionError('请先从托盘退出 Codex，再点共享启动。')
+        if self.shared_launcher is None or self.shared_launcher.poll() is not None:
+            # The helper lives as long as Desktop, even if RoamDeck is closed.
+            command = [sys.executable, '-I', '-B', str(Path(__file__).with_name('shared_desktop.py'))]
+            if automatic:
+                command.append('--automatic')
+            self.shared_launcher = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def resume(self, begin):
+        """Private shell launch handshake. Status reads and WebView reloads never start services."""
+        prefs = self.startup
+        if begin and not self.resume_started:
+            self.resume_started = True
+            prefs.waiting = bool(prefs.enabled and prefs.host)
+        if not prefs.waiting:
+            return False
+        try:
+            s = self.status()
+            d = s['direct']
+            if d['active']:
+                prefs.waiting = False
+                return False
+            if (not d['configured'] or d['host'] != prefs.host or d['configError'] or d['devicesError']
+                    or s['passwordError'] or s['configError'] or s['bridge'] == 'read'):
+                raise ActionError('未自动恢复直连。请核对原域名、连接设置和浏览器授权。')
+            if d['certStatus'] not in ('valid', 'expiring'):
+                raise ActionError('未自动恢复直连。请先手动开启直连，检查或更新 HTTPS 证书。')
+            if s['desktop'] == 'missing':
+                raise ActionError('未找到 Codex Desktop，无法恢复直连。请先检查安装。')
+            if self.share_deadline and not s['shared']:
+                if time.monotonic() >= self.share_deadline or not s['sharingStarted']:
+                    raise ActionError('共享启动未完成，请检查 Codex 后手动开启直连。')
+                return True
+            if s['desktop'] != 'running' or s['sharingStarted']:
+                if prefs.shared and not s['sharingStarted']:
+                    self.start_shared(automatic=True)
+                    self.share_deadline = time.monotonic() + 55
+                return True
+            self.direct_action('direct_start', {})
+        except ActionError as exc:
+            prefs.error = str(exc)
+        except (OSError, ValueError):
+            prefs.error = '未能自动恢复直连，请打开漫游终端检查连接。'
+        prefs.waiting = False
+        return False
 
     def publish(self):
         config = self.settings.get('account')
@@ -449,9 +511,12 @@ class Host:
             blocker = '请先等漫游终端托管的任务完成。'
         elif shared or starting:
             blocker = '请等任务完成，再从托盘退出共享启动的 Codex。'
+        elif self.startup.waiting:
+            blocker = '请先取消正在等待的直连恢复。'
         elif active or self.gateway:
             blocker = '请先在下方「本机预览与连接控制」停止全部连接。'
         return {'desktop': desktop, 'shared':shared, 'sharingStarted':starting,
+                'startup':self.startup.view(),
                 'update':{**self.updater.view(), 'blocker':blocker},
                 'hostedTasks':hosted, 'activeEntries':active,
                 'bridge': 'off' if not self.gateway else 'read' if self.gateway.read_only else 'write',
@@ -471,7 +536,16 @@ class Host:
             raise ActionError('设置格式无效')
         if self.updater.state == 'installing' and action != 'status':
             raise ActionError('安装程序已启动。')
-        if action in ('update_check','update_download','update_configure','update_install'):
+        if action in ('startup_begin','startup_tick') and not fields:
+            return self.resume(action == 'startup_begin')
+        if action == 'startup_configure':
+            try:
+                self.startup.configure(fields)
+            except ValueError as exc:
+                raise ActionError(str(exc)) from None
+            except OSError:
+                raise ActionError('未能保存启动偏好，请检查当前账户权限和磁盘空间。') from None
+        elif action in ('update_check','update_download','update_configure','update_install'):
             try:
                 snapshot = self.status() if action == 'update_install' else None
                 blocker = snapshot['update']['blocker'] if snapshot else ''
@@ -488,15 +562,9 @@ class Host:
         elif action == 'setup':
             self.setup(fields)
         elif action == 'shared_start':
-            paths = desktop_paths()
-            if fields or not paths or desktop_running(paths[0]):
-                raise ActionError('请先从托盘退出 Codex，再点共享启动。')
-            if self.shared_launcher is None or self.shared_launcher.poll() is not None:
-                # The helper lives as long as Desktop, even if RoamDeck is closed.
-                self.shared_launcher = subprocess.Popen(
-                    [sys.executable, '-I', '-B', str(Path(__file__).with_name('shared_desktop.py'))],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW)
+            if fields:
+                raise ActionError('启动参数无效。')
+            self.start_shared()
         elif isinstance(action,str) and action.startswith('direct_'):
             self.direct_action(action, fields)
         elif action == 'configure':
@@ -517,6 +585,10 @@ class Host:
             self.start(fields.get('readOnly', False))
         elif action == 'stop':
             self.stop()
+            try:
+                self.startup.forget()
+            except DirectError as exc:
+                raise ActionError(str(exc)) from None
         elif action == 'publish':
             self.publish()
         elif action == 'disconnect':
