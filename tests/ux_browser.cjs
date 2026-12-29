@@ -6385,7 +6385,7 @@ test("oversized paste can become a local TXT without moving the request, and res
   await checkTouchTargets(convert);
   await convert.tap();
   assert.equal(await field.inputValue(),prefix+suffix);
-  const undo=page.locator("#chatPicks").getByRole("button",{name:/还原/});
+  const undo=page.locator("#chatPicks").getByRole("button",{name:/长文本\.txt\s*还原正文/});
   await checkTouchTargets(undo);
   await shot(page,"paste-file");
   await undo.tap();
@@ -6467,7 +6467,7 @@ test("oversized first message converts only on request, keeps the project and ne
   await page.locator("#navNew").tap();
   await page.locator("#createProject:enabled").waitFor();
   assert.equal(await page.locator("#createProject").inputValue(),root);
-  await page.locator("#firstPicks").getByRole("button",{name:/还原/}).tap();
+  await page.locator("#firstPicks").getByRole("button",{name:/长文本\.txt\s*还原正文/}).tap();
   assert.equal(await field.inputValue(),text);
   await btn.tap();
   await field.fill("整理这份材料");

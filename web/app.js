@@ -547,7 +547,6 @@ function showFiles(key, locked) {
     if (converted) {
       label.type="button"; label.disabled=locked;
       label.classList.add("restore-text");
-      label.ariaLabel="还原正文 "+file.name;
       label.title="还原到原位，正文已改时追加到末尾";
       info.lastElementChild.textContent="还原正文";
       label.onclick=()=>restoreTextFile(key,file);
@@ -3381,7 +3380,7 @@ async function openLayout(view) {
   frame.title=view.label;
   frame.setAttribute("sandbox","allow-scripts");
   frame.referrerPolicy="no-referrer";
-  frame.src="/report-frame.html?v=0.27.0-ui38";
+  frame.src="/report-frame.html?v=0.27.0-ui39";
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
