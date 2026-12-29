@@ -6183,3 +6183,76 @@ test("first draft survives typing while projects load and a lost lookup never re
   assert.equal(await page.locator("#createText").inputValue(),"保留这个计划和路线");
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
 });
+
+test("map search jumps to the matched reply, keeps question navigation and never joins separate messages",async t=>{
+  const data=head();
+  data.next="older";
+  data.turns[0].messages=[
+    {role:"user",id:"ask",text:"整理周末徒步路线和返程时间",files:[]},
+    {role:"codex",id:"early",text:"先核对沿湖路线，起点在北门。",files:[]},
+    {role:"plan",id:"plan",text:"再确认摆渡车的末班时间。",files:[]},
+    {role:"codex",id:"route",text:"沿湖北行，在木栈道尽头左转。\n\n".repeat(54)+
+      "返程提示：**末班船**在 17:25 开，末班船不等人。\n\n"+"从码头步行到出口。\n\n".repeat(18),files:[]},
+    {role:"codex",id:"final",text:"汇总完成，周末愉快。",files:[]}
+  ];
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:720,api:path=>path.endsWith(one)?{json:data}:null});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  const field=page.locator("#text"), query=page.locator("#findQuery"), list=page.locator("#findResults");
+  await field.fill("把路线发给同行的朋友");
+  await page.locator("#openIndex").tap();
+  await query.fill("末班船");
+  await shot(page,"map-match");
+  assert.equal(await list.locator(".round").count(),1);
+  assert.equal(await list.locator("mark").count(),2);
+  assert.equal(await list.locator("button button").count(),0);
+  const jump=list.getByRole("button",{name:"看回复"});
+  await checkTouchTargets(jump);
+  await jump.tap();
+  await page.locator('article.found[data-message-key="turn-1/route"]').waitFor();
+  const y=await page.locator('article.found .message p').filter({hasText:"17:25"}).boundingBox();
+  const view=await page.locator("#history").boundingBox();
+  assert.ok(y.y>=view.y && y.y+y.height<view.y+view.height,JSON.stringify({y,view}));
+  await shot(page,"map-landed");
+  await page.locator("#openIndex").tap();
+  await query.fill("末班船在 17:25");
+  await jump.focus();
+  data.turns[0].messages.at(-1).text="汇总完成，已更新。";
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.locator("#messages").getByText("汇总完成，已更新。").waitFor({state:"attached"});
+  assert.ok(await jump.evaluate(el=>el===document.activeElement));
+  await page.keyboard.press("Enter");
+  await page.locator("#findDialog").waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(()=>[...CSS.highlights.get("found-text")][0].toString()),"末班船在 17:25");
+  await page.locator("#openIndex").tap();
+  await query.fill("北门。 再确认");
+  assert.equal(await list.locator(".round").count(),0);
+  await query.fill("摆渡车");
+  await list.getByRole("button",{name:"看计划"}).press("Enter");
+  await page.locator("article.plan.found").waitFor();
+  await page.locator("#openIndex").tap();
+  await query.fill("末班船");
+  await query.press("Enter");
+  await page.locator("article.user.found").waitFor();
+  assert.equal(await field.inputValue(),"把路线发给同行的朋友");
+  assert.ok(!calls.some(s=>s.includes("cursor=")||s.startsWith("POST ")));
+});
+
+test("search marks repeated literal hits in bounded previews without changing the number of messages",async t=>{
+  const data=head("图例 [Aa]+ 和 [aA]+ 是原文。\n\n"+"甲".repeat(8000));
+  const {page}=await mobile(t,{thread:one,width:320,height:640,colorScheme:"dark",api:path=>path.endsWith(one)?{json:data}:null});
+  const query=page.locator("#findQuery"), list=page.locator("#findResults");
+  await page.locator("#chatMenu").tap();
+  await page.locator("#findChat").tap();
+  await query.fill("[aa]+");
+  assert.deepEqual(await list.locator("mark").allTextContents(),["[Aa]+","[aA]+"]);
+  assert.equal(await list.locator(".find-hit").count(),1);
+  await query.fill("甲");
+  const marks=await list.locator("mark").count();
+  assert.ok(marks>1 && marks<80);
+  await page.locator("#findClose").tap();
+  await page.locator("#openIndex").tap();
+  await query.fill("[aa]+");
+  assert.equal(await list.locator("mark").count(),2);
+  assert.equal(await list.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  await shot(page,"map-narrow-dark");
+});

@@ -4893,36 +4893,60 @@ function closeFind() {
   $("findResults").replaceChildren();
   $("findQuery").value = $("findStatus").textContent = "";
 }
+function messageMatch(body,query) {
+  // Inline formatting splits a visible phrase into multiple DOM text nodes.
+  // Build offsets only for the chosen message, without changing its markup or selection.
+  const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT), runs=[];
+  let text="", previous;
+  for (let part=walker.nextNode(); part; part=walker.nextNode()) {
+    const block=part.parentElement.closest("p,h3,h4,li,blockquote,pre,th,td,dt,dd");
+    if (block!==previous && text) text+=" ";
+    previous=block;
+    runs.push({part,start:text.length});
+    text+=part.data;
+  }
+  const pos=text.toLocaleLowerCase().indexOf(query);
+  if (pos<0) return;
+  const end=pos+query.length;
+  const first=runs.findLast(run=>run.start<=pos), last=runs.findLast(run=>run.start<end);
+  if (pos-first.start>=first.part.length || end-last.start>last.part.length) return;
+  const formula=first.part.parentElement.closest(".math-inline,.math-block");
+  if (formula) return formula;
+  const range=document.createRange();
+  range.setStart(first.part,pos-first.start);
+  range.setEnd(last.part,end-last.start);
+  return range;
+}
 function locateMessage(card, query) {
   closeFind();
   const box = $("history"), body = card.querySelector(".message");
   let top = card.getBoundingClientRect().top;
   // Scroll to the matching line even when the reply spans several screens.
-  if (body && query) {
-    const walker = document.createTreeWalker(body,NodeFilter.SHOW_TEXT);
-    for (let part = walker.nextNode(); part; part = walker.nextNode()) {
-      const offset = part.data.toLocaleLowerCase().indexOf(query);
-      if (offset < 0 || offset+query.length > part.length) continue;
-      const formula=part.parentElement.closest(".math-inline,.math-block");
-      if (formula) {
-        top=Math.max(top,formula.getBoundingClientRect().top-box.clientHeight/3);
-        break;
-      }
-      const range = document.createRange();
-      range.setStart(part,offset);
-      range.setEnd(part,offset+query.length);
-      top = Math.max(top,range.getBoundingClientRect().top-box.clientHeight/3);
-      if (globalThis.Highlight && CSS.highlights) {
-        const highlight = new Highlight(range);
-        CSS.highlights.set("found-text",highlight);
-        setTimeout(()=>{ if (CSS.highlights.get("found-text") === highlight) CSS.highlights.delete("found-text"); },3000);
-      }
-      break;
+  const match=body && query && messageMatch(body,query);
+  globalThis.CSS?.highlights?.delete("found-text");
+  if (match) {
+    top=Math.max(top,match.getBoundingClientRect().top-box.clientHeight/3);
+    if (match instanceof Range && globalThis.Highlight && CSS.highlights) {
+      const highlight=new Highlight(match);
+      CSS.highlights.set("found-text",highlight);
+      setTimeout(()=>{ if (CSS.highlights.get("found-text")===highlight) CSS.highlights.delete("found-text"); },3000);
     }
   }
   jumpHistory(box.scrollTop+top-box.getBoundingClientRect().top-8);
   card.classList.add("found");
   setTimeout(()=>card.classList.remove("found"),2200);
+}
+// Only mark the bounded excerpt. Repeated single-character searches can match thousands of times.
+function markExcerpt(el,text,query,pos,before,after) {
+  const start=Math.max(0,pos-before), end=pos+query.length+after;
+  const excerpt=text.slice(start,end), lower=excerpt.toLocaleLowerCase();
+  if (start) el.append("…");
+  let from=0;
+  for (let hit=pos-start; hit>=0; hit=lower.indexOf(query,from)) {
+    el.append(excerpt.slice(from,hit),node("mark",excerpt.slice(hit,hit+query.length)));
+    from=hit+query.length;
+  }
+  el.append(excerpt.slice(from)+(text.length>end?"…":""));
 }
 function findMessages() {
   const query = $("findQuery").value.trim().toLocaleLowerCase();
@@ -4943,9 +4967,7 @@ function findMessages() {
       if (pos < 0) continue;
       const hit = node("button","","find-hit");
       const snippet = node("span");
-      const end = pos + query.length;
-      snippet.append((pos>24?"…":"")+text.slice(Math.max(0,pos-24),pos),
-        node("mark",text.slice(pos,end)),text.slice(end,end+48)+(text.length>end+48?"…":""));
+      markExcerpt(snippet,text,query,pos,24,48);
       hit.dataset.key=turn.id+"/"+msg.id;
       hit.append(node("small",msg.questionReplies?.length ? "已回答提问" : msg.role==="user" ? "你" :
         msg.role==="plan" ? "计划" : msg.role==="compaction" ? "上下文" : "Codex"),snippet);
@@ -4976,7 +4998,7 @@ function conversationRounds() {
         .replace(/^#{1,6}\s+/gm,"").replaceAll("**","").replace(/\s+/g," ").trim();
       if (msg.role==="compaction") {
         // A checkpoint has its own jump target. It never ends the current question.
-        last={key,kind:"checkpoint",title:text,reply:""};
+        last={key,kind:"checkpoint",title:text,replies:[]};
         rounds.push(last);
         checkpoints++;
       } else {
@@ -4990,29 +5012,21 @@ function conversationRounds() {
           round={key,kind,title:text || "附件",time:updatedLabel(msg.at),replies:[]};
           if (answer) {
             round.title="已回答 · "+msg.questionReplies.map(pair=>pair.question).join(" ");
-            round.replies.push(msg.questionReplies.map(pair=>pair.answer).join(" · "));
+            round.replies.push({key,text:msg.questionReplies.map(pair=>pair.answer).join(" · ")});
           }
           rounds.push(round);
-        } else if (text) round.replies.push(text);
+        } else if (text) round.replies.push({key,text,role:msg.role});
         last=round;
       }
       if (atAnchor && !current) current=last;
     }
-  }
-  for (const row of rounds) {
-    if (!row.replies) continue;
-    row.reply=row.replies.join(" ");
-    row.preview=row.kind==="answer" ? row.replies[0] : row.replies.at(-1);
   }
   return {rounds,count,guides,checkpoints,current:current || last};
 }
 function mapSnippet(tag,text,query,pos) {
   const el=node(tag);
   if (pos<0) mathText(el,text.slice(0,160));
-  else {
-    const start=Math.max(0,pos-(tag==="strong"?5:12)), end=pos+query.length;
-    el.append((start?"…":"")+text.slice(start,pos),node("mark",text.slice(pos,end)),text.slice(end,end+120));
-  }
+  else markExcerpt(el,text,query,pos,tag==="strong"?5:12,120);
   return el;
 }
 function renderIndex(results,query) {
@@ -5028,8 +5042,9 @@ function renderIndex(results,query) {
   const rows=mapKind==="all" ? rounds : rounds.filter(row=>row.kind===mapKind);
   for (const row of rows) {
     const q=query ? row.title.toLocaleLowerCase().indexOf(query) : -1;
-    const a=query ? row.reply.toLocaleLowerCase().indexOf(query) : -1;
-    if (query && q<0 && a<0) continue;
+    // Keep the reply key. Joining adjacent replies can invent a match at their boundary.
+    const match=query && row.replies.find(part=>part.text.toLocaleLowerCase().includes(query));
+    if (query && q<0 && !match) continue;
     const item=node("button","",query ? "round find-hit" : "round");
     item.type="button";
     item.dataset.key=row.key;
@@ -5040,16 +5055,31 @@ function renderIndex(results,query) {
       item.setAttribute("aria-current","true");
       item.append(node("small","当前"));
     } else if (row.time) item.append(node("small",row.time));
-    if (row.reply) {
-      const reply=mapSnippet("span",a<0 ? row.preview : row.reply,query,a);
+    const preview=match || (row.kind==="answer" ? row.replies[0] : row.replies.at(-1));
+    if (preview) {
+      const reply=mapSnippet("span",preview.text,query,match ? match.text.toLocaleLowerCase().indexOf(query) : -1);
       reply.className="round-reply";
       item.append(reply);
     }
     item.onclick=()=>{
       const card=cards.get(row.key)?.card;
-      if (card) locateMessage(card,"");
+      if (card) locateMessage(card,q>=0 || match?.key===row.key ? query : "");
     };
-    list.append(item);
+    if (match && match.key!==row.key) {
+      const group=node("div","","round-match"), target=node("button","","map-target");
+      group.dataset.key=row.key;
+      target.type="button";
+      target.dataset.key=match.key;
+      const label=match.role==="plan" ? "计划" : "回复";
+      target.title="定位"+label+"中的匹配文字";
+      target.append($("findCurrent").firstElementChild.cloneNode(true),"看"+label);
+      target.onclick=()=>{
+        const card=cards.get(match.key)?.card;
+        if (card) locateMessage(card,query);
+      };
+      group.append(item,target);
+      list.append(group);
+    } else list.append(item);
   }
   results.append(list);
   $("findCurrent").hidden=!current || !map;
@@ -5069,7 +5099,8 @@ $("mapFilters").onclick=event=>{
   revealRound();
 };
 function revealRound() {
-  const list=$("findResults"), current=list.querySelector('[aria-current="true"]');
+  const list=$("findResults"), selected=list.querySelector('[aria-current="true"]');
+  const current=selected?.closest(".round-match") || selected;
   if (!current) { list.scrollTop=0; return; }
   // Keep the previous question visible as a landmark, even on a short screen.
   const previous=current.previousElementSibling;
@@ -5085,7 +5116,10 @@ function refreshFind() {
   findMessages();
   for (const item of list.children) {
     if (item.dataset.key===anchor?.dataset.key) list.scrollTop+=item.getBoundingClientRect().top-offset;
-    if (item.dataset.key===focused) item.focus({preventScroll:true});
+    if (focused) {
+      const buttons=item.matches("button") ? [item] : item.children;
+      for (const button of buttons) if (button.dataset.key===focused) button.focus({preventScroll:true});
+    }
   }
 }
 function openFind(directory,peek=false) {
@@ -5135,12 +5169,13 @@ $("findQuery").oninput = () => {
 $("findCurrent").onclick = () => {
   mapKind="all";
   $("findQuery").value="";
+  indexedRounds=null;
   findMessages();
   revealRound();
   $("findResults").querySelector('[aria-current="true"]')?.focus({preventScroll:true});
 };
 $("findQuery").onkeydown = event => {
-  if (event.key === "Enter" && !event.isComposing) $("findResults").firstElementChild?.click();
+  if (event.key === "Enter" && !event.isComposing) $("findResults").querySelector("button")?.click();
 };
 $("findOlder").onclick = async () => {
   const current = group, before = nextPage;

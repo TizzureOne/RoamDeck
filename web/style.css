@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui32") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui33") format("woff");
   font-display: swap;
 }
 :root {
@@ -1494,6 +1494,15 @@ dialog#findDialog[data-mode=map]:is([open],[data-peek]) {
 }
 #findDialog[data-mode=map] .round { background: var(--composer-bg); border-color: transparent; padding: 10px 12px; margin-bottom: 7px }
 #findDialog[data-mode=map] .round[aria-current=true] { border-color: var(--accent); background: var(--tint) }
+#findResults .round-match { position: relative; display: flex; margin-bottom: 7px }
+#findDialog[data-mode=map] .round-match .round { padding-right: 68px; min-width: 0; margin-bottom: 0; min-height: 68px }
+#findResults .map-target {
+  position: absolute; right: 7px; top: 50%; transform: translateY(-50%); margin: 0;
+  width: 54px; min-height: 54px; padding: 4px 0; border: 0; border-radius: 12px;
+  flex-direction: column; gap: 2px; color: var(--accent); font-size: .76rem; font-weight: 600;
+}
+#findResults .map-target svg { width: 19px; height: 19px }
+#findResults .map-target:is(:hover,:active) { box-shadow: inset 0 0 0 1px var(--accent) }
 #findResults .map-guide { grid-template-columns: auto minmax(0,1fr) auto }
 #findDialog[data-mode=map] .map-guide { margin-left: 18px; width: calc(100% - 18px); position: relative }
 #findDialog[data-mode=map] .map-guide::before {
