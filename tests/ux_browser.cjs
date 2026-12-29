@@ -1245,6 +1245,86 @@ test("drawer promotes final replies, animates visible moves and remembers unread
   assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes("最新的正式回复")));
 });
 
+test("mark all read includes filtered conversations, preserves drafts and requests, and recognizes the next turn",async t=>{
+  let stage=0;
+  const three=one.slice(0,-1)+"3", now=Math.floor(Date.now()/1000);
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:710,api(path){
+    if(path==="/api/auth") return {json:quotaSession()};
+    if(path==="/api/quota") return {json:quotaSample()};
+    if(path==="/api/threads") return {json:{threads:[{...rows[0],updatedAt:now-600},
+      {...rows[1],updatedAt:now,replyAt:stage?now:now-480,replyTurn:stage?"reply-"+stage:"old",attention:"question"},
+      {id:three,title:"明天的安排",updatedAt:now-60,replyAt:stage?now-60:now-540,replyTurn:stage?"other":"first"}]}};
+    if(path.endsWith(one))return {json:head("沿途安排。\n\n".repeat(80))};
+  }});
+  const menu=page.locator("#openDrawer"), mark=page.getByRole("button",{name:"全部已读"});
+  const dots=page.locator("#threads .thread[data-unread]");
+  await page.locator("#messages .codex").waitFor();
+  await page.locator("#text").fill("回头再写");
+  await page.locator("#history").evaluate(el=>el.scrollTop=0);
+  await menu.tap();
+  await page.locator("#drawer .thread").first().waitFor();
+  assert.ok(await mark.isHidden());
+  stage=1;
+  await page.locator("#refreshList").tap();
+  await mark.waitFor();
+  assert.equal(await dots.count(),2);
+  await checkTouchTargets(mark);
+  await page.waitForFunction(()=>document.getElementById("quotaButton").textContent==="剩余 22%");
+  assert.ok(await mark.evaluate(b=>b.getBoundingClientRect().left>=document.getElementById("quotaButton").getBoundingClientRect().right));
+  await shot(page,"mark-all-read");
+  await page.locator("#search").fill("明天");
+  assert.equal(await dots.count(),1);
+  const posts=()=>calls.filter(c=>c.startsWith("POST"));
+  const before=posts();
+  await mark.tap();
+  assert.equal(await dots.count(),0);
+  assert.ok(await mark.isHidden());
+  assert.equal(await menu.getAttribute("data-unread"),null);
+  assert.equal(await page.locator("#readResult").textContent(),"已将 2 个会话标为已读");
+  assert.equal(await page.locator("#search").inputValue(),"明天");
+  await page.locator("#clearSearch").tap();
+  await page.locator("#drawerPending").tap();
+  assert.equal(await page.locator("#drawerCount").textContent(),"1");
+  assert.equal(await page.locator("#threads .thread").getAttribute("data-thread"),two);
+  assert.equal(await dots.count(),0);
+  assert.deepEqual(posts(),before);
+  await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  assert.equal(await page.locator("#text").inputValue(),"回头再写");
+  assert.equal(await page.locator("#history").evaluate(el=>el.scrollTop),0);
+  await page.reload();
+  await menu.tap();
+  await page.locator("#threads .thread").first().waitFor();
+  assert.ok(await mark.isHidden());
+  stage=2; // Same completion time with a new turn ID.
+  await page.locator("#refreshList").tap();
+  await mark.waitFor();
+  assert.equal(await dots.getAttribute("data-thread"),two);
+});
+
+test("mark all read works from the desktop rail and updates a second tab",async t=>{
+  let done=false;
+  const {page}=await mobile(t,{width:1200,height:820,touch:false,thread:one,api(path){
+    if(path==="/api/threads") return {json:{threads:[rows[0],
+      {...rows[1],replyAt:done?500:200,replyTurn:done?"new":"old"}]}};
+  }});
+  const mark=page.locator("#markAllRead");
+  await page.locator("#threads .thread").first().waitFor();
+  done=true;
+  await page.locator("#refreshList").click();
+  await mark.waitFor();
+  const other=await page.context().newPage();
+  other.setDefaultTimeout(4000);
+  await other.goto(origin+"/#"+one);
+  await other.locator("#markAllRead").waitFor();
+  await page.bringToFront();
+  await mark.focus();
+  await page.keyboard.press("Enter");
+  await other.locator("#markAllRead").waitFor({state:"hidden"});
+  assert.equal(await other.locator("#threads [data-unread]").count(),0);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"drawerClose");
+});
+
 test("a reply below the reading position stays unread until the reader reaches it",async t=>{
   let done=false;
   const data=head("沿途的安排。\n\n".repeat(70));

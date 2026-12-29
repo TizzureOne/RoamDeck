@@ -741,6 +741,8 @@ function showLogin(expired) {
   resetNoteView();
   syncDesktop();
   prunePhotos(true); turns.clear(); cards.clear(); threads.clear(); listLoaded = listFailed = false;
+  updateUnread();
+  $("readResult").textContent="";
   messageStops=[]; latestReply=null; hideMessageJumps();
   projects.clear(); sections.clear(); expansion.clear(); limits.clear(); initialProject = "";
   $("chatProject").textContent = "";
@@ -1735,9 +1737,32 @@ function unreadDot(button,unread) {
   else button.removeAttribute("aria-description");
 }
 function updateUnread() {
-  unreadDot($("openDrawer"),[...threads.values()].some(hasUnread));
+  const unread=[...threads.values()].some(hasUnread);
+  unreadDot($("openDrawer"),unread);
+  $("markAllRead").hidden=!unread;
+  if (unread) $("readResult").textContent="";
   checkReading();
 }
+function refreshReadMarks() {
+  for (const b of $("threads").querySelectorAll("[data-thread]")) unreadDot(b,hasUnread(threads.get(b.dataset.thread)));
+  updateUnread();
+}
+$("markAllRead").onclick=()=>{
+  if (!logged) return;
+  // Include every loaded page, even when a search or folder hides most rows.
+  // Only acknowledge the exact replies we have, never a future arrival.
+  let count=0;
+  for (const row of threads.values()) {
+    if (!hasUnread(row)) continue;
+    readState.seen[row.id]=[row.replyAt,row.replyTurn];
+    count++;
+  }
+  if (!count) return;
+  saveReads();
+  if (document.activeElement===$("markAllRead")) $("drawerClose").focus({preventScroll:true});
+  refreshReadMarks();
+  $("readResult").textContent="已将 "+count+" 个会话标为已读";
+};
 function checkReading() {
   if (readCheck || !sid || !hasUnread(threads.get(sid))) return;
   readCheck=setTimeout(()=>{
@@ -1765,8 +1790,7 @@ document.addEventListener("visibilitychange",checkReading);
 window.addEventListener("storage",event=>{
   if (event.key!==readKey || !logged) return;
   readState=readReplies();
-  for (const b of $("threads").querySelectorAll("[data-thread]")) unreadDot(b,hasUnread(threads.get(b.dataset.thread)));
-  updateUnread();
+  refreshReadMarks();
 });
 function readShelf() {
   const empty={sort:"updatedAt",folders:[],pins:{},filed:{}};
@@ -3807,7 +3831,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.1-ui40"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.1-ui41"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);

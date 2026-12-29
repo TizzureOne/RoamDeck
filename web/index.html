@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.1-ui40">
+  <link rel="stylesheet" href="/style.css?v=0.27.1-ui41">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.1-ui40" defer></script>
+  <script src="/app.js?v=0.27.1-ui41" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -438,7 +438,9 @@
           <span id="readOnlyLabel" hidden>只读</span>
           <button type="button" id="quotaButton" aria-controls="quotaDialog" hidden>额度</button>
           <small id="drawerAlert" role="status" hidden></small>
+          <span id="readResult" class="sr-only" role="status"></span>
         </div>
+        <button id="markAllRead" class="plain" type="button" title="将所有分类中已同步的回复标为已读" hidden>全部已读</button>
         <button id="watchSettings" class="plain circle" type="button" aria-label="全局设置" title="全局设置" aria-controls="watchDialog" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="m10 2-.6 2.4-2 .9L5 4.5 2.8 8l1.8 1.8v4.4L2.8 16 5 19.5l2.4-.8 2 .9L10 22h4l.6-2.4 2-.9 2.4.8 2.2-3.5-1.8-1.8V9.8L21.2 8 19 4.5l-2.4.8-2-.9L14 2z"/>
