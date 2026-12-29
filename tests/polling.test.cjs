@@ -110,6 +110,9 @@ for (const expired of [false,true]) test("logout ends ngrok OAuth only for a pro
       if(!elements.has(id)) elements.set(id,{children:[],dataset:{},replaceChildren(){}});
       return elements.get(id);
     };
+    const marks=new Set(["data-unread","aria-description"]);
+    get("openDrawer").toggleAttribute=(key,on)=>on ? marks.add(key) : marks.delete(key);
+    get("openDrawer").removeAttribute=key=>marks.delete(key);
     const app={document:{getElementById:get,addEventListener(){}},window:{addEventListener(){}},
       location:{hostname:host,protocol:host==="127.0.0.1"?"http:":"https:",hash:"",replace(url){calls.push(url);}},
       clearTimeout(){},fetch:async(path,opt)=>{
@@ -124,5 +127,7 @@ for (const expired of [false,true]) test("logout ends ngrok OAuth only for a pro
     const expected=[["/api/logout","POST","xyz"]];
     if (host==="test.ngrok-free.dev" || host==="test.ngrok-free.app") expected.push("/ngrok/logout");
     assert.deepEqual(calls,expected);
+    assert.equal(marks.size,0);
+    assert.equal(get("markAllRead").hidden,true);
   }
 });
