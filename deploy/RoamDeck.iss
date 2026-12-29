@@ -185,13 +185,15 @@ begin
     Exit;
   end;
   Result := BusyMessage(Dir);
-  { The window mutex may go away before the shared helper or phone listener. }
-  if SharedUpdate then
-    for I := 1 to 20 do begin
-      if Result = '' then Break;
-      Sleep(300);
+  { The helper can outlive the window mutex. Each WMI scan can take seconds
+    on a busy machine, so give the helper time to exit between two retries. }
+  if SharedUpdate and (Result <> '') then begin
+    for I := 1 to 2 do begin
+      Sleep(1500 * I);
       Result := BusyMessage(Dir);
+      if Result = '' then Break;
     end;
+  end;
   if Result <> '' then Exit;
   if FileExists(Dir + '\RoamDeck.exe') then begin
     if not GetPackedVersion(Dir + '\RoamDeck.exe', Installed) or
