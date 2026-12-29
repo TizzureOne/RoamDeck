@@ -1,5 +1,6 @@
 """Offline publisher, proxy, download and installation checks using an ephemeral key."""
 import base64
+import contextlib
 import hashlib
 import json
 import sys
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'desktop'))
 import updates
 from desktop_host import Host, ActionError, atomic
+from native import Native
 from updates import UpdateError, Updater
 
 
@@ -136,6 +138,128 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ActionError):
             host.dispatch('shared_start', {})
         self.opened.assert_called_once()
+
+    def shared_host(self):
+        self.ready()
+        self.host = Host(self.folder)
+        self.addCleanup(self.host.stop)
+        self.mode = 'shared'
+        self.paths = (Path('fake/ChatGPT.exe'), Path('fake/codex.exe'))
+        self.enterContext(patch('desktop_host.desktop_paths', return_value=self.paths))
+        self.enterContext(patch('desktop_host.desktop_running', side_effect=lambda _: self.mode != 'stopped'))
+        self.enterContext(patch('desktop_host.desktop_shared', side_effect=lambda: self.mode == 'shared'))
+        self.identity = self.enterContext(patch('desktop_switch.desktop_identity', return_value=(47, 15, 29)))
+        self.quit = self.enterContext(patch('desktop_switch.request_desktop_exit',
+                                            side_effect=lambda _: setattr(self, 'mode', 'stopped')))
+        self.check = self.enterContext(patch('desktop_switch.check_shared_tasks'))
+        self.restart = self.enterContext(patch.object(self.host, 'start_shared'))
+        self.version = {'version':self.item['version']}
+
+    def prepare(self):
+        reply = self.host.dispatch('update_prepare', self.version)
+        self.assertEqual(reply['update']['state'], 'ready')
+        self.assertNotIn('updateConfirm', self.host.status())
+        return {**self.version, 'confirm':reply['updateConfirm']}
+
+    def test_shared_update_checks_twice_only_exits_on_bound_confirmation(self):
+        self.shared_host()
+        self.assertFalse(self.host.status()['update']['blocker'])
+        with self.assertRaisesRegex(ActionError, '共享'):
+            self.host.dispatch('update_install', self.version)
+        fields = self.prepare()
+        self.quit.assert_not_called()
+        self.opened.assert_not_called()
+        result = self.host.dispatch('update_install', fields)
+        self.assertEqual(result['update']['state'], 'installing')
+        self.assertEqual(self.check.call_count, 2)
+        self.quit.assert_called_once_with(self.identity.return_value)
+        self.opened.assert_called_once()
+        self.assertEqual(self.opened.call_args.args[0],
+                         [str(self.up.installer),'/ROAMDECKUPDATE=1','/ROAMDECKSHARED=1','/SILENT','/NORESTART'])
+        self.restart.assert_not_called()
+        with self.assertRaises(ActionError):
+            self.host.dispatch('update_install', fields)
+
+    def test_task_starting_during_confirmation_protects_shared_desktop(self):
+        from native import NotSent
+        self.shared_host()
+        fields = self.prepare()
+        self.check.side_effect = NotSent('有任务')
+        with self.assertRaisesRegex(ActionError, '有任务'):
+            self.host.dispatch('update_install', fields)
+        self.check.side_effect = None
+        with self.assertRaises(ActionError):
+            self.host.dispatch('update_install', fields)
+        self.assertFalse(self.host.desktop_switch.view().get('running'))
+        self.assertEqual(self.host.updater.state, 'ready')
+        self.quit.assert_not_called()
+        self.opened.assert_not_called()
+
+    def test_stale_changed_or_forged_confirmations_and_changed_installer_never_close(self):
+        self.shared_host()
+        for event in ('expiry','identity','independent','unexpected','version','nonce','hosted','switch','tampered'):
+            with self.subTest(event=event):
+                self.identity.return_value = (47, 15, 29)
+                self.mode = 'shared'
+                fields = self.prepare()
+                with contextlib.ExitStack() as stack:
+                    if event == 'expiry':
+                        stack.enter_context(patch('desktop_switch.time.monotonic', return_value=time.monotonic()+70))
+                    if event == 'identity': self.identity.return_value = (47, 91, 2)
+                    if event == 'independent': self.mode = 'independent'
+                    if event == 'unexpected': fields['pid'] = 47
+                    if event == 'version': fields['version'] = '9.1.1'
+                    if event == 'nonce': fields['confirm'] = 'invalid'
+                    if event == 'hosted':
+                        gateway = MagicMock()
+                        gateway.native = MagicMock(spec=Native)
+                        gateway.native.has_hosted_tasks.return_value = True
+                        stack.enter_context(patch.object(self.host,'gateway',gateway))
+                        stack.enter_context(patch.object(self.host,'login_locks',return_value=[]))
+                    if event == 'switch':
+                        stack.enter_context(patch.object(self.host.desktop_switch,'view',return_value={'running':True}))
+                    if event == 'tampered': self.up.installer.write_bytes(b'changed')
+                    with self.assertRaises(ActionError):
+                        self.host.dispatch('update_install', fields)
+                self.quit.assert_not_called()
+                self.opened.assert_not_called()
+
+    def test_changed_installer_during_last_task_check_does_not_close_desktop(self):
+        self.shared_host()
+        fields = self.prepare()
+        self.check.side_effect = lambda _: self.up.installer.write_bytes(b'changed')
+        with self.assertRaisesRegex(ActionError, '安装包'):
+            self.host.dispatch('update_install', fields)
+        self.assertFalse(self.host.desktop_switch.view().get('running'))
+        self.quit.assert_not_called()
+        self.opened.assert_not_called()
+
+    def test_shared_exit_refused_or_incomplete_never_launches_setup(self):
+        self.shared_host()
+        self.quit.side_effect = OSError('private-path')
+        with self.assertRaisesRegex(ActionError, '退出') as caught:
+            self.host.dispatch('update_install', self.prepare())
+        self.assertNotIn('private-path',str(caught.exception))
+        self.restart.assert_not_called()
+        self.opened.assert_not_called()
+        self.assertEqual(self.host.updater.state, 'ready')
+
+    def test_installer_failure_attempts_to_restore_only_the_desktop_we_closed(self):
+        self.shared_host()
+        self.opened.side_effect = OSError('cannot start')
+        with self.assertRaisesRegex(ActionError, '安装程序'):
+            self.host.dispatch('update_install', self.prepare())
+        self.quit.assert_called_once()
+        self.restart.assert_called_once_with(automatic=True)
+        self.assertEqual(self.host.updater.state, 'ready')
+
+    def test_restore_failure_after_setup_launch_error_suggests_manual_restart(self):
+        self.shared_host()
+        self.opened.side_effect = OSError('cannot start')
+        self.restart.side_effect = OSError('cannot resume')
+        with self.assertRaisesRegex(ActionError, '手动共享启动'):
+            self.host.dispatch('update_install', self.prepare())
+        self.assertFalse(self.host.desktop_switch.view().get('running'))
 
     def test_proxy_validation_persistence_and_no_proxy_credentials(self):
         for value in ('http://user:pass@host:12','https://host:123','socks5://host:80',

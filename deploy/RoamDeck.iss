@@ -85,9 +85,33 @@ Name: "{#MenuLinks}\{#Product}"; Filename: "{app}\RoamDeck.exe"; WorkingDir: "{a
 Name: "{#DesktopLinks}\{#Product}"; Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"; Description: "打开漫游终端"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"; Description: "打开漫游终端"; Flags: postinstall nowait skipifsilent; Check: not SharedUpdate
 
 [Code]
+function SharedUpdate: Boolean;
+begin
+  Result := (ExpandConstant('{param:ROAMDECKUPDATE|0}') = '1') and
+            (ExpandConstant('{param:ROAMDECKSHARED|0}') = '1');
+end;
+
+{ Only the completed update may request a one-time restore. No persistent
+  preference or pending file can cause a later unrelated launch to replay it. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var Args: String;
+    Code: Integer;
+begin
+  if (CurStep <> ssDone) or not SharedUpdate then Exit;
+  Args := '--restore-shared-once';
+#ifdef TestRoot
+  { Never invoke the real shared desktop from an isolated installer test. }
+  SaveStringToFile('{#TestRoot}\restore-test.txt', Args + #13#10, True);
+#else
+  if not Exec(ExpandConstant('{app}\RoamDeck.exe'), Args, ExpandConstant('{app}'),
+              SW_SHOWNORMAL, ewNoWait, Code) then
+    SuppressibleMsgBox('更新已完成。请打开漫游终端，点「共享启动 Codex」。', mbError, MB_OK, IDOK);
+#endif
+end;
+
 { During in-app handoff the verified installer may start before Tauri exits.
   Keep both AppMutex and the independent running-process check in force. }
 function InitializeSetup: Boolean;
@@ -148,6 +172,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Dir: String;
     Installed, Target: Int64;
+    I: Integer;
 begin
   Dir := ExpandConstant('{app}');
   if CompareText(Dir, ExpandConstant('{#Destination}')) <> 0 then begin
@@ -160,6 +185,13 @@ begin
     Exit;
   end;
   Result := BusyMessage(Dir);
+  { The window mutex may go away before the shared helper or phone listener. }
+  if SharedUpdate then
+    for I := 1 to 20 do begin
+      if Result = '' then Break;
+      Sleep(300);
+      Result := BusyMessage(Dir);
+    end;
   if Result <> '' then Exit;
   if FileExists(Dir + '\RoamDeck.exe') then begin
     if not GetPackedVersion(Dir + '\RoamDeck.exe', Installed) or

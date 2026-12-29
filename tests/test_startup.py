@@ -111,6 +111,36 @@ class RecoveryTests(unittest.TestCase):
             h.dispatch('startup_configure', {'autoStart': True})
         self.assertTrue(h.status()['startup']['autoError'])
 
+    def test_update_launch_is_one_time_local_and_leaves_preferences_untouched(self):
+        self.running.return_value = self.shared.return_value = False
+        with patch.object(self.host,'start_shared') as start:
+            self.assertTrue(self.host.dispatch('startup_update', {}))
+            self.running.return_value = self.shared.return_value = True
+            self.assertFalse(self.host.dispatch('startup_tick', {}))
+            self.running.return_value = self.shared.return_value = False
+            self.assertFalse(self.host.dispatch('startup_update', {}))
+            self.assertFalse(self.fresh().dispatch('startup_begin', {}))
+            start.assert_called_once_with(automatic=True)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.host.startup.login_shared)
+        self.assertIsNone(self.host.direct)
+
+    def test_update_preserves_an_existing_desktop_and_uses_only_armed_direct_settings(self):
+        with patch.object(self.host,'start_shared') as start:
+            self.assertFalse(self.host.dispatch('startup_update', {}))
+            start.assert_not_called()
+        self.arm()
+        self.running.return_value = self.shared.return_value = False
+        h = self.fresh()
+        with patch.object(h,'start_shared') as start:
+            self.assertTrue(h.dispatch('startup_update', {}))
+            start.assert_called_once_with(automatic=True)
+            self.assertIsNone(h.direct)
+            self.running.return_value = self.shared.return_value = True
+            self.assertFalse(h.dispatch('startup_tick', {}))
+            self.assertIsNotNone(h.direct)
+            self.assertFalse(h.startup.login_shared)
+
     def test_logon_launch_is_independent_of_direct_access_and_one_shot(self):
         self.running.return_value = False
         with patch('desktop_host.subprocess.Popen') as spawn:

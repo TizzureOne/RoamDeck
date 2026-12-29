@@ -656,8 +656,8 @@ button svg, .glyph svg, .chev, .ver svg {
   background: var(--bg);
   border: 1px solid var(--line);
 }
-#switchPrompt { margin-top: 14px; border-color: var(--accent) }
-#switchPrompt .sub-head-actions { margin-top: 12px; justify-content: flex-end }
+#switchPrompt, #updatePrompt { margin-top: 14px; border-color: var(--accent) }
+#switchPrompt .sub-head-actions, #updatePrompt .sub-head-actions { margin-top: 12px; justify-content: flex-end }
 #quickSharedStart { flex-shrink: 0 }
 .info-item strong { font-size: 13px; color: var(--ink) }
 .info-item p { font-size: 13px; color: var(--muted); margin-top: 4px; line-height: 1.6 }

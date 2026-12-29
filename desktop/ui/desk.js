@@ -95,6 +95,7 @@ function formatRelative(ts) {
 function showView(view) {
   if (unavailable) return;
   if (view !== "desktop") clearSwitch();
+  if (view !== "settings") clearUpdate();
   if (view !== "home" && prep?.phase === "starting_codex") clearPrep();
   if (view !== "channels") {
     editDirectOpen = editNgrokOpen = false;
@@ -795,12 +796,24 @@ function renderDesktopView(s) {
 
 let checkedOnLaunch = false;
 let savedUpdateKey = "";
+let updateConfirm = null, updateExpiry, updateIssue = "";
+function clearUpdate(message = "") {
+  clearTimeout(updateExpiry);
+  updateConfirm = null;
+  updateIssue = message;
+}
+function updateScope(s) {
+  return JSON.stringify([s.update?.version, s.shared, s.bridge, s.activeEntries, !!s.startup?.armed]);
+}
 function renderUpdate(u) {
+  if (updateConfirm && (u?.state !== "ready" || u.blocker || updateConfirm.scope !== updateScope(state)))
+    clearUpdate("运行状态已变化，请重新检查。");
   el("updateCard").hidden = !u;
   if (!u) return;
   const downloading = u.state === "downloading";
   const ready = u.state === "ready";
   const checking = u.state === "checking";
+  const shared = ready && state.shared;
   const locked = !!busy || unavailable || u.state === "installing" || checking || downloading;
   const percent = Math.floor(100 * u.received / (u.total || 1));
   const version = "v" + u.version;
@@ -810,7 +823,11 @@ function renderUpdate(u) {
     current: "已是最新版本 · " + formatRelative(u.checked) + "检查",
     available: "发现 " + version + " · " + (u.total / 1048576).toFixed(1) + " MB",
     downloading: "正在下载 " + version + " · " + percent + "%",
-    ready: version + " 已校验，退出应用后将打开安装向导。",
+    ready: busy === "update_prepare" ? "正在检查共享后台的任务和排队消息…" :
+      busy === "update_install" && shared ? "正在复查任务并等待 Codex 正常退出…" :
+      updateConfirm ? "刚才检查时后台空闲，请在 60 秒内确认。" :
+      shared ? version + " 已校验。安装前会检查任务，更新后自动恢复共享启动。" :
+      version + " 已校验，退出应用后将打开安装向导。",
     installing: "正在打开安装向导…",
   };
   write("openUpdate", u.version ? (ready ? "待安装 " : "有新版 ") + version : "v" + u.current);
@@ -821,15 +838,22 @@ function renderUpdate(u) {
   el("updateNotes").hidden = !u.notes;
   write("updateBlocker", u.blocker);
   el("updateBlocker").hidden = !ready || !u.blocker;
-  write("updateError", u.error);
+  write("updateError", updateIssue || u.error);
+  el("updatePrompt").hidden = !updateConfirm;
+  el("updateConfirm").disabled = el("updateCancel").disabled = locked;
+  write("updateQuestion", "退出 Codex 并安装 " + version + "？");
+  el("updateConnections").hidden = !state.activeEntries?.length && state.bridge === "off";
+  write("updateConnections", state.startup?.armed ?
+    "更新会断开连接。重启后将按原设置尝试恢复 IPv6 直连，其他入口需手动开启。" :
+    "更新会断开连接，完成后需要手动重新开启手机入口。");
   el("updateProgress").hidden = !downloading;
   el("updateProgress").max = u.total || 1;
   el("updateProgress").value = u.received;
-  el("updateCheck").disabled = locked;
+  el("updateCheck").disabled = locked || !!updateConfirm;
   write("updateCheck", checking ? "检查中…" : "检查更新");
-  el("updateNext").hidden = !ready && u.state !== "available";
+  el("updateNext").hidden = !!updateConfirm || (!ready && u.state !== "available");
   el("updateNext").disabled = locked || (ready && !!u.blocker);
-  write("updateNext", ready ? "退出并安装" : "下载更新");
+  write("updateNext", shared ? "检查并安装" : ready ? "退出并安装" : "下载更新");
   const key = JSON.stringify([u.mode, u.proxy, u.auto]);
   if (savedUpdateKey !== key) {
     savedUpdateKey = key;
@@ -839,7 +863,7 @@ function renderUpdate(u) {
     el("updateAddress").hidden = u.mode !== "manual";
     write("updateSummary", "更新设置与代理 · " + el("updateMode").selectedOptions[0].textContent);
   }
-  for (const input of el("updateForm").querySelectorAll("button,input,select")) input.disabled = locked;
+  for (const input of el("updateForm").querySelectorAll("button,input,select")) input.disabled = locked || !!updateConfirm;
 }
 
 async function saveUpdate() {
@@ -1029,6 +1053,7 @@ function render(s) {
 
 async function act(action, fields = {}) {
   if (busy || unavailable) return false;
+  if (action.startsWith("update_")) clearUpdate();
   busy = action;
   revision++;
   if (state) render(state);
@@ -1038,6 +1063,15 @@ async function act(action, fields = {}) {
   }
   try {
     const fresh = await request(action, fields);
+    if (action === "update_prepare" && currentView === "settings") {
+      if (!fresh.updateConfirm) throw Error("未能确认共享状态，请重新检查。");
+      updateConfirm = {token:fresh.updateConfirm, version:fields.version, scope:updateScope(fresh)};
+      delete fresh.updateConfirm;
+      updateExpiry = setTimeout(() => {
+        clearUpdate("确认已过期，尚未退出。请重新检查。");
+        if (state && !unavailable) renderUpdate(state.update);
+      }, 60000);
+    }
     if (action === "shared_start" && fields.prepare && fresh.switchConfirm && currentView === "desktop") {
       switchConfirm = fresh.switchConfirm;
       delete fresh.switchConfirm;
@@ -1052,12 +1086,14 @@ async function act(action, fields = {}) {
     const msg = String(err);
     if (
       ["startup_configure", "start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
-       "direct_revoke", "direct_renew", "direct_pair", "direct_approval", "direct_cancel"].includes(action)
+       "direct_revoke", "direct_renew", "direct_pair", "direct_approval", "direct_cancel",
+       "update_prepare", "update_install"].includes(action)
     ) {
       try { render(await request("status")); }
       catch (statusErr) { statusFailed(statusErr); return false; }
     }
-    if (action === "startup_configure") startupError = msg;
+    if (action === "update_prepare" || action === "update_install") updateIssue = msg;
+    else if (action === "startup_configure") startupError = msg;
     else if (action === "update_configure") {
       el("updateOptions").open = true;
       write("updateFormError", msg);
@@ -1098,6 +1134,7 @@ function statusFailed(err) {
   unavailable = true;
   clearPrep();
   clearSwitch();
+  clearUpdate();
   if (currentView !== "home") {
     currentView = "home";
     document.body.dataset.view = "home";
@@ -1242,8 +1279,23 @@ el("updateCheck").onclick = async () => {
 };
 el("updateNext").onclick = async () => {
   const u = state.update;
-  if (u.state === "ready") await act("update_install", {version:u.version});
+  if (u.state === "ready" && state.shared) {
+    if (await act("update_prepare", {version:u.version}) && updateConfirm) {
+      el("updatePrompt").scrollIntoView({block:"nearest"});
+      el("updateCancel").focus({preventScroll:true});
+    }
+  } else if (u.state === "ready") await act("update_install", {version:u.version});
   else if (u.state === "available" && await saveUpdate()) await act("update_download");
+};
+el("updateCancel").onclick = () => {
+  clearUpdate();
+  renderUpdate(state.update);
+  el("updateNext").focus();
+};
+el("updateConfirm").onclick = async () => {
+  if (!updateConfirm || busy || unavailable) return;
+  const {token, version} = updateConfirm;
+  await act("update_install", {version,confirm:token});
 };
 el("openChannels").onclick = async () => {
   showView("channels");

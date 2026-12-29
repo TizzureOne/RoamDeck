@@ -387,17 +387,17 @@ class Host:
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def resume(self, begin, *, logon=False):
+    def resume(self, begin, *, logon=False, after_update=False):
         """Private shell launch handshake. Status reads and WebView reloads never start services."""
         prefs = self.startup
-        launch = begin and not self.resume_started and logon and prefs.login_shared
+        launch = begin and not self.resume_started and (after_update or (logon and prefs.login_shared))
         if begin and not self.resume_started:
             self.resume_started = True
             prefs.waiting = bool(prefs.enabled and prefs.host)
         if not (launch or prefs.waiting or self.share_deadline):
             return False
         try:
-            # A sign-in launch is local. Neither a saved host nor a working
+            # A sign-in or update launch is local. Neither a saved host nor a working
             # certificate is required. Only the direct branch can open HTTPS.
             if launch or self.share_deadline:
                 mode = self.desktop_mode()
@@ -548,11 +548,11 @@ class Host:
             blocker = '请等 Codex 切换完成。'
         elif hosted:
             blocker = '请先等漫游终端托管的任务完成。'
-        elif shared or starting:
-            blocker = '请等任务完成，再从托盘退出共享启动的 Codex。'
+        elif starting or self.share_deadline:
+            blocker = '请等共享启动完成。'
         elif self.startup.waiting:
             blocker = '请先取消正在等待的直连恢复。'
-        elif active or self.gateway:
+        elif not shared and (active or self.gateway):
             blocker = '请先在下方「本机预览与连接控制」停止全部连接。'
         return {'desktop': desktop, 'shared':shared, 'sharingStarted':starting,
                 'desktopSwitch':switching, 'startup':self.startup.view(),
@@ -575,8 +575,9 @@ class Host:
             raise ActionError('设置格式无效')
         if self.updater.state == 'installing' and action != 'status':
             raise ActionError('安装程序已启动。')
-        if action in ('startup_begin','startup_logon','startup_tick') and not fields:
-            return self.resume(action != 'startup_tick', logon=action == 'startup_logon')
+        if action in ('startup_begin','startup_logon','startup_update','startup_tick') and not fields:
+            return self.resume(action != 'startup_tick', logon=action == 'startup_logon',
+                               after_update=action == 'startup_update')
         if action == 'startup_configure':
             try:
                 self.startup.configure(fields)
@@ -584,17 +585,28 @@ class Host:
                 raise ActionError(str(exc)) from None
             except OSError:
                 raise ActionError('未能保存启动偏好，请检查当前账户权限和磁盘空间。') from None
-        elif action in ('update_check','update_download','update_configure','update_install'):
+        elif action in ('update_check','update_download','update_configure','update_prepare','update_install'):
             try:
-                snapshot = self.status() if action == 'update_install' else None
-                blocker = snapshot['update']['blocker'] if snapshot else ''
-                if snapshot and not blocker and desktop_shared():
-                    blocker = '共享后台仍在运行，请等它退出后再安装。'
-                self.updater.action(action, fields, blocker)
-                if snapshot:
+                if action in ('update_prepare','update_install'):
+                    snapshot = self.status()
+                    if snapshot['update']['blocker']:
+                        self.desktop_switch.update_pending = None
+                        raise UpdateError(snapshot['update']['blocker'])
+                    if snapshot['shared']:
+                        token = self.desktop_switch.shared_update(action == 'update_prepare', fields, snapshot)
+                        if token:
+                            snapshot['updateConfirm'] = token
+                            return snapshot
+                    else:
+                        self.desktop_switch.update_pending = None
+                        if action == 'update_prepare' or 'confirm' in fields or desktop_shared():
+                            raise UpdateError('共享后台状态已变化，请重新检查。')
+                        self.updater.action(action, fields)
                     snapshot['update']['state'] = 'installing'
                     return snapshot
-            except UpdateError as exc:
+                self.desktop_switch.update_pending = None
+                self.updater.action(action, fields)
+            except (UpdateError, NotSent) as exc:
                 raise ActionError(str(exc)) from None
             except OSError:
                 raise ActionError('无法保存更新设置，请检查磁盘和当前用户权限。') from None

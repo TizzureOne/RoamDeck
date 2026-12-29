@@ -24,11 +24,13 @@ def version():
         return None
 
 
-def invoke(file, *, blocked=False, update=False):
+def invoke(file, *, blocked=False, update=False, shared=False):
     log=file.parent.parent/'test-install.log' if file.name=='unins000.exe' else file.parent/'test-install.log'
     args=[str(file),'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/LOG='+str(log)]
     if update:
         args.append('/ROAMDECKUPDATE=1')
+    if shared:
+        args.append('/ROAMDECKSHARED=1')
     ret=subprocess.run(args,cwd=file.parent,timeout=90,creationflags=subprocess.CREATE_NO_WINDOW)
     if (ret.returncode!=0)!=blocked:
         print(log.read_text('utf-8-sig',errors='replace')[-1200:])
@@ -50,6 +52,7 @@ def test(folder):
     old=build(COMPILER,PREVIOUS,'0.22.0',folder,test_root=folder)
     current=build(COMPILER,PAYLOAD,VERSION,folder,test_root=folder)
     app=folder/'安装目录'
+    restored=folder/'restore-test.txt'
     uninstall=app/'unins000.exe'
     links=[folder/name/'漫游终端 RoamDeck.lnk' for name in ('桌面','开始菜单')]
     if version() is not None:
@@ -79,17 +82,20 @@ def test(folder):
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW) as job:
             try:
                 assert job.stdout.readline().strip()==b'ready'
-                invoke(current,blocked=True,update=True)
+                invoke(current,blocked=True,update=True,shared=True)
+                assert not restored.exists()
                 invoke(uninstall,blocked=True)
                 assert job.poll() is None and version()=='0.22.0'
                 assert check_payload(app,installed=True)==check_payload(PREVIOUS)
                 print('PASS running program and backend protected',flush=True)
             finally:
                 job.stdin.close()
-        invoke(current,update=True)
+        invoke(current,update=True,shared=True)
         assert version()==VERSION
         expected=check_payload(PAYLOAD)
         assert upgraded()==expected
+        assert restored.read_text('ascii').splitlines()==['--restore-shared-once']
+        print('PASS only a successful confirmed update requests shared startup',flush=True)
         invoke(old,blocked=True)
         assert version()==VERSION and upgraded()==expected
         print('PASS upgrade and downgrade guard',flush=True)
@@ -111,6 +117,7 @@ assert startup.logon_entry(True)
         (app/'bridge/web/index.html').write_text('test damage',encoding='utf8')
         invoke(current)
         assert upgraded()==expected and all(p.is_file() for p in links)
+        assert restored.read_text('ascii').splitlines()==['--restore-shared-once']
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,TEST_STARTUP) as key:
             assert winreg.QueryValueEx(key,'RoamDeck')==(f'"{app / "RoamDeck.exe"}" --autostart',winreg.REG_SZ)
         assert (folder/'startup.bin').read_bytes()==b'test only'

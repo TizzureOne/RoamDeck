@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 
-VERSION = '0.27.0'
+VERSION = '0.27.1'
 PUBLIC_KEY = '5c85894cba27654c780d0e3c165e290c4108a20794e44b613b303441fc39726c'
 RELEASES = 'https://github.com/TizzureOne/RoamDeck/releases'
 FEED = RELEASES + '/latest/download/roamdeck-update.json'
@@ -164,7 +164,7 @@ class Updater:
                     'version':item.get('version',''), 'notes':item.get('notes',''),
                     'total':item.get('size',0), 'received':self.received, 'checked':self.checked}
 
-    def action(self, action, fields, blocker=''):
+    def action(self, action, fields, blocker='', *, restore_shared=False):
         with self.lock:
             if self.state in BUSY:
                 raise UpdateError('正在处理更新，请稍候。')
@@ -173,13 +173,15 @@ class Updater:
                 self.atomic(self.preferences, canonical(config))
                 self.config, self.error = config, ''
                 return
-            if action == 'update_install' and self.state == 'ready':
+            if action in ('update_prepare', 'update_install') and self.state == 'ready':
                 if blocker:
                     raise UpdateError(blocker)
                 if fields != {'version':self.release['version']}:
                     raise UpdateError('版本已变化，请重新确认。')
-                self.install()
-                return
+                self.verify_installer()
+                if action == 'update_prepare':
+                    return self.release['sha256']
+                return self.install(restore_shared)
             if fields or action not in ('update_check', 'update_download'):
                 raise UpdateError('请先检查更新并完成下载。')
             if action == 'update_download' and self.state != 'available':
@@ -231,7 +233,7 @@ class Updater:
                 raise UpdateError('安装包不完整或校验失败，已丢弃本次下载。请重新下载。')
             os.replace(staged, self.installer)
 
-    def install(self):
+    def verify_installer(self):
         try:
             item = self.saved_release()
             if (item != self.release or version_tuple(item['version']) <= version_tuple(VERSION)
@@ -240,8 +242,14 @@ class Updater:
         except (OSError, UpdateError):
             self.state = 'available'
             raise UpdateError('安装包或签名已变化，请重新检查并下载。') from None
+
+    def install(self, restore_shared):
+        args = [str(self.installer), '/ROAMDECKUPDATE=1']
+        if restore_shared:
+            # Only the local host can request this after a confirmed graceful exit.
+            args.extend(['/ROAMDECKSHARED=1', '/SILENT', '/NORESTART'])
         try:
-            subprocess.Popen([str(self.installer), '/ROAMDECKUPDATE=1'], cwd=self.folder,
+            subprocess.Popen(args, cwd=self.folder,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             raise UpdateError('无法启动安装程序，请检查 Windows 的运行提示后重试。') from None

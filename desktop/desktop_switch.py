@@ -1,11 +1,12 @@
-"""One deliberate switch of the registered Codex Desktop, shared by the two UIs."""
+"""Guarded exits of the registered Codex Desktop for sharing and local updates."""
+import os
 import secrets
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from native import NativeReader, NotSent
+from native import NativeReader, NotSent, SharedReader
 from sidebar import lifecycle
 from windows_runtime import desktop_identity, request_desktop_exit
 
@@ -23,11 +24,65 @@ def check_tasks(cli):
                 raise NotSent('检测到进行中的任务。请等回复完成再切换。')
 
 
+def check_shared_tasks(cli):
+    """Inspect the actual shared server. The independent picker can miss live work."""
+    deadline = time.monotonic() + 12
+
+    def call(method, params):
+        if time.monotonic() >= deadline:
+            raise NotSent('核对任务超时，未退出 Codex。请稍后重试。')
+        return reader._call(method, params)
+
+    def loaded():
+        ids, cursors, query = set(), set(), {}
+        while True:
+            page = call('thread/loaded/list', query)
+            rows = page['data']
+            if not isinstance(rows, list) or not all(isinstance(s, str) and s for s in rows):
+                raise ValueError
+            ids.update(rows)
+            cursor = page.get('nextCursor')
+            if cursor is None:
+                return ids
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise ValueError
+            cursors.add(cursor)
+            query = {'cursor':cursor}
+
+    try:
+        with closing(SharedReader(cli)) as reader:
+            original = loaded()
+            home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')
+            if not reader.codex_home or not home.samefile(reader.codex_home):
+                raise ValueError
+            for sid in original:
+                # A queued turn may become active as the queue empties. Read status last.
+                queue = call('thread/queue/list', {'threadId':sid, 'limit':1})
+                if not isinstance(queue['data'], list):
+                    raise ValueError
+                if queue['data'] or queue.get('nextCursor'):
+                    raise NotSent('共享后台还有排队消息。请等队列处理完再安装。')
+                row = call('thread/read', {'threadId':sid, 'includeTurns':False})['thread']
+                if row['id'] != sid:
+                    raise ValueError
+                if row['status']['type'] == 'active':
+                    raise NotSent('Codex 还有进行中的任务。请等任务完成再安装。')
+                if row['status']['type'] != 'idle':
+                    raise ValueError
+            if original != loaded():
+                raise NotSent('共享会话已变化，未退出 Codex。请重新检查。')
+    except NotSent:
+        raise
+    except Exception:
+        raise NotSent('无法确认共享后台空闲，未退出 Codex。请稍后重试。') from None
+
+
 class DesktopSwitch:
     def __init__(self, host):
         self.host = host
         self.lock = threading.RLock()
         self.pending = {}
+        self.update_pending = None
         self.state = {'phase': 'idle'}
         self.finished = 0
 
@@ -60,6 +115,90 @@ class DesktopSwitch:
         bridge = self.host.gateway
         if bridge and getattr(bridge.native, 'has_hosted_tasks', lambda: False)():
             raise NotSent('漫游终端还有进行中的任务，请等完成再切换。')
+
+    def _shared_target(self):
+        paths, desktop, shared, starting = self.host.desktop_state()
+        if not paths or desktop != 'running' or not shared or starting:
+            raise NotSent('共享状态已变化，请重新检查。')
+        try:
+            return paths, desktop_identity(paths[0])
+        except OSError:
+            raise NotSent('无法唯一确认共享的 Codex 窗口，未退出。') from None
+
+    @contextmanager
+    def _updating(self):
+        # The mobile authorization callback checks this flag before writes. Wait
+        # for an in-flight send to finish before taking the final task snapshot.
+        with self.lock:
+            if self.state.get('running'):
+                raise NotSent('请等 Codex 切换完成。')
+            self._guard()
+            self.pending.clear()
+            self._set('checking', '正在核对应用更新，请稍后再发送。')
+        acquired = False
+        try:
+            bridge = self.host.gateway
+            lock = bridge.native.lock if bridge else None
+            if lock:
+                acquired = lock.acquire(timeout=2)
+                if not acquired:
+                    raise NotSent('手机请求还在处理，请稍后再安装。')
+            self._guard()
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            if self.host.updater.state != 'installing':
+                self._set('idle', '')
+
+    def shared_update(self, prepare, fields, snapshot):
+        """Only desktop stdio dispatch can request an update. Never accept a PID or command."""
+        saved, self.update_pending = self.update_pending, None
+        keys = {'version'} if prepare else {'version','confirm'}
+        if set(fields) != keys or (not prepare and (not saved or saved[0] <= time.monotonic()
+                                                   or fields['confirm'] != saved[1])):
+            raise NotSent('请重新确认退出共享启动的 Codex 并安装。')
+        version = {'version':fields['version']}
+        updater = self.host.updater
+        digest = updater.action('update_prepare', version)
+        target = self._shared_target()
+        scope = (digest, target, snapshot['bridge'], snapshot['activeEntries'])
+        paths, identity = target
+        if prepare:
+            check_shared_tasks(paths[1])
+            if self._shared_target() != target:
+                raise NotSent('Codex 已重新打开，请重新检查。')
+            token = secrets.token_hex(16)
+            self.update_pending = time.monotonic()+60, token, scope
+            return token
+        if scope != saved[2]:
+            raise NotSent('更新包、Codex 或连接已变化，请重新检查。')
+        with self._updating():
+            check_shared_tasks(paths[1])
+            # A slow task check should not allow a replaced package to close Desktop.
+            if updater.action('update_prepare', version) != digest:
+                raise NotSent('更新包已变化，请重新检查。')
+            self._guard()
+            if self._shared_target() != target or saved[0] <= time.monotonic():
+                raise NotSent('窗口已变化或确认已过期，请重新检查。')
+            try:
+                request_desktop_exit(identity)
+            except OSError:
+                raise NotSent('Codex 未同意退出。请检查保存提示，稍后重试。') from None
+            until = time.monotonic()+12
+            while self.host.desktop_mode() != 'stopped':
+                if time.monotonic() >= until:
+                    raise NotSent('未能确认 Codex 已退出。请检查窗口或保存提示后重试。')
+                time.sleep(.2)
+            try:
+                # Re-open the signed manifest and hash the installer again after shutdown.
+                updater.action('update_install', version, restore_shared=True)
+            except Exception:
+                try:
+                    self.host.start_shared(automatic=True)
+                except (OSError, ValueError):
+                    raise NotSent('安装程序未启动，自动恢复也未完成。请手动共享启动 Codex。') from None
+                raise
 
     def request(self, fields, owner, authorize):
         with self.lock:

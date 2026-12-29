@@ -2613,8 +2613,15 @@ async function desktop(t,overrides={},width=740,height=680) {
       if (action==="update_check") Object.assign(state.update,{state:"available",version:"1.2.3",
         total:2048,notes:"更新说明 <img src=x>，仅作为文字显示。"});
       if (action==="update_download") Object.assign(state.update,{state:"downloading",received:1024});
+      if (action==="update_prepare") {
+        if (state.taskBusy) throw Error("Codex 还有进行中的任务。请等任务完成再安装。");
+        if (!state.shared || fields.version!==state.update.version) throw Error("共享状态已变化");
+        return {...structuredClone(state),updateConfirm:"update-only"};
+      }
       if (action==="update_install") {
         if (fields.version!==state.update.version || state.update.blocker) throw Error("未确认版本");
+        if (state.shared && fields.confirm!=="update-only") throw Error("未确认共享退出");
+        if (state.taskBusy) throw Error("共享后台还有排队消息。请等队列处理完再安装。");
         state.update.state="installing";
       }
       if (action==="shared_start" && fields.prepare==="independent") return {...state,switchConfirm:"single-use"};
@@ -2850,6 +2857,62 @@ test("desktop update check on launch is opt-in, never an automatic install",asyn
   await changeDesktop(page,{});
   assert.deepEqual(await actions(page),["update_check"]);
   assert.match(await page.locator("#openUpdate").innerText(),/有新版/);
+});
+
+test("shared update checks first, explains the interruption and resumes only after explicit confirmation",async t=>{
+  const update={...idleUpdate,state:"ready",version:"1.2.3",notes:"本次改进\n".repeat(10)};
+  const page=await desktop(t,{update,shared:true,bridge:"write",activeEntries:["direct"],direct:activeDirect,
+    startup:{...startupDefaults,armed:true,restoreDirect:true}},510,555);
+  await page.locator("#openUpdate").click();
+  const next=page.locator("#updateNext"), prompt=page.locator("#updatePrompt");
+  assert.equal(await next.textContent(),"检查并安装");
+  assert.ok(await next.isEnabled());
+  assert.match(await page.locator("#updateStatus").innerText(),/恢复共享/);
+  await shot(page,"shared-update-ready");
+  await next.click();
+  await prompt.waitFor();
+  assert.match(await prompt.innerText(),/ChatGPT/);
+  assert.match(await prompt.innerText(),/恢复 IPv6 直连/);
+  assert.ok(await page.locator("#updateCheck").isDisabled());
+  assert.deepEqual(await actions(page),["update_prepare"]);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"updateCancel");
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth &&
+    document.getElementById("updateConfirm").getBoundingClientRect().bottom<=innerHeight+1));
+  await shot(page,"shared-update-confirm");
+  await page.keyboard.press("Enter");
+  assert.ok(await prompt.isHidden());
+  assert.deepEqual(await actions(page),["update_prepare"]);
+  await next.click();
+  await page.locator("#updateConfirm").click();
+  await page.locator("#updateStatus").filter({hasText:"正在打开"}).waitFor();
+  assert.deepEqual(await actions(page),["update_prepare","update_prepare","update_install"]);
+});
+
+test("shared update stays on the current build when busy, the session changes or new work is queued",async t=>{
+  const update={...idleUpdate,state:"ready",version:"1.2.3"};
+  const page=await desktop(t,{update,shared:true,taskBusy:true},528,610);
+  await page.locator("#openUpdate").click();
+  const next=page.locator("#updateNext"), prompt=page.locator("#updatePrompt");
+  await next.click();
+  await page.locator("#updateError").filter({hasText:"进行中的任务"}).waitFor();
+  assert.ok(await prompt.isHidden());
+  await changeDesktop(page,{taskBusy:false});
+  await next.click();
+  await prompt.waitFor();
+  assert.ok(await page.locator("#updateConnections").isHidden());
+  await changeDesktop(page,{activeEntries:["lan"],bridge:"write"});
+  assert.ok(await prompt.isHidden());
+  assert.match(await page.locator("#updateError").innerText(),/变化/);
+  await next.click();
+  await prompt.waitFor();
+  assert.match(await prompt.innerText(),/手动重新开启/);
+  await changeDesktop(page,{taskBusy:true});
+  await page.locator("#updateConfirm").click();
+  await page.locator("#updateError").filter({hasText:"排队消息"}).waitFor();
+  assert.ok(await prompt.isHidden());
+  assert.ok(await next.isEnabled());
+  assert.equal(await page.evaluate(()=>window.fixture.update.state),"ready");
+  assert.deepEqual(await actions(page),["update_prepare","update_prepare","update_prepare","update_install"]);
 });
 
 test("direct HTTPS device approvals are opt-in, revocable, and unavailable to read-only browsers",async t=>{

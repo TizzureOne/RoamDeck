@@ -1,4 +1,5 @@
 import ipaddress
+import os
 import sys
 import tempfile
 import threading
@@ -10,8 +11,67 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
 from desktop_host import Host, ActionError
 from desktop_smoke import Phone
-from desktop_switch import check_tasks
+from desktop_switch import check_shared_tasks, check_tasks
 from native import NotSent
+
+
+class SharedTaskTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = self.enterContext(patch('desktop_switch.SharedReader')).return_value
+        self.reader.codex_home = os.environ.get('CODEX_HOME') or str(Path.home()/'.codex')
+        self.pages = [{'data':['first'], 'nextCursor':'second-page'}, {'data':['second']}]
+        self.status = 'idle'
+        self.queue = []
+        self.scans = 0
+
+        def rpc(method, params):
+            if method == 'thread/loaded/list':
+                if 'cursor' not in params:
+                    self.scans += 1
+                    return self.pages[0]
+                self.assertEqual(params['cursor'],'second-page')
+                return self.pages[1]
+            sid = params['threadId']
+            if method == 'thread/queue/list':
+                self.assertEqual(params['limit'],1)
+                return {'data':self.queue if sid == 'second' else []}
+            self.assertEqual((method,params['includeTurns']), ('thread/read',False))
+            return {'thread':{'id':sid,'status':{'type':self.status if sid == 'second' else 'idle'}}}
+        self.reader._call.side_effect = rpc
+
+    def test_all_pages_checked_without_resuming_threads(self):
+        check_shared_tasks('cli')
+        self.assertEqual(self.scans,2)
+        self.reader.close.assert_called_once()
+        self.status = 'active'
+        with self.assertRaisesRegex(NotSent,'进行中'):
+            check_shared_tasks('cli')
+        self.status = 'idle'
+        self.queue = [{}]
+        with self.assertRaisesRegex(NotSent,'排队'):
+            check_shared_tasks('cli')
+
+    def test_unknown_busy_shape_repeated_cursor_changed_session_or_account_fail_closed(self):
+        for state in ('notLoaded','systemError','unknown',None):
+            self.status = state
+            with self.assertRaises(NotSent):
+                check_shared_tasks('cli')
+        self.status = 'idle'
+        self.pages[1]['nextCursor'] = 'second-page'
+        with self.assertRaises(NotSent):
+            check_shared_tasks('cli')
+        self.reader._call.side_effect = [{'data':[]}, {'data':['new']}]
+        with self.assertRaisesRegex(NotSent, '会话已变化'):
+            check_shared_tasks('cli')
+        with tempfile.TemporaryDirectory() as other:
+            self.reader.codex_home = other
+            self.reader._call.side_effect = [{'data':[]}, {'data':[]}]
+            with self.assertRaises(NotSent):
+                check_shared_tasks('cli')
+        self.reader._call.side_effect = OSError('private-path')
+        with self.assertRaises(NotSent) as caught:
+            check_shared_tasks('cli')
+        self.assertNotIn('private-path',str(caught.exception))
 
 
 class SwitchTests(unittest.TestCase):

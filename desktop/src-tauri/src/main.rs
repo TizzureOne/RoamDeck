@@ -75,7 +75,7 @@ async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, ac
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
         "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_renew"|"direct_approval"|
         "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry"|
-        "update_check"|"update_download"|"update_configure"|"update_install") {
+        "update_check"|"update_download"|"update_configure"|"update_prepare"|"update_install") {
         return Err("操作不可用".into());
     }
     let host = state.inner().clone();
@@ -130,9 +130,8 @@ fn autostart() -> bool {
 
 // A hidden WebView may be suspended at sign-in. Only the original native launch
 // can initiate recovery. A respawned backend receives ticks but no new begin.
-fn resume_at_launch(app: &tauri::App) {
+fn resume_at_launch(app: &tauri::App, action: &'static str) {
     let host = app.state::<Host>().inner().clone();
-    let action = if autostart() { "startup_logon" } else { "startup_begin" };
     if !matches!(request(&host, action, json!({})), Ok(Value::Bool(true))) {
         return;
     }
@@ -146,6 +145,15 @@ fn resume_at_launch(app: &tauri::App) {
             }
         }
     });
+}
+
+fn startup_action(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    match args {
+        [] => Some("startup_begin"),
+        [arg] if arg == "--autostart" => Some("startup_logon"),
+        [arg] if arg == "--restore-shared-once" => Some("startup_update"),
+        _ => None,
+    }
 }
 
 fn can_restore_direct(status: &Value) -> bool {
@@ -173,9 +181,10 @@ fn main() {
                 if request(&host, "status", json!({})).as_ref().is_ok_and(can_restore_direct) {
                     let _ = request(&host, "direct_start", json!({}));
                 }
-            } else if (autostart() || std::env::args_os().len() == 1)
-                && std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() {
-                resume_at_launch(app);
+            } else if std::env::var_os("ROAMDECK_TEST_HIDDEN").is_none() {
+                if let Some(action) = startup_action(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+                    resume_at_launch(app, action);
+                }
             }
             Ok(())
         })
@@ -205,6 +214,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_update_is_a_single_exact_launch_argument() {
+        assert_eq!(startup_action(&[]), Some("startup_begin"));
+        assert_eq!(startup_action(&["--autostart".into()]), Some("startup_logon"));
+        assert_eq!(startup_action(&["--restore-shared-once".into()]), Some("startup_update"));
+        assert_eq!(startup_action(&["--restore-direct-once".into()]), None);
+        assert_eq!(startup_action(&["--restore-shared-once".into(), "--autostart".into()]), None);
+    }
 
     #[test]
     fn restore_only_reuses_a_ready_configuration() {
