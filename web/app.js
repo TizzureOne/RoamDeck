@@ -3381,7 +3381,7 @@ async function openLayout(view) {
   frame.title=view.label;
   frame.setAttribute("sandbox","allow-scripts");
   frame.referrerPolicy="no-referrer";
-  frame.src="/report-frame.html?v=0.26.2-ui12";
+  frame.src="/report-frame.html?v=0.27.0-ui38";
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
