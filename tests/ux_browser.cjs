@@ -6096,3 +6096,90 @@ test("phone attachments in a new conversation upload after submit and keep the p
   await page.waitForURL("**/#"+two);
   assert.deepEqual(posts.map(p=>[p.text,p.attachments,p.projectKey]),[["概括这份记录。",["a".repeat(32)],"0".repeat(64)]]);
 });
+
+test("first draft keeps its exact project with just an attachment and never silently changes destination",async t=>{
+  const root="1".repeat(64), other="2".repeat(64), photo="3".repeat(64), index=projectIndex(), posts=[];
+  const entries=[{name:"旅行计划",project:"trail",folder:"沿湖",projectKey:root},
+    {name:"相册整理",project:"photo",projectKey:photo}];
+  const {page,calls}=await mobile(t,{last:one,width:360,height:720,api(path,req){
+    if(path==="/api/threads")return {json:index};
+    if(path.endsWith("/attachments"))return {json:{id:"a".repeat(32)}};
+    if(path.endsWith("/new")&&req.method()==="POST"){
+      posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};
+    }
+    if(path.endsWith("/new"))return {json:{projects:entries}};
+  }});
+  const select=page.locator("#createProject"), submit=page.locator("#createSubmit");
+  const open=async button=>{
+    await button.tap();
+    await page.locator("#createProject:enabled").waitFor();
+  };
+  await showSidebar(page,{projects:true});
+  const trail=page.locator('.folder:has([data-project="trail"]) .new-chat');
+  const general=page.locator("#newChat");
+  await open(trail);
+  assert.equal(await select.inputValue(),root);
+  await page.locator("#firstFiles").setInputFiles({name:"沿湖路线.txt",mimeType:"text/plain",buffer:Buffer.from("walk")});
+  await page.locator("#createClose").tap();
+  await open(general);
+  await shot(page,"first-draft-restored");
+  assert.equal(await select.inputValue(),root);
+  assert.ok(await submit.isEnabled());
+  await page.locator("#createClose").tap();
+  entries.push({...entries[0],folder:"市区",projectKey:other});
+  await open(trail);
+  assert.equal(await select.inputValue(),root);
+  await page.locator("#createClose").tap();
+  await page.locator('[data-project="photo"]').tap();
+  await open(page.locator('.folder:has([data-project="photo"]) .new-chat'));
+  assert.equal(await select.inputValue(),"");
+  assert.ok(await submit.isDisabled());
+  assert.match(await page.locator("#createLocation").innerText(),/草稿/);
+  await shot(page,"first-draft-conflict");
+  await page.locator("#createClose").tap();
+  entries.shift();
+  await open(general);
+  assert.equal(await select.inputValue(),"");
+  assert.ok(await submit.isDisabled());
+  assert.match(await page.locator("#firstPicks").innerText(),/沿湖路线/);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  await select.selectOption(other);
+  await submit.tap();
+  await page.waitForURL("**/#"+two);
+  assert.deepEqual(posts.map(p=>[p.text,p.projectKey,p.attachments]),[["",other,["a".repeat(32)]]]);
+  await open(page.locator("#navNew"));
+  assert.equal(await select.inputValue(),"standalone");
+  assert.equal(await page.locator("#firstPicks .picked").count(),0);
+});
+
+test("first draft survives typing while projects load and a lost lookup never retargets it",async t=>{
+  const root="4".repeat(64), index=projectIndex();
+  let release, unavailable=false;
+  const delay=new Promise(done=>release=done);
+  const {page,calls}=await mobile(t,{last:one,width:320,api:async path=>{
+    if(path==="/api/threads")return {json:index};
+    if(path.endsWith("/new")){
+      await delay;
+      if(unavailable)return {status:503,json:{error:"请稍后重试。"}};
+      return {json:{projects:[{name:"旅行计划",project:"trail",projectKey:root}]}};
+    }
+  }});
+  await showSidebar(page,{projects:true});
+  await page.locator(".new-chat").first().tap();
+  await page.locator("#createText").fill("保留这个计划");
+  release();
+  await page.locator("#createProject:enabled").waitFor();
+  await page.locator("#createClose").tap();
+  unavailable=true;
+  await page.locator("#newChat").tap();
+  await page.locator("#createProject:enabled").waitFor();
+  assert.ok(await page.locator("#createSubmit").isDisabled());
+  await page.locator("#createText").fill("保留这个计划和路线");
+  await page.locator("#createClose").tap();
+  unavailable=false;
+  await page.locator("#newChat").tap();
+  await page.locator("#createProject:enabled").waitFor();
+  assert.equal(await page.locator("#createProject").inputValue(),root);
+  assert.equal(await page.locator("#createText").inputValue(),"保留这个计划和路线");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});

@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui15") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui32") format("woff");
   font-display: swap;
 }
 :root {

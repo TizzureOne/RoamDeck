@@ -379,10 +379,8 @@ function showSkills(key,locked) {
 }
 function selectSkills(key,rows) {
   if (rows.length) pickedSkills.set(key,rows); else pickedSkills.delete(key);
-  if (key==="new") {
-    newLocation=$("createProject").value;
-    createControls();
-  } else {
+  if (key==="new") createControls();
+  else {
     const keep=canFollow() && atBottom();
     modelLabel(); updateComposer(); fitText();
     if (keep) toBottom();
@@ -2026,7 +2024,8 @@ async function newDialog(project = "") {
   const select = $("createProject");
   select.replaceChildren(new Option(pending ? "正在核对的会话" : "正在读取项目…",""));
   $("createText").value = newDraft;
-  if (!newDraft && !hasSkills("new") && !hasFiles("new")) { newSelection=null; newLive=false; }
+  const resume=!!newDraft || hasSkills("new") || hasFiles("new");
+  if (!resume) { newLocation=""; newSelection=null; newLive=false; }
   createControls();
   openPage("create");
   if (pending) return;
@@ -2050,9 +2049,18 @@ async function newDialog(project = "") {
     select.add(new Option(title+(names.get(title)>1 ? " · "+item.project.slice(-6) : ""),item.projectKey));
   }
   const candidates = project ? entries.filter(item=>item.project===project) : [];
-  const desired = project ? candidates.length === 1 ? candidates[0].projectKey : "" :
-    (newDraft || hasSkills("new")) && newLocation ? newLocation : panel.error ? "" : "standalone";
-  select.value = desired;
+  // The location belongs to the whole draft. An empty/loading select is never a new choice.
+  if (resume) {
+    const conflict=project && !candidates.some(item=>item.projectKey===newLocation);
+    select.value=conflict ? "" : newLocation;
+    if (!select.value && !panel.error) {
+      const previous=Array.from(select.options).find(option=>option.value===newLocation);
+      panel.error=previous ? "草稿来自「"+previous.text+"」，请确认要使用的工作位置。" :
+        "请为保留的草稿重新选择工作位置。";
+    }
+  } else {
+    select.value=project ? candidates.length===1 ? candidates[0].projectKey : "" : panel.error ? "" : "standalone";
+  }
   if (!select.value) {
     const hint = new Option(candidates.length > 1 ? "请选择项目的工作目录" : "请选择工作位置","");
     hint.disabled = true;
@@ -2062,7 +2070,7 @@ async function newDialog(project = "") {
       panel.error = "这个项目暂无可用的本机目录，请选择其他位置。";
   }
   panel.loading = false;
-  if (hasSkills("new") && select.value!==newLocation) pickedSkills.delete("new");
+  if (select.value) newLocation=select.value;
   createControls();
 }
 function createControls(note = "") {
@@ -2097,14 +2105,13 @@ $("welcomeNew").onclick = $("navNew").onclick = $("newChat").onclick = () => new
 $("createModel").onclick = () => { if (creating && !creating.busy && !pendingId("new")) openModels(creating); };
 $("createText").oninput = event => {
   newDraft = $("createText").value;
-  newLocation = $("createProject").value;
   createControls();
   suggestSkills("new",event);
 };
 $("createProject").onchange = () => {
   closeEditing();
   if (creating) creating.error = "";
-  const removed=pickedSkills.delete("new");
+  const removed=newLocation!==$("createProject").value && pickedSkills.delete("new");
   newLocation = $("createProject").value;
   createControls(removed ? "工作位置已更改，请重新选择技能。" : "");
 };
