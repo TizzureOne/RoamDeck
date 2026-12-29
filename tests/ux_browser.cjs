@@ -6593,3 +6593,37 @@ test("a new draft waiting for another tab's receipt reloads projects when the ot
   assert.ok(await page.locator("#createSubmit").isEnabled());
   assert.ok(!calls.some(s=>s.startsWith("POST ")));
 });
+
+test("map hits keep their original DOM offsets across line breaks, spaces and formatting",async t=>{
+  const data=head("沿湖步行。\n\n".repeat(45)+"在   码头，**末班船**\n在   17:25 开。\n\n"+"再向前走。\n\n".repeat(24));
+  const {page}=await mobile(t,{thread:one,api:path=>path.endsWith(one)?{json:data}:null});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.locator("#openIndex").tap();
+  await page.locator("#findQuery").fill("末班船 在 17:25");
+  const jump=page.locator("#findResults").getByRole("button",{name:"看回复"});
+  await jump.tap();
+  const result=await page.evaluate(()=>{
+    const range=CSS.highlights.get("found-text")?.values().next().value;
+    const view=document.getElementById("history").getBoundingClientRect(), box=range?.getBoundingClientRect();
+    return {text:range?.toString(),visible:box && box.top>=view.top && box.bottom<=view.bottom};
+  });
+  assert.equal(result.text,"末班船\n在   17:25");
+  assert.ok(result.visible);
+  await page.locator("#openIndex").tap();
+  await page.locator("#findQuery").fill("末班船  在    17:25");
+  assert.equal(await page.locator("#findResults mark").innerText(),"末班船 在 17:25");
+  assert.equal(await jump.getAttribute("aria-description"),data.turns[0].messages[0].text);
+});
+
+test("map and message searches keep literal offsets after a length-changing lowercase letter",async t=>{
+  const data=head("İzmir 码头，码头已更新。");
+  const {page}=await mobile(t,{thread:one,api:path=>path.endsWith(one)?{json:data}:null});
+  for(const map of [true,false]){
+    if(map)await page.locator("#openIndex").tap();
+    else {await page.locator("#chatMenu").tap();await page.locator("#findChat").tap();}
+    await page.locator("#findQuery").fill("码头");
+    assert.deepEqual(await page.locator("#findResults mark").allTextContents(),["码头","码头"]);
+    await page.locator(map?"#findResults .map-target":"#findResults .find-hit").tap();
+    assert.equal(await page.evaluate(()=>CSS.highlights.get("found-text")?.values().next().value?.toString()),"码头");
+  }
+});

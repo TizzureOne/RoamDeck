@@ -4993,7 +4993,13 @@ function closeFind() {
   $("findResults").replaceChildren();
   $("findQuery").value = $("findStatus").textContent = "";
 }
-function messageMatch(body,query) {
+function searchCase(text) {
+  // Keep UTF-16 offsets stable when a letter such as capital dotted I expands.
+  const lower=text.toLocaleLowerCase();
+  if (lower.length===text.length) return lower;
+  return text.replace(/\p{Lu}/gu,letter=>letter.toLowerCase().slice(0,letter.length));
+}
+function messageMatch(body,query,map) {
   // Inline formatting splits a visible phrase into multiple DOM text nodes.
   // Build offsets only for the chosen message, without changing its markup or selection.
   const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT), runs=[];
@@ -5005,9 +5011,15 @@ function messageMatch(body,query) {
     runs.push({part,start:text.length});
     text+=part.data;
   }
-  const pos=text.toLocaleLowerCase().indexOf(query);
+  let pos=searchCase(map ? text.replace(/\s+/g," ") : text).indexOf(query);
   if (pos<0) return;
-  const end=pos+query.length;
+  let end=pos+query.length;
+  // Map summaries collapse whitespace. Translate the hit back to the original text nodes.
+  if (map) for (const gap of text.matchAll(/\s{2,}/g)) {
+    if (gap.index>=end) break;
+    if (gap.index<pos) pos+=gap[0].length-1;
+    end+=gap[0].length-1;
+  }
   const first=runs.findLast(run=>run.start<=pos), last=runs.findLast(run=>run.start<end);
   if (pos-first.start>=first.part.length || end-last.start>last.part.length) return;
   const formula=first.part.parentElement.closest(".math-inline,.math-block");
@@ -5018,11 +5030,12 @@ function messageMatch(body,query) {
   return range;
 }
 function locateMessage(card, query) {
+  const map=$("findDialog").dataset.mode==="map";
   closeFind();
   const box = $("history"), body = card.querySelector(".message");
   let top = card.getBoundingClientRect().top;
   // Scroll to the matching line even when the reply spans several screens.
-  const match=body && query && messageMatch(body,query);
+  const match=body && query && messageMatch(body,query,map);
   globalThis.CSS?.highlights?.delete("found-text");
   if (match) {
     top=Math.max(top,match.getBoundingClientRect().top-box.clientHeight/3);
@@ -5039,7 +5052,7 @@ function locateMessage(card, query) {
 // Only mark the bounded excerpt. Repeated single-character searches can match thousands of times.
 function markExcerpt(el,text,query,pos,before,after) {
   const start=Math.max(0,pos-before), end=pos+query.length+after;
-  const excerpt=text.slice(start,end), lower=excerpt.toLocaleLowerCase();
+  const excerpt=text.slice(start,end), lower=searchCase(excerpt);
   if (start) el.append("…");
   let from=0;
   for (let hit=pos-start; hit>=0; hit=lower.indexOf(query,from)) {
@@ -5049,13 +5062,13 @@ function markExcerpt(el,text,query,pos,before,after) {
   el.append(excerpt.slice(from)+(text.length>end?"…":""));
 }
 function findMessages() {
-  const query = $("findQuery").value.trim().toLocaleLowerCase();
+  const query = searchCase($("findQuery").value.trim());
   const results = $("findResults");
   results.replaceChildren();
   $("findOlder").hidden = !nextPage;
   $("findOlder").disabled = busyOlder || offline;
   if (!query || $("findDialog").dataset.mode==="map") {
-    renderIndex(results,query);
+    renderIndex(results,query.replace(/\s+/g," "));
     return;
   }
   $("findCurrent").hidden=true;
@@ -5063,7 +5076,7 @@ function findMessages() {
     for (const msg of [...turn.messages].reverse()) {
       const text = messageText(msg);
       if (msg.role === "activity" || !text) continue;
-      const pos = text.toLocaleLowerCase().indexOf(query);
+      const pos = searchCase(text).indexOf(query);
       if (pos < 0) continue;
       const hit = node("button","","find-hit");
       const snippet = node("span");
@@ -5141,9 +5154,9 @@ function renderIndex(results,query) {
   const list=document.createDocumentFragment();
   const rows=mapKind==="all" ? rounds : rounds.filter(row=>row.kind===mapKind);
   for (const row of rows) {
-    const q=query ? row.title.toLocaleLowerCase().indexOf(query) : -1;
+    const q=query ? searchCase(row.title).indexOf(query) : -1;
     // Keep the reply key. Joining adjacent replies can invent a match at their boundary.
-    const match=query && row.replies.find(part=>part.text.toLocaleLowerCase().includes(query));
+    const match=query && row.replies.find(part=>searchCase(part.text).includes(query));
     if (query && q<0 && !match) continue;
     const item=node("button","",query ? "round find-hit" : "round");
     item.type="button";
@@ -5157,7 +5170,7 @@ function renderIndex(results,query) {
     } else if (row.time) item.append(node("small",row.time));
     const preview=match || (row.kind==="answer" ? row.replies[0] : row.replies.at(-1));
     if (preview) {
-      const reply=mapSnippet("span",preview.text,query,match ? match.text.toLocaleLowerCase().indexOf(query) : -1);
+      const reply=mapSnippet("span",preview.text,query,match ? searchCase(match.text).indexOf(query) : -1);
       reply.className="round-reply";
       item.append(reply);
     }
@@ -5172,6 +5185,7 @@ function renderIndex(results,query) {
       target.dataset.key=match.key;
       const label=match.role==="plan" ? "计划" : "回复";
       target.title="定位"+label+"中的匹配文字";
+      target.setAttribute("aria-description",row.title.slice(0,160));
       target.append($("findCurrent").firstElementChild.cloneNode(true),"看"+label);
       target.onclick=()=>{
         const card=cards.get(match.key)?.card;
