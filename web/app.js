@@ -619,7 +619,7 @@ function showLogin(expired) {
   if (expired) rememberThread(null);
   filingNew=null;
   drawerTab = "recent"; drawerTops.clear(); lastListRead = 0;
-  locatedThread=""; searchTop=null; shelf=null; $("drawerFolders").replaceChildren();
+  locatedThread={}; searchTop=null; shelf=null; draftMatches.clear(); $("drawerFolders").replaceChildren();
   readingPositions.clear();
   closeAction(true);
   closeRename();
@@ -1043,7 +1043,7 @@ function setLayout(layout, append) {
 }
 
 
-const filters = {all:"全部",attention:"待处理",inProgress:"进行中",failed:"失败",completed:"已完成",interrupted:"已中断"};
+const filters = {all:"全部",draft:"草稿",attention:"待处理",inProgress:"进行中",failed:"失败",completed:"已完成",interrupted:"已中断"};
 const waitLabel = {question:"可回答",desktop:"需电脑处理",command:"可审批",computer:"需电脑审批"};
 const mobileAttention = new Set(["question","command"]);
 // Keep the server's state intact. Only the matching interruption is dismissed.
@@ -1061,17 +1061,29 @@ function ignored(row) {
   catch { return false; }
 }
 const bucket = row => row.attention ? "attention" : ignored(row) ? undefined : row.workState;
+const draftMatches=new Set();
+const hasDraft=id=>!!(drafts.get(id)?.trim() || hasFiles(id) || hasSkills(id) || noteDrafts.has(id));
+const editableDraft=id=>!readOnly && hasDraft(id) && !pendingId(id);
+function inDrawerFolder(id) {
+  if (drawerTab==="unfiled") return !shelf.filed[id];
+  return !sessionId.test(drawerTab) || shelf.filed[id]===drawerTab;
+}
 
 function overview() {
   const show=updates && drawerTab!=="attention" && !$("search").value;
   $("filterThreads").hidden=!show;
   $("overview").hidden=!show || $("filterThreads").ariaExpanded!=="true";
   if (!show) return;
-  const counts = {all:threads.size};
+  const counts = {all:0};
+  draftMatches.clear();
   for (const row of threads.values()) {
+    if (!inDrawerFolder(row.id)) continue;
+    counts.all++;
+    if (editableDraft(row.id)) draftMatches.add(row.id);
     const status = bucket(row);
     if (status) counts[status] = (counts[status] || 0) + 1;
   }
+  counts.draft=draftMatches.size;
   if (!counts[statusFilter]) statusFilter = "all";
   const box = $("filters");
   for (const [id,label] of Object.entries(filters)) {
@@ -1386,7 +1398,7 @@ const drawerTops = new Map();
 // Phone folders are independent of desktop projects. Persist only preferences,
 // folder names chosen here and opaque IDs, never titles or chat text.
 const drawerKey="roamdeck.drawer";
-let shelf, drawerObserver, locatedThread="", searchTop=null;
+let shelf, drawerObserver, locatedThread={}, searchTop=null;
 function readShelf() {
   const empty={sort:"updatedAt",folders:[],pins:{},filed:{}};
   try {
@@ -1554,7 +1566,7 @@ $("sortMenu").onclick=event=>{
   shelf.sort=item.value;
   drawerTops.clear();
   searchTop=null;
-  locatedThread=sid;
+  locatedThread[drawerTab]=sid;
   saveShelf(true);
 };
 $("sortMenu").onkeydown=event=>{
@@ -1663,10 +1675,11 @@ bindHold($("drawer"),target=>target.closest("[data-thread],[data-folder]"),item=
   else if (folder) folderOptions(folder);
 });
 function locateDrawerThread() {
-  if (!$("drawer").open || !sid || locatedThread===sid || $("search").value || drawerTab!=="recent") return;
+  if (!$("drawer").open || !sid || locatedThread[drawerTab]===sid || $("search").value ||
+      statusFilter!=="all" || (drawerTab!=="recent" && drawerTab!=="project")) return;
   const current=$("threads").querySelector('[aria-current="page"]');
-  if (!current) return;
-  locatedThread=sid;
+  if (!current || current.closest("[hidden]")) return;
+  locatedThread[drawerTab]=sid;
   const list=drawerScroll(), box=list.getBoundingClientRect(), row=current.getBoundingClientRect();
   if (row.top<box.top || row.bottom>box.bottom)
     list.scrollTop+=row.top-box.top-Math.max(0,(list.clientHeight-row.height)/2);
@@ -2375,11 +2388,16 @@ $("renameForm").onsubmit = async event => {
 };
 
 function refreshDraftLabel(id) {
+  // Recount only on entering or leaving the draft set, never on every keystroke.
+  if (!$("overview").hidden && threads.has(id) && inDrawerFolder(id) && draftMatches.has(id)!==editableDraft(id)) {
+    if (statusFilter==="draft") return renderList();
+    overview();
+  }
   const meta=$("threads").querySelector?.('[data-thread="'+id+'"] .thread-meta');
   if (meta) showDraftLabel(meta,id);
 }
 function showDraftLabel(meta,id) {
-  const note=!readOnly && pendingId(id) ? "待核对" : drafts.get(id)?.trim() || hasFiles(id) || hasSkills(id) || noteDrafts.has(id) ? "有草稿" : "";
+  const note=!readOnly && pendingId(id) ? "待核对" : hasDraft(id) ? "有草稿" : "";
   const current=meta.querySelector(".draft-label");
   if (current && current.textContent!==note) current.remove();
   if (note && current?.textContent!==note) meta.append(node("b",note,"draft-label"));
@@ -2417,10 +2435,9 @@ function renderList() {
   const ordered=[...threads.values()];
   ordered.sort((a,b)=>(b[order]||0)-(a[order]||0));
   for (const row of ordered) {
-    if (folderFilter && shelf.filed[row.id]!==drawerTab) continue;
-    if (!query && drawerTab==="unfiled" && shelf.filed[row.id]) continue;
+    if (!query && !inDrawerFolder(row.id)) continue;
     const project = projects.get(row.project) || "";
-    if (filter !== "all" && bucket(row) !== filter) continue;
+    if (filter==="draft" ? !draftMatches.has(row.id) : filter!=="all" && bucket(row)!==filter) continue;
     if (query && !row.title.toLocaleLowerCase().includes(query) && !project.toLocaleLowerCase().includes(query)) continue;
     matched.set(row.id,row);
     if (standalone.has(row.id)) continue;
@@ -2468,7 +2485,7 @@ function renderList() {
     return line;
   }
   function disclosure(button, target, key, open) {
-    const filtered = filter === "inProgress" || filter === "attention";
+    const filtered = filter === "inProgress" || filter === "attention" || filter === "draft";
     if (filtered) key = filter + ":" + key;
 
     open = query ? true : expansion.get(key) ?? (filtered || open);
@@ -2491,13 +2508,19 @@ function renderList() {
       box.append(threadButton(row,withProject));
     }
     if (shown >= rows.length) return;
-    const more = node("button","显示更多 · 还有 " + (rows.length-shown) + " 条","plain more-local");
+    // Keep the current thread reachable past the fold without rendering all intervening rows.
+    const tail=rows.slice(shown), current=tail.find(row=>row.id===sid);
+    if (current) box.append(threadButton(current,withProject));
+    const remaining=tail.length-(current ? 1 : 0);
+    if (!remaining) return;
+    const more = node("button","显示更多 · 还有 " + remaining + " 条","plain more-local");
     more.onclick = () => {
       limits.set(key,shown+Math.max(size,10));
       const y = $("scrollList").scrollTop;
       renderList();
       $("scrollList").scrollTop=y;
-      $("threads").querySelector('[data-thread="' + rows[shown].id + '"]')?.focus({preventScroll:true});
+      const first=tail.find(row=>row!==current);
+      $("threads").querySelector('[data-thread="' + first.id + '"]')?.focus({preventScroll:true});
     };
     box.append(more);
   }

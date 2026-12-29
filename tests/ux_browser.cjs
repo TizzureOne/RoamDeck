@@ -6256,3 +6256,100 @@ test("search marks repeated literal hits in bounded previews without changing th
   assert.equal(await list.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
   await shot(page,"map-narrow-dark");
 });
+
+test("folder filters count only that folder, drafts overlap work states and search still spans folders",async t=>{
+  const index=projectIndex(), folder="00000000-0000-4000-8000-000000000090";
+  index.threads[1].workState="failed";
+  index.threads[2].workState="completed";
+  const {page,calls}=await mobile(t,{last:one,width:360,height:720,init:()=>{
+    const key="00000000-0000-4000-8000-000000000090";
+    localStorage.setItem("roamdeck.drawer",JSON.stringify({folders:[{id:key,name:"周末出行"}],pins:{},
+      filed:{"00000000-0000-4000-8000-000000000001":key,"00000000-0000-4000-8000-000000000003":key}}));
+  },api(path){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false,csrf:"fixture"}};
+    if(path==="/api/threads")return {json:index};
+    if(path.endsWith(one)){
+      const data=head();data.turns[0].status="inProgress";return {json:data};
+    }
+  }});
+  const filter=name=>page.locator('[data-filter="'+name+'"]'), ids=()=>page.locator(".thread").evaluateAll(els=>els.map(el=>el.dataset.thread));
+  await page.locator("#text").fill("查一下沿湖的日落时间");
+  await showSidebar(page,{filters:true});
+  await page.locator('[data-folder="'+folder+'"]').tap();
+  await shot(page,"folder-counts");
+  assert.equal(await filter("all").innerText(),"全部 2");
+  assert.equal(await filter("inProgress").innerText(),"进行中 1");
+  assert.ok(await filter("failed").isHidden());
+  assert.equal(await filter("draft").innerText(),"草稿 1");
+  await filter("draft").tap();
+  assert.deepEqual(await ids(),[one]);
+  await shot(page,"folder-drafts");
+  await page.locator("#search").fill("整理上周");
+  assert.deepEqual(await ids(),[two]);
+  await page.locator("#clearSearch").tap();
+  assert.deepEqual(await ids(),[one]);
+  await page.locator('[data-folder="unfiled"]').tap();
+  assert.equal(await filter("all").innerText(),"全部 4");
+  assert.ok(await filter("draft").isHidden());
+  await filter("failed").tap();
+  assert.deepEqual(await ids(),[two]);
+  await page.locator('[data-folder="'+folder+'"]').tap();
+  await filter("draft").tap();
+  await page.locator('[data-thread="'+one+'"]').tap();
+  await page.locator("#text").fill("");
+  await showSidebar(page);
+  assert.equal(await filter("all").getAttribute("aria-pressed"),"true");
+  assert.ok(await filter("draft").isHidden());
+  assert.equal((await ids()).length,2);
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+  assert.ok(!JSON.stringify(await page.evaluate(()=>localStorage)).includes("沿湖的日落时间"));
+});
+
+test("draft filter tracks attachment-only drafts and excludes submissions awaiting a receipt",async t=>{
+  const {page,calls}=await mobile(t,{last:one,width:320,height:640,colorScheme:"dark",api(path){
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false,csrf:"fixture"}};
+    if(path.endsWith("/send"))return "abort";
+    if(path.endsWith("/attachments"))return {json:{id:"b".repeat(32)}};
+  }});
+  await page.locator("#chatFiles").setInputFiles({name:"记录.txt",mimeType:"text/plain",buffer:Buffer.from("draft")});
+  const draft=page.locator('[data-filter="draft"]');
+  await showSidebar(page,{filters:true});
+  await draft.tap();
+  assert.deepEqual(await page.locator(".thread-name").allTextContents(),[rows[0].title]);
+  await page.locator(".thread").tap();
+  await page.locator("#send").tap();
+  await page.locator("#unlock").waitFor();
+  await showSidebar(page);
+  assert.ok(await draft.isHidden());
+  assert.equal(await page.locator(".draft-label").innerText(),"待核对");
+  assert.equal(calls.filter(s=>s.endsWith("/send")).length,1);
+});
+
+test("a deep current project thread stays visible without expanding hundreds of earlier rows",async t=>{
+  const index=projectIndex();
+  index.sidebar.sections=[{id:"threads",name:"项目",items:["p:trail"]}];
+  index.threads=Array.from({length:500},(_,i)=>({id:one.slice(0,-4)+String(i+1).padStart(4,"0"),project:"trail",
+    title:i===489?"确认返程时间":"行程记录 "+(i+1),updatedAt:1756300000-i}));
+  const last=index.threads[489].id;
+  const {page,calls}=await mobile(t,{last,width:360,height:720,api(path){
+    if(path==="/api/threads")return {json:index};
+    if(path.endsWith(last))return {json:{...head(),title:index.threads[489].title}};
+  }});
+  await showSidebar(page,{projects:true});
+  const project=page.locator('[data-project="trail"]'), current=page.locator('.thread[aria-current="page"]');
+  await shot(page,"deep-project");
+  assert.equal(await current.count(),1);
+  assert.equal(await current.getAttribute("data-thread"),last);
+  assert.ok(await current.isVisible());
+  assert.equal(await page.locator(".thread").count(),6);
+  assert.match(await page.locator(".more-local").innerText(),/494/);
+  await page.locator(".more-local").tap();
+  assert.equal(await current.count(),1);
+  assert.equal(await page.locator(".thread").count(),16);
+  await project.tap();
+  await page.locator("#drawerRecent").tap();
+  await page.locator("#drawerProjects").tap();
+  assert.equal(await project.getAttribute("aria-expanded"),"false");
+  assert.ok(await current.isHidden());
+  assert.ok(!calls.some(s=>s.includes("cursor=")||s.startsWith("POST ")));
+});
