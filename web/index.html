@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.26.2-ui34">
+  <link rel="stylesheet" href="/style.css?v=0.26.2-ui35">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.26.2-ui34" defer></script>
+  <script src="/app.js?v=0.26.2-ui35" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -239,7 +239,11 @@
       </section>
       <form id="compose" data-focused="false" data-has-text="false" data-running="false" data-has-files="false">
 
-        <div class="send-info"><small id="sendState" role="status"></small><small id="count"></small></div>
+        <div class="send-info">
+          <small id="sendState" role="status"></small>
+          <button class="plain text-file" id="chatToFile" type="button" hidden><svg aria-hidden="true"><use href="#i-doc"/></svg><span></span></button>
+          <small id="count"></small>
+        </div>
         <button id="unlock" type="button" hidden>已核对原会话，解除待确认状态</button>
         <input hidden multiple type="file" id="chatFiles" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.markdown,.csv,.tsv,.log,.json,.yaml,.yml">
         <div id="chatTools" class="draft-tools"></div>
@@ -439,14 +443,17 @@
     <div class="input-row">
       <div class="picks" id="firstPicks" aria-live="polite"></div>
       <div class="picks skill-picks" id="firstSkills" aria-live="polite"></div>
-      <textarea rows="3" id="createText" aria-label="新会话的首条消息" placeholder="输入消息…"></textarea>
+      <textarea rows="3" id="createText" aria-label="新会话的首条消息" aria-describedby="createStatus" placeholder="输入消息…"></textarea>
       <div class="send-modes">
         <button type="button" class="plain model-name" id="createModel" aria-controls="modelDialog" aria-expanded="false" aria-description="选择首条消息的模型"><span id="createModelValue">桌面默认</span></button>
         <button class="plain tune-model" type="button" id="firstTune" aria-label="思考强度和速度" aria-controls="modelDialog" aria-expanded="false"><svg aria-hidden="true"><use href="#i-tune"/></svg><span id="firstTuneValue">参数</span></button>
         <button type="button" class="plain circle add-button" id="firstAdd" aria-label="添加附件和工具" aria-controls="addDialog" aria-expanded="false"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
       </div>
     </div>
-    <p id="createStatus" role="status"></p>
+    <div class="first-info">
+      <p id="createStatus" role="status"></p>
+      <button class="plain text-file" id="firstToFile" type="button" hidden><svg aria-hidden="true"><use href="#i-doc"/></svg><span></span></button>
+    </div>
     <button class="primary" id="createSubmit" type="button">新建并发送</button>
     <button class="plain" id="createUnlock" type="button" hidden>已核对，解除上次提交的锁定</button>
   </section>

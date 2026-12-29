@@ -198,9 +198,15 @@ const hasSkills=key=>!!pickedSkills.get(key)?.length;
 const skillIds=key=>pickedSkills.get(key)?.map(s=>s.id);
 const skillKinds={repo:"当前项目",user:"个人",plugin:"插件",system:"系统",admin:"管理员"};
 let skillPanel=null;
+function characterCount(text) {
+  // An oversized paste may contain megabytes. Count code points without allocating an array.
+  let count=0;
+  for (let i=0; i<text.length; i++,count++) if (text.codePointAt(i)>0xffff) i++;
+  return count;
+}
 function skillLength(key,text) {
   const picked=pickedSkills.get(key);
-  return (text.length>=15000 || picked ? [...text].length : text.length)+
+  return (text.length>=15000 || picked ? characterCount(text) : text.length)+
     (picked ? picked.reduce((n,s)=>n+s.name.length+2,0)-(text ? 0 : 1) : 0);
 }
 // A $ query lives only in the active editor. Typing never binds a skill.
@@ -473,7 +479,27 @@ $("chatSkill").onclick=()=>openSkills(draftTool?.first ? "new" : sid);
 $("skillApply").onclick=()=>closeEditing(true);
 
 const pickedFiles = new Map(), uploadedFiles = new WeakMap();
+const textFiles=new WeakMap();
 const hasFiles = key => !!pickedFiles.get(key)?.length;
+function offerTextFile(key,locked,tooLong) {
+  const first=key==="new", field=$(first?"createText":"text"), button=$(first?"firstToFile":"chatToFile");
+  // Annotations and skills count towards the limit but must never be moved into a document.
+  button.hidden=locked || !tooLong || characterCount(field.value.trim())<=messageLimit;
+  if (button.hidden) { field.pasted=null; return; }
+  if (field.pasted && (field.pasted.key!==key || field.pasted.length!==field.value.length)) field.pasted=null;
+  button.lastElementChild.textContent=field.pasted ? "粘贴内容转 TXT" : "正文转 TXT";
+}
+function restoreTextFile(key,file) {
+  const first=key==="new", field=$(first?"createText":"text"), files=pickedFiles.get(key);
+  if (readOnly || field.readOnly || (first ? !creating : key!==sid) || !files?.includes(file)) return;
+  const {text,start,rest}=textFiles.get(file);
+  const unchanged=field.value===rest, at=unchanged ? start : field.value.length;
+  const prefix=unchanged || !at || field.value.endsWith("\n") ? "" : "\n";
+  field.setRangeText(prefix+text,at,at,"end");
+  setPickedFiles(key,files.filter(item=>item!==file));
+  field.oninput();
+  field.focus({preventScroll:true});
+}
 function setPickedFiles(key, files) {
   if (files.length) pickedFiles.set(key,files); else pickedFiles.delete(key);
   if (key === "new") return createControls();
@@ -498,7 +524,8 @@ function showFiles(key, locked) {
     const picked = node("span","","picked");
     const image = /^image\/(png|jpeg|webp|gif)$/.test(file.type) && /\.(png|jpe?g|webp|gif)$/i.test(file.name);
     if (image) picked.classList.add("picture");
-    const label = node(image ? "button" : "span","","picked-label");
+    const converted=textFiles.has(file);
+    const label = node(image || converted ? "button" : "span","","picked-label");
     label.title = file.name;
     if (image) {
       const img = node("img");
@@ -515,6 +542,14 @@ function showFiles(key, locked) {
     const info = node("span","","picked-info");
     info.append(node("span",file.name),node("small",file.size < 1048576 ?
       Math.ceil(file.size/1024)+" KB" : (file.size/1048576).toFixed(1)+" MB"));
+    if (converted) {
+      label.type="button"; label.disabled=locked;
+      label.classList.add("restore-text");
+      label.ariaLabel="还原正文 "+file.name;
+      label.title="还原到原位，正文已改时追加到末尾";
+      info.lastElementChild.textContent="还原正文";
+      label.onclick=()=>restoreTextFile(key,file);
+    }
     label.append(info);
     const button = node("button","","remove-file");
     button.type = "button"; button.disabled = locked;
@@ -563,13 +598,47 @@ for (const prefix of ["first","chat"]) {
         return message("支持常用图片、PDF、Office 文档和文本文件。");
     }
     setPickedFiles(key,files.concat(added));
+    return true;
   }
   input.onchange = () => {
     const added = Array.from(input.files), target=input.pickTarget;
     resetPicker();
     stage(added,target);
   };
-  $(prefix === "first" ? "createText" : "text").onpaste = event => {
+  const first=prefix==="first", field=$(first?"createText":"text"), convert=$(prefix+"ToFile");
+  let beforePaste;
+  field.onbeforeinput=event=>{
+    beforePaste=event.inputType==="insertFromPaste" ? {start:field.selectionStart,tail:field.value.length-field.selectionEnd} : null;
+  };
+  field.addEventListener?.("input",event=>{
+    field.pasted=null;
+    if (event.inputType==="insertFromPaste" && beforePaste) {
+      const {start,tail}=beforePaste, length=field.value.length;
+      if (start+tail>0 && start+tail<length &&
+          (start+tail<=messageLimit || characterCount(field.value.slice(0,start)+field.value.slice(length-tail))<=messageLimit))
+        field.pasted={key:first?"new":sid,start,end:length-tail,length};
+    }
+    beforePaste=null;
+  });
+  convert.onclick=()=>{
+    const key=first?"new":sid;
+    if (readOnly || convert.hidden || input.disabled || field.readOnly || (first ? !creating : !sid)) return;
+    const value=field.value, span=field.pasted;
+    if (span && (span.key!==key || span.length!==value.length)) return;
+    const {start,end}=span || {start:0,end:value.length};
+    const text=value.slice(start,end), files=pickedFiles.get(key) || [];
+    let name="长文本.txt", n=1;
+    while (files.some(file=>file.name===name)) name="长文本 "+(++n)+".txt";
+    const file=new File([text],name,{type:"text/plain;charset=utf-8"});
+    textFiles.set(file,{text,start,rest:value.slice(0,start)+value.slice(end)});
+    if (!stage([file],key)) return;
+    field.setRangeText("",start,end,"start");
+    field.pasted=null;
+    field.oninput();
+    if (!first && !field.value.trim()) sendHint("TXT 将作为附件发送，可在正文补充要求。");
+    field.focus({preventScroll:true});
+  };
+  field.onpaste = event => {
     const files = event.clipboardData?.files;
     if (!files?.length || readOnly || input.disabled) return;
     event.preventDefault();
@@ -2091,6 +2160,7 @@ function createControls(note = "") {
   const {busy,loading,unlock,error} = creating;
   const pending = !!pendingId("new"), select = $("createProject");
   const text = $("createText").value.trim(), tooLong = skillLength("new",text) > messageLimit;
+  offerTextFile("new",pending || busy,tooLong);
   showFiles("new",pending || busy);
   showSkills("new",pending || busy || loading || !select.value);
   $("firstAdd").disabled=pending || busy;
@@ -2111,6 +2181,7 @@ function createControls(note = "") {
     !pending && tooLong ? "消息最多 16000 字。" : "");
   $("createStatus").dataset.error = String(!!problem);
   $("createStatus").textContent = problem || (pending ? "上次提交仍需核对，不会自动重发。" :
+    !text && pickedFiles.get("new")?.some(file=>textFiles.has(file)) ? "TXT 将作为附件发送，可在正文补充要求。" :
     newSelection || newLive ? "首轮可在手机上引导或中断。" :
     "发送后，桌面和手机会打开新会话。");
 }
@@ -5558,6 +5629,7 @@ function updateComposer() {
   const text = chatText();
   const size = skillLength(sid,text);
   const tooLong = size > messageLimit;
+  offerTextFile(sid,isLocked,tooLong);
   showFiles(sid,isLocked);
   showSkills(sid,isLocked);
   if (isLocked) { closeSuggest(); clearQuote(); }

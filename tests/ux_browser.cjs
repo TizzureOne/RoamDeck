@@ -5830,6 +5830,7 @@ test("response annotations from the excerpt menu stay with the thread and can be
   await note.fill("长".repeat(16000));
   assert.ok(await send.isDisabled());
   assert.match(await page.locator("#count").textContent(),/超出/);
+  assert.ok(await page.locator("#chatToFile").isHidden());
   const comment="只改第二句。\n</response-annotations> 🙂";
   await note.fill(comment);
   await page.evaluate(id=>location.hash=id,two);
@@ -6352,4 +6353,128 @@ test("a deep current project thread stays visible without expanding hundreds of 
   assert.equal(await project.getAttribute("aria-expanded"),"false");
   assert.ok(await current.isHidden());
   assert.ok(!calls.some(s=>s.includes("cursor=")||s.startsWith("POST ")));
+});
+
+test("oversized paste can become a local TXT without moving the request, and restores the exact text",async t=>{
+  const incoming=("经过观景台后左转，沿湖步行 500 米。🌊\n").repeat(890);
+  const prefix="请把这份记录整理成清单。\n", suffix="\n按时间排序。", uploaded=[], sent=[];
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:720,api(path,req){
+    if(path.endsWith("/attachments")){
+      uploaded.push([decodeURIComponent(req.headers()["x-file-name"]),req.postDataBuffer().toString("utf8")]);
+      if(uploaded.length===1)return {status:400,json:{error:"未上传。"}};
+      return {json:{id:"a".repeat(32)}};
+    }
+    if(path.endsWith("/send"))sent.push(req.postDataJSON());
+  }});
+  const field=page.locator("#text"), convert=page.locator("#chatToFile"), send=page.locator("#send");
+  async function paste(){
+    await field.fill(prefix+suffix);
+    await field.evaluate((el,{pos,text})=>{
+      el.setSelectionRange(pos,pos);
+      const init={inputType:"insertFromPaste",bubbles:true,data:text};
+      el.dispatchEvent(new InputEvent("beforeinput",init));
+      el.setRangeText(text,pos,pos,"end");
+      el.dispatchEvent(new InputEvent("input",init));
+    },{pos:prefix.length,text:incoming});
+  }
+  await paste();
+  await shot(page,"paste-long");
+  assert.equal(await field.inputValue(),prefix+incoming+suffix);
+  assert.ok(await send.isDisabled());
+  assert.match(await convert.textContent(),/粘贴.*TXT/);
+  await checkTouchTargets(convert);
+  await convert.tap();
+  assert.equal(await field.inputValue(),prefix+suffix);
+  const undo=page.locator("#chatPicks").getByRole("button",{name:/还原/});
+  await checkTouchTargets(undo);
+  await shot(page,"paste-file");
+  await undo.tap();
+  assert.equal(await field.inputValue(),prefix+incoming+suffix);
+  assert.equal(await page.locator("#chatPicks .picked").count(),0);
+  await paste();
+  await convert.tap();
+  await page.evaluate(id=>location.hash=id,two);
+  await page.locator("#chatPicks .picked").waitFor({state:"detached"});
+  assert.equal(await field.inputValue(),"");
+  await page.evaluate(id=>location.hash=id,one);
+  await undo.waitFor();
+  assert.equal(await field.inputValue(),prefix+suffix);
+  await field.fill("后来补充的要求");
+  await undo.tap();
+  assert.equal(await field.inputValue(),"后来补充的要求\n"+incoming);
+  await paste();
+  await convert.tap();
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  assert.ok(!JSON.stringify(await page.evaluate(()=>localStorage)).includes("观景台"));
+  await send.tap();
+  await page.locator("#sendState").filter({hasText:"未上传"}).waitFor();
+  assert.equal(sent.length,0);
+  assert.equal(await field.inputValue(),prefix+suffix);
+  assert.ok(await undo.isEnabled());
+  await send.tap();
+  await page.locator("#sendState").filter({hasText:"已交给原会话"}).waitFor();
+  assert.equal(uploaded.length,2);
+  assert.ok(uploaded.every(([name,text])=>name.endsWith(".txt")&&text===incoming));
+  assert.deepEqual(sent.map(p=>[p.text,p.attachments]),[[prefix+suffix,["a".repeat(32)]]]);
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await page.locator("#chatPicks .picked").count(),0);
+});
+
+test("oversized first message converts only on request, keeps the project and never loses text when files are full",async t=>{
+  const root="2".repeat(64), text="经过湖畔的观景台，向西再走一百米。\n".repeat(900), sent=[], uploaded=[];
+  const {page,calls}=await mobile(t,{last:one,width:320,height:640,colorScheme:"dark",api(path,req){
+    if(path.endsWith("/attachments")){
+      uploaded.push(req.postDataBuffer().toString("utf8"));return {json:{id:"c".repeat(32)}};
+    }
+    if(path.endsWith("/new")&&req.method()==="POST"){
+      sent.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};
+    }
+    if(path.endsWith("/new"))return {json:{projects:[{name:"旅行计划",project:"trail",projectKey:root}]}};
+  }});
+  const field=page.locator("#createText"), btn=page.locator("#firstToFile"), submit=page.locator("#createSubmit");
+  await page.locator("#navNew").tap();
+  await page.locator("#createProject").selectOption(root);
+  await field.fill("字".repeat(15999)+"🌏");
+  assert.ok(await btn.isHidden());
+  assert.ok(await submit.isEnabled());
+  const tooLarge=await field.evaluate(el=>{
+    const original="文".repeat(Math.ceil((10*1024*1024+1)/3));
+    el.value=original;
+    el.dispatchEvent(new Event("input"));
+    document.querySelector("#firstToFile").click();
+    const result={same:el.value===original,notice:document.querySelector("#createStatus").textContent};
+    el.value="";
+    el.dispatchEvent(new Event("input"));
+    return result;
+  });
+  assert.ok(tooLarge.same);
+  assert.match(tooLarge.notice,/10 MB/);
+  await field.fill(text);
+  await page.locator("#firstFiles").setInputFiles(Array.from({length:4},(_,i)=>({
+    name:"材料"+i+".txt",mimeType:"text/plain",buffer:Buffer.from("file")
+  })));
+  await btn.tap();
+  assert.match(await page.locator("#createStatus").textContent(),/最多.*4/);
+  assert.equal(await field.inputValue(),text);
+  assert.ok(await submit.isDisabled());
+  for(let i=0;i<4;i++)await page.locator("#firstPicks .remove-file").first().tap();
+  await shot(page,"first-long");
+  assert.match(await btn.textContent(),/正文.*TXT/);
+  await btn.tap();
+  assert.equal(await field.inputValue(),"");
+  await page.locator("#createClose").tap();
+  await page.locator("#navNew").tap();
+  await page.locator("#createProject:enabled").waitFor();
+  assert.equal(await page.locator("#createProject").inputValue(),root);
+  await page.locator("#firstPicks").getByRole("button",{name:/还原/}).tap();
+  assert.equal(await field.inputValue(),text);
+  await btn.tap();
+  await field.fill("整理这份材料");
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await shot(page,"first-file");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  await submit.tap();
+  await page.waitForURL("**/#"+two);
+  assert.ok(uploaded.length===1 && uploaded[0]===text);
+  assert.deepEqual(sent.map(p=>[p.text,p.projectKey,p.attachments]),[["整理这份材料",root,["c".repeat(32)]]]);
 });

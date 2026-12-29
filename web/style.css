@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui34") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.26.2-ui35") format("woff");
   font-display: swap;
 }
 :root {
@@ -1626,6 +1626,14 @@ button.add-button svg:not(.katex svg) { width: 24px; height: 24px; stroke-width:
 #compose .send-modes #send:not(.queue-action) { border-radius: 50% }
 #compose .send-modes #send:disabled:not(.queue-action) { background: color-mix(in srgb,var(--muted) 11%,transparent) }
 .send-info { font-size: .84rem; color: var(--muted); padding: .15rem .35rem .35rem; overflow-wrap: anywhere }
+.send-info:has(.text-file:not([hidden])),.first-info:has(.text-file:not([hidden])) {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 6px;
+}
+.first-info:has(.text-file:not([hidden])) { margin: 6px 0 }
+.send-info:has(.text-file:not([hidden])) #sendState:not(:empty) { flex-basis: 100% }
+.send-info:has(.text-file:not([hidden])) #sendState:empty { display: none }
+button.text-file { color: var(--accent); background: var(--tint); padding: 0 12px; gap: 6px; font-size: .84rem }
+.text-file svg { width: 17px; height: 17px }
 #count { flex-shrink: 0; font-variant-numeric: tabular-nums }
 #compose:has(#text[aria-invalid=true]) #count { color: var(--bad); font-weight: 600 }
 .input-row:has(#text[aria-invalid=true]) { border-color: var(--bad) }
@@ -1770,6 +1778,7 @@ body.short #skillResults { max-height: max(80px,calc(var(--view-height,100dvh) -
 .picked-info { min-width: 0 }
 .picked-info span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .picked-info small { display: block; font-size: .74rem; color: var(--muted); margin-top: .1rem; font-weight: 400 }
+.picked-label.restore-text small { color: var(--accent); font-weight: 550 }
 .remove-file { flex: none; width: 44px; height: 44px; background: transparent; border: 0; color: var(--muted); padding: 0 }
 .remove-file svg { width: 18px }
 #send { width: 44px; height: 44px; border-radius: 15px; flex-shrink: 0 }
