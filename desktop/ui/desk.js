@@ -803,10 +803,10 @@ function clearUpdate(message = "") {
   updateIssue = message;
 }
 function updateScope(s) {
-  return JSON.stringify([s.update?.version, s.shared, s.bridge, s.activeEntries, !!s.startup?.armed]);
+  return JSON.stringify([s.update?.version, !!s.update?.incremental, s.shared, s.bridge, s.activeEntries, !!s.startup?.armed]);
 }
 function renderUpdate(u) {
-  if (updateConfirm && (u?.state !== "ready" || u.blocker || updateConfirm.scope !== updateScope(state)))
+  if (updateConfirm && (u?.state !== "ready" || u.blocker || u.deferred || updateConfirm.scope !== updateScope(state)))
     clearUpdate("运行状态已变化，请重新检查。");
   el("updateCard").hidden = !u;
   if (!u) return;
@@ -814,6 +814,7 @@ function renderUpdate(u) {
   const ready = u.state === "ready";
   const checking = u.state === "checking";
   const shared = ready && state.shared;
+  const patch = !!u.incremental;
   const locked = !!busy || unavailable || u.state === "installing" || checking || downloading;
   const percent = Math.floor(100 * u.received / (u.total || 1));
   const version = "v" + u.version;
@@ -821,27 +822,43 @@ function renderUpdate(u) {
     idle: u.checked ? "上次检查于 " + formatDate(u.checked) : "从 GitHub 获取正式版，安装前会校验签名和文件。",
     checking: "正在检查更新…",
     current: "已是最新版本 · " + formatRelative(u.checked) + "检查",
-    available: "发现 " + version + " · " + (u.total / 1048576).toFixed(1) + " MB",
+    available: "发现 " + version + (patch ? " · 增量包 " : " · 完整包 ") + (u.total / 1048576).toFixed(1) + " MB",
     downloading: "正在下载 " + version + " · " + percent + "%",
-    ready: busy === "update_prepare" ? "正在检查共享后台的任务和排队消息…" :
+    ready: u.deferred ? version + " 已准备好，下次启动漫游终端时自动更新。" :
+      patch ? (busy === "update_prepare" || busy === "update_install" ? "正在核对增量包和本机文件…" :
+      version + " 增量包已校验。现在更新只重启漫游终端，Codex 继续运行。") :
+      busy === "update_prepare" ? "正在检查共享后台的任务和排队消息…" :
       busy === "update_install" && shared ? "正在复查任务并等待 Codex 正常退出…" :
       updateConfirm ? "刚才检查时后台空闲，请在 60 秒内确认。" :
-      shared ? version + " 已校验。安装前会检查任务，更新后自动恢复共享启动。" :
+      shared ? version + " 需要完整安装。现在安装会退出 Codex，更新后自动恢复共享启动。" :
       version + " 已校验，退出应用后将打开安装向导。",
-    installing: "正在打开安装向导…",
+    installing: patch ? "正在安装增量包，漫游终端将自动重启…" : "正在打开安装向导…",
   };
-  write("openUpdate", u.version ? (ready ? "待安装 " : "有新版 ") + version : "v" + u.current);
+  write("openUpdate", u.version ? (u.deferred ? "已安排 " : ready ? "待安装 " : "有新版 ") + version : "v" + u.current);
   el("openUpdate").toggleAttribute("data-new", !!u.version);
   write("updateVersion", "当前 v" + u.current);
   write("updateStatus", messages[u.state] || "");
   write("updateNotes", u.notes);
   el("updateNotes").hidden = !u.notes;
   write("updateBlocker", u.blocker);
-  el("updateBlocker").hidden = !ready || !u.blocker;
+  el("updateBlocker").hidden = !ready || !u.blocker || u.deferred;
+  el("updateLater").hidden = !ready || !u.canDefer || !!updateConfirm;
+  write("updateLaterHint", u.deferred ? (patch ? "手机连接和 Codex 任务不受影响。" :
+    "如果共享后台仍在运行，会继续等待，不会退出 Codex。") :
+    "想让两个程序都继续运行，可以下次启动再更新。");
+  write("updateDefer", u.deferred ? "取消安排" : "下次启动时更新");
+  el("updateDefer").disabled = locked;
+  el("updateDefer").classList.toggle("primary", !u.deferred);
   write("updateError", updateIssue || u.error);
+  el("updateFull").hidden = !patch || !!u.deferred || !!updateConfirm ||
+    (!u.error && !updateIssue && !el("updateOptions").open);
+  el("updateFull").disabled = locked;
   el("updatePrompt").hidden = !updateConfirm;
   el("updateConfirm").disabled = el("updateCancel").disabled = locked;
-  write("updateQuestion", "退出 Codex 并安装 " + version + "？");
+  write("updateQuestion", patch ? "重启漫游终端并安装 " + version + "？" : "退出 Codex 并安装 " + version + "？");
+  write("updateImpact", patch ? "Codex 保持运行，正在进行的任务和排队消息都会保留。" :
+    "请先保存草稿。确认后会再次检查任务，空闲时关闭 Codex 和 ChatGPT 窗口。安装完成后会自动打开漫游终端并共享启动 Codex。");
+  write("updateConfirm", patch ? "确认更新" : "确认退出并安装");
   el("updateConnections").hidden = !state.activeEntries?.length && state.bridge === "off";
   write("updateConnections", state.startup?.armed ?
     "更新会断开连接。重启后将按原设置尝试恢复 IPv6 直连，其他入口需手动开启。" :
@@ -849,11 +866,13 @@ function renderUpdate(u) {
   el("updateProgress").hidden = !downloading;
   el("updateProgress").max = u.total || 1;
   el("updateProgress").value = u.received;
-  el("updateCheck").disabled = locked || !!updateConfirm;
+  el("updateCheck").disabled = locked || !!updateConfirm || !!u.deferred;
   write("updateCheck", checking ? "检查中…" : "检查更新");
-  el("updateNext").hidden = !!updateConfirm || (!ready && u.state !== "available");
+  el("updateNext").hidden = !!u.deferred || !!updateConfirm || (!ready && u.state !== "available");
   el("updateNext").disabled = locked || (ready && !!u.blocker);
-  write("updateNext", shared ? "检查并安装" : ready ? "退出并安装" : "下载更新");
+  el("updateNext").classList.toggle("primary", !ready || !u.canDefer);
+  write("updateNext", patch ? (ready ? "现在更新" : "下载增量包") :
+    shared ? "检查并安装" : ready ? "退出并安装" : "下载更新");
   const key = JSON.stringify([u.mode, u.proxy, u.auto]);
   if (savedUpdateKey !== key) {
     savedUpdateKey = key;
@@ -1087,12 +1106,12 @@ async function act(action, fields = {}) {
     if (
       ["startup_configure", "start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
        "direct_revoke", "direct_renew", "direct_pair", "direct_approval", "direct_cancel",
-       "update_prepare", "update_install"].includes(action)
+       "update_prepare", "update_install", "update_defer", "update_full"].includes(action)
     ) {
       try { render(await request("status")); }
       catch (statusErr) { statusFailed(statusErr); return false; }
     }
-    if (action === "update_prepare" || action === "update_install") updateIssue = msg;
+    if (["update_prepare", "update_install", "update_defer", "update_full"].includes(action)) updateIssue = msg;
     else if (action === "startup_configure") startupError = msg;
     else if (action === "update_configure") {
       el("updateOptions").open = true;
@@ -1276,6 +1295,14 @@ el("updateForm").onsubmit = async event => {
 };
 el("updateCheck").onclick = async () => {
   if (await saveUpdate()) await act("update_check");
+};
+el("updateDefer").onclick = async () => {
+  const u = state.update;
+  if (u.state === "ready" && u.canDefer) await act("update_defer", {version:u.version,enabled:!u.deferred});
+};
+el("updateOptions").addEventListener("toggle", () => { if (state) renderUpdate(state.update); });
+el("updateFull").onclick = async () => {
+  if (state.update.incremental) await act("update_full", {version:state.update.version});
 };
 el("updateNext").onclick = async () => {
   const u = state.update;

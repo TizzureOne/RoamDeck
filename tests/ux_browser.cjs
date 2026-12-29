@@ -2693,15 +2693,20 @@ async function desktop(t,overrides={},width=740,height=680) {
       if (action==="update_check") Object.assign(state.update,{state:"available",version:"1.2.3",
         total:2048,notes:"更新说明 <img src=x>，仅作为文字显示。"});
       if (action==="update_download") Object.assign(state.update,{state:"downloading",received:1024});
+      if (action==="update_defer") {
+        if (fields.version!==state.update.version || !state.update.canDefer) throw Error("未确认版本");
+        state.update.deferred=fields.enabled;
+      }
+      if (action==="update_full") Object.assign(state.update,{state:"available",incremental:false,error:""});
       if (action==="update_prepare") {
-        if (state.taskBusy) throw Error("Codex 还有进行中的任务。请等任务完成再安装。");
+        if (!state.update.incremental && state.taskBusy) throw Error("Codex 还有进行中的任务。请等任务完成再安装。");
         if (!state.shared || fields.version!==state.update.version) throw Error("共享状态已变化");
         return {...structuredClone(state),updateConfirm:"update-only"};
       }
       if (action==="update_install") {
         if (fields.version!==state.update.version || state.update.blocker) throw Error("未确认版本");
         if (state.shared && fields.confirm!=="update-only") throw Error("未确认共享退出");
-        if (state.taskBusy) throw Error("共享后台还有排队消息。请等队列处理完再安装。");
+        if (!state.update.incremental && state.taskBusy) throw Error("共享后台还有排队消息。请等队列处理完再安装。");
         state.update.state="installing";
       }
       if (action==="shared_start" && fields.prepare==="independent") return {...state,switchConfirm:"single-use"};
@@ -2937,6 +2942,58 @@ test("desktop update check on launch is opt-in, never an automatic install",asyn
   await changeDesktop(page,{});
   assert.deepEqual(await actions(page),["update_check"]);
   assert.match(await page.locator("#openUpdate").innerText(),/有新版/);
+});
+
+test("incremental update keeps shared turns running and offers a reversible next-launch choice",async t=>{
+  const update={...idleUpdate,version:"1.2.3",state:"ready",incremental:true,canDefer:true,notes:"改进应用内更新。"};
+  const page=await desktop(t,{update,shared:true,taskBusy:true,bridge:"write",activeEntries:["direct"],direct:activeDirect,
+    startup:{...startupDefaults,armed:true,restoreDirect:true}},510,555);
+  await page.locator("#openUpdate").click();
+  const next=page.locator("#updateNext"), later=page.locator("#updateDefer"), prompt=page.locator("#updatePrompt");
+  assert.equal(await next.innerText(),"现在更新");
+  assert.ok(await later.evaluate(el=>el.classList.contains("primary")));
+  assert.match(await page.locator("#updateStatus").innerText(),/Codex 继续运行/);
+  await shot(page,"incremental-ready");
+  await later.click();
+  await later.filter({hasText:"取消安排"}).waitFor();
+  assert.ok(await next.isHidden());
+  assert.ok(await page.locator("#updateCheck").isDisabled());
+  assert.match(await page.locator("#updateStatus").innerText(),/下次启动/);
+  await shot(page,"incremental-deferred");
+  await later.click();
+  await next.click();
+  await prompt.waitFor();
+  assert.ok(await later.isHidden());
+  assert.doesNotMatch(await prompt.innerText(),/退出|关闭/);
+  assert.match(await prompt.innerText(),/排队消息/);
+  assert.match(await prompt.innerText(),/恢复 IPv6 直连/);
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth &&
+    document.getElementById("updateConfirm").getBoundingClientRect().bottom<=innerHeight+1));
+  await shot(page,"incremental-confirm");
+  await page.locator("#updateConfirm").click();
+  await page.locator("#updateStatus").filter({hasText:"自动重启"}).waitFor();
+  assert.deepEqual(await actions(page),["update_defer","update_defer","update_prepare","update_install"]);
+});
+
+test("full update can wait instead of closing a busy shared desktop",async t=>{
+  const update={...idleUpdate,state:"ready",version:"1.2.3",canDefer:true,blocker:"请先等漫游终端托管的任务完成。"};
+  const page=await desktop(t,{update,shared:true,taskBusy:true},510,555);
+  await page.locator("#openUpdate").click();
+  assert.ok(await page.locator("#updateNext").isDisabled());
+  await page.locator("#updateDefer").click();
+  await page.locator("#updateLaterHint").filter({hasText:"不会退出 Codex"}).waitFor();
+  assert.deepEqual(await actions(page),["update_defer"]);
+});
+
+test("incremental download failure exposes a separate, non-installing full download",async t=>{
+  const update={...idleUpdate,state:"available",version:"1.2.3",incremental:true,canDefer:true,error:"增量包不可用"};
+  const page=await desktop(t,{update,shared:true,taskBusy:true},510,555);
+  await page.locator("#openUpdate").click();
+  await page.locator("#updateFull").click();
+  await page.locator("#updateStatus").filter({hasText:"完整包"}).waitFor();
+  assert.ok(await page.locator("#updateFull").isHidden());
+  assert.equal(await page.locator("#updateNext").innerText(),"下载更新");
+  assert.deepEqual(await actions(page),["update_full"]);
 });
 
 test("shared update checks first, explains the interruption and resumes only after explicit confirmation",async t=>{

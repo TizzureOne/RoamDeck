@@ -157,15 +157,18 @@ class DesktopSwitch:
         keys = {'version'} if prepare else {'version','confirm'}
         if set(fields) != keys or (not prepare and (not saved or saved[0] <= time.monotonic()
                                                    or fields['confirm'] != saved[1])):
-            raise NotSent('请重新确认退出共享启动的 Codex 并安装。')
+            raise NotSent('请重新确认共享模式下的更新。')
         version = {'version':fields['version']}
         updater = self.host.updater
         digest = updater.action('update_prepare', version)
         target = self._shared_target()
-        scope = (digest, target, snapshot['bridge'], snapshot['activeEntries'])
+        incremental = updater.incremental
+        scope = (digest, incremental, target, snapshot['bridge'], snapshot['activeEntries'],
+                 snapshot['startup'].get('armed'))
         paths, identity = target
         if prepare:
-            check_shared_tasks(paths[1])
+            if not incremental:
+                check_shared_tasks(paths[1])
             if self._shared_target() != target:
                 raise NotSent('Codex 已重新打开，请重新检查。')
             token = secrets.token_hex(16)
@@ -174,6 +177,13 @@ class DesktopSwitch:
         if scope != saved[2]:
             raise NotSent('更新包、Codex 或连接已变化，请重新检查。')
         with self._updating():
+            if incremental:
+                # Neither the server nor its launchers will be replaced. A live
+                # shared turn (or queue) is safe; a bridge-owned one is not.
+                if self._shared_target() != target or saved[0] <= time.monotonic():
+                    raise NotSent('窗口已变化或确认已过期，请重新检查。')
+                updater.action('update_install', version)
+                return
             check_shared_tasks(paths[1])
             # A slow task check should not allow a replaced package to close Desktop.
             if updater.action('update_prepare', version) != digest:

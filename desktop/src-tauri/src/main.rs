@@ -75,7 +75,7 @@ async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, ac
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
         "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_renew"|"direct_approval"|
         "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry"|
-        "update_check"|"update_download"|"update_configure"|"update_prepare"|"update_install") {
+        "update_check"|"update_download"|"update_configure"|"update_defer"|"update_full"|"update_prepare"|"update_install") {
         return Err("操作不可用".into());
     }
     let host = state.inner().clone();
@@ -132,8 +132,13 @@ fn autostart() -> bool {
 // can initiate recovery. A respawned backend receives ticks but no new begin.
 fn resume_at_launch(app: &tauri::App, action: &'static str) {
     let host = app.state::<Host>().inner().clone();
-    if !matches!(request(&host, action, json!({})), Ok(Value::Bool(true))) {
-        return;
+    match request(&host, action, json!({})) {
+        Ok(Value::String(state)) if state == "installing" => {
+            app.handle().exit(0);
+            return;
+        }
+        Ok(Value::Bool(true)) => {}
+        _ => return,
     }
     let handle = app.handle().clone();
     tauri::async_runtime::spawn_blocking(move || {

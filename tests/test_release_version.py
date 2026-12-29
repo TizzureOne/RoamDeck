@@ -70,3 +70,27 @@ class ReleaseVersionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, '签名清单'):
             self.run_cli('--notes', 'fix', '--base-manifest', str(self.feed))
         self.key_reader.assert_not_called()
+
+    def test_both_installers_signed_from_one_verified_payload(self):
+        v = '0.27.1'
+        self.build.write_text(json.dumps({'version':v}))
+        setup = self.root/'release'/self.app.filename(v)
+        delta = setup.with_name(self.app.filename(v,incremental=True))
+        setup.parent.mkdir()
+        setup.write_bytes(b'complete')
+        delta.write_bytes(b'patch')
+        payload = self.root/'.build/setup-build/payload'/f'RoamDeck-v{v}-win-x64'
+        rows = []
+        for name in ('RoamDeck.exe','runtime/python.exe','runtime/pythonw.exe','bridge/shared_desktop.py',
+                     'bridge/server_host.py','bridge/updates.py'):
+            path = payload/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(name.encode())
+            rows.append(f'{self.app.digest(path)}  {name}\n')
+        (payload/'SHA256SUMS.txt').write_text(''.join(rows))
+        with patch.object(self.app, 'VERSION', v):
+            self.run_cli('--notes','incremental','--base-manifest',str(self.feed))
+        published = self.app.verify((setup.parent/f'v{v}/roamdeck-update.json').read_bytes())
+        self.assertEqual(published['sha256'], self.app.digest(setup))
+        self.assertEqual(published['patch'],{'size':5,'sha256':self.app.digest(delta),
+            'base':self.app.patch_base(self.app.patch_plan(payload))})

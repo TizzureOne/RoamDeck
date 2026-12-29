@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 
-VERSION = '0.27.1'
+VERSION = '0.27.2'
 PUBLIC_KEY = '5c85894cba27654c780d0e3c165e290c4108a20794e44b613b303441fc39726c'
 RELEASES = 'https://github.com/TizzureOne/RoamDeck/releases'
 FEED = RELEASES + '/latest/download/roamdeck-update.json'
@@ -32,8 +33,9 @@ def version_tuple(version):
     return tuple(map(int, version.split('.')))
 
 
-def filename(version):
-    return f'RoamDeck-v{version}-Setup-x64.exe'
+def filename(version, *, incremental=False):
+    kind = 'Patch' if incremental else 'Setup'
+    return f'RoamDeck-v{version}-{kind}-x64.exe'
 
 
 def canonical(value):
@@ -45,6 +47,85 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+# Only files owned by the short-lived app and phone bridge are replaceable.
+# Shared launchers, their imports, the embedded runtime and unknown files stay put.
+PATCH_FILES = frozenset(f'bridge/{name}.py' for name in '''
+    approvals chat desktop_host desktop_switch direct direct_cert direct_network direct_settings
+    lan mobile ngrok_link phone_question preview report_assets reports startup sync_view turn_edits updates
+'''.split())
+
+
+def patch_plan(folder):
+    rows = []
+    names = set()
+    for line in (folder / 'SHA256SUMS.txt').read_text('utf8').splitlines():
+        checksum, name = line.split('  ', 1)
+        if (not re.fullmatch('[0-9a-f]{64}', checksum) or not re.fullmatch(r'[a-zA-Z0-9_./+ -]+', name)
+                or any(part in ('', '.', '..') or part.endswith(('.', ' ')) for part in name.split('/'))
+                or name.casefold() in names):
+            raise ValueError('Invalid installed file list')
+        names.add(name.casefold())
+        replace = name == 'RoamDeck.exe' or name.startswith('bridge/web/') or name in PATCH_FILES
+        rows.append((replace, checksum, name))
+    if not {'roamdeck.exe','runtime/python.exe','runtime/pythonw.exe','bridge/shared_desktop.py',
+            'bridge/server_host.py','bridge/updates.py'} <= names:
+        raise ValueError('Incomplete installed file list')
+    return rows
+
+
+def patch_base(rows):
+    # Include the entire file layout. A patch can neither add nor retire files.
+    return hashlib.sha256(canonical([[name, None if replace else checksum]
+                                     for replace, checksum, name in rows])).hexdigest()
+
+
+def installed_folder():
+    """Portable copies share preferences, but must never claim an installed app's update."""
+    if os.name != 'nt':
+        return None
+    import winreg
+    try:
+        folder = Path(os.environ['LOCALAPPDATA']) / 'Programs/RoamDeck'
+        if (Path(__file__).resolve().parent != folder/'bridge' or folder.resolve() != folder
+                or Path(sys.executable).resolve() != folder/'runtime/python.exe'
+                or not (folder/'unins000.exe').is_file() or not (folder/'unins000.dat').is_file()):
+            return None
+        key = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\RoamDeck.Desktop_is1'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as reg:
+            if (Path(winreg.QueryValueEx(reg,'InstallLocation')[0]) == folder
+                    and winreg.QueryValueEx(reg,'DisplayVersion')[0] == VERSION):
+                return folder
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass
+    return None
+
+
+def compatible(folder, base):
+    try:
+        rows = patch_plan(folder)
+        return patch_base(rows) == base and all((folder/name).resolve() == folder/name and
+            digest(folder/name) == checksum for _, checksum, name in rows)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return False
+
+
+def runtime_in_use():
+    # A reconnecting shared desktop may temporarily clear its session event.
+    # A full update must also see this fresh host as the only interpreter.
+    from _winapi import CloseHandle
+    from windows_runtime import _matching_processes
+    runtime = Path(sys.executable).parent
+    try:
+        seen = set()
+        for image in ('python.exe','pythonw.exe'):
+            for pid, _, handle in _matching_processes(runtime/image):
+                CloseHandle(handle)
+                seen.add(pid)
+        return seen != {os.getpid()}
+    except OSError:
+        return True
+
+
 def verify(raw):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -54,16 +135,40 @@ def verify(raw):
         data = json.loads(raw)
         release = data['release']
         signature = base64.b64decode(data['signature'], validate=True)
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC_KEY)).verify(signature, canonical(release))
-        if (set(release) != {'version','size','sha256','notes'} or
+        public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PUBLIC_KEY))
+        public.verify(signature, canonical(release))
+        if (not isinstance(release, dict) or set(release) != {'version','size','sha256','notes'} or
                 type(release['size']) is not int or not 0 < release['size'] <= 256 * 1024 * 1024 or
                 not re.fullmatch('[a-f0-9]{64}', release['sha256']) or
                 not isinstance(release['notes'], str) or len(release['notes']) > 800):
             raise ValueError
         version_tuple(release['version'])
+        # Older clients verify the original four fields. The separate signature
+        # binds the optional patch to that exact release, including its full EXE.
+        if 'patch' in data or 'patchSignature' in data:
+            patch = data['patch']
+            public.verify(base64.b64decode(data['patchSignature'], validate=True),
+                          canonical({'release':release, 'patch':patch}))
+            if (not isinstance(patch, dict) or set(patch) != {'base','size','sha256'}
+                    or type(patch['size']) is not int or not 0 < patch['size'] < release['size']
+                    or patch['sha256'] == release['sha256']
+                    or not all(re.fullmatch('[a-f0-9]{64}', patch[k]) for k in ('sha256','base'))):
+                raise ValueError
+            return {**release, 'patch':patch}
         return release
     except (KeyError, TypeError, ValueError, RecursionError, InvalidSignature):
         raise UpdateError('更新清单或签名无效。已停止更新，请稍后重试。') from None
+
+
+def choose(release, *, full=False):
+    item = release.copy()
+    patch = item.pop('patch', None)
+    folder = installed_folder() if patch else None
+    if folder:
+        item['canDefer'] = True
+        if not full and version_tuple(item['version']) > version_tuple(VERSION) and compatible(folder,patch['base']):
+            item.update(patch)
+    return item
 
 
 def settings(fields):
@@ -125,7 +230,9 @@ class Updater:
         self.folder = state / 'updates'
         self.preferences = self.folder / 'settings.json'
         self.manifest = self.folder / 'release.json'
-        self.installer = self.folder / 'RoamDeck-Setup-x64.exe'
+        self.pending = self.folder / 'next-launch.json'
+        self.full_for = self.folder / 'prefer-full.txt'
+        self.deferred = False
         self.atomic = atomic
         self.lock = threading.Lock()
         self.config = DEFAULTS.copy()
@@ -148,19 +255,79 @@ class Updater:
                 self.state = 'ready' if self.matches(item) else 'available'
         except (OSError, UpdateError):
             pass
+        if not self.pending.is_file() or not installed_folder():
+            return
+        try:
+            with self.pending.open('rb') as stream:
+                marker = stream.read(512)
+            if self.state == 'ready' and self.release.get('canDefer') and marker == self.marker():
+                self.deferred = True
+            else:
+                self.pending.unlink(missing_ok=True)
+                self.error = '更新包或本机版本已变化，已取消下次启动更新。请重新检查。'
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.error = '无法确认下次启动更新的设置，已跳过安装。'
 
-    def saved_release(self):
+    def marker(self):
+        # It can identify one verified download, never a command, path or exit permission.
+        return canonical({'current':VERSION, 'version':self.release['version'],
+                          'sha256':self.release['sha256'], 'incremental':self.incremental})
+
+    def on_launch(self, *, logon, shared):
+        """Called only on a fresh, local launch, before opening any phone entry."""
+        with self.lock:
+            if not self.deferred or self.state != 'ready':
+                return False
+            if not self.incremental and (shared or runtime_in_use()):
+                self.error = '后台仍在运行。本次照常启动，下次启动时再试。'
+                return False
+            try:
+                with self.pending.open('rb') as stream:
+                    if stream.read(512) != self.marker():
+                        raise UpdateError('更新选择已变化。')
+                self.pending.unlink()  # consume before handoff, even if Setup cannot start
+                self.deferred = False
+                self.verify_installer()
+                self.install(False, launch='logon' if logon else 'normal')
+                return True
+            except (OSError, UpdateError):
+                self.deferred = False
+                self.error = '未能开始下次启动更新，已打开原版本。请重新检查。'
+                return False
+
+    def saved_release(self, *, full=False):
         with self.manifest.open('rb') as stream:
-            return verify(stream.read(MAX_MANIFEST + 1))
+            release = verify(stream.read(MAX_MANIFEST + 1))
+        if not full:
+            try:
+                with self.full_for.open('rb') as stream:
+                    full = stream.read(65) == release['sha256'].encode()
+            except FileNotFoundError:
+                pass
+        return choose(release, full=full)
+
+    @property
+    def incremental(self):
+        return 'base' in (self.release or {})
+
+    @property
+    def installer(self):
+        return self.package(self.release or {})
+
+    def package(self, item):
+        return self.folder / ('RoamDeck-Patch-x64.exe' if 'base' in item else 'RoamDeck-Setup-x64.exe')
 
     def matches(self, item):
-        return (self.installer.is_file() and self.installer.stat().st_size == item['size']
-                and digest(self.installer) == item['sha256'])
+        path = self.package(item)
+        return path.is_file() and path.stat().st_size == item['size'] and digest(path) == item['sha256']
 
     def view(self):
         with self.lock:
             item = self.release or {}
             return {**self.config, 'current':VERSION, 'state':self.state, 'error':self.error,
+                    'incremental':self.incremental, 'canDefer':bool(item.get('canDefer')), 'deferred':self.deferred,
                     'version':item.get('version',''), 'notes':item.get('notes',''),
                     'total':item.get('size',0), 'received':self.received, 'checked':self.checked}
 
@@ -172,6 +339,34 @@ class Updater:
                 config = settings(fields)
                 self.atomic(self.preferences, canonical(config))
                 self.config, self.error = config, ''
+                return
+            if action == 'update_defer':
+                if (self.state != 'ready' or not self.release.get('canDefer') or
+                        fields != {'version':self.release['version'], 'enabled':not self.deferred}
+                        or type(fields['enabled']) is not bool):
+                    raise UpdateError('更新选择已变化，请重新检查。')
+                try:
+                    if self.deferred:
+                        self.pending.unlink(missing_ok=True)
+                    else:
+                        self.verify_installer()
+                        self.atomic(self.pending, self.marker())
+                except OSError:
+                    raise UpdateError('无法保存下次启动更新的设置，请重试。') from None
+                self.deferred, self.error = not self.deferred, ''
+                return
+            if self.deferred:
+                raise UpdateError('请先取消下次启动更新。')
+            if action == 'update_full':
+                if (not self.incremental or self.state not in ('ready','available') or
+                        fields != {'version':self.release['version']}):
+                    raise UpdateError('更新选择已变化，请重新检查。')
+                item = self.saved_release(full=True)
+                if item['version'] != self.release['version'] or not item.get('canDefer'):
+                    raise UpdateError('版本已变化，请重新检查。')
+                self.atomic(self.full_for, item['sha256'].encode())
+                self.release, self.error, self.received = item, '', 0
+                self.state = 'ready' if self.matches(item) else 'available'
                 return
             if action in ('update_prepare', 'update_install') and self.state == 'ready':
                 if blocker:
@@ -196,12 +391,14 @@ class Updater:
             if self.state == 'checking':
                 raw = bytearray()
                 download(FEED, self.config, MAX_MANIFEST, raw.extend)
-                item = verify(raw)
+                item = choose(verify(raw))
                 if self.release and version_tuple(item['version']) < version_tuple(self.release['version']):
                     raise UpdateError('返回的版本比已检查的版本旧，已保留原更新。')
                 newer = version_tuple(item['version']) > version_tuple(VERSION)
                 ready = newer and self.matches(item)
                 self.atomic(self.manifest, raw)
+                if item.get('canDefer'):
+                    self.full_for.unlink(missing_ok=True)
                 with self.lock:
                     self.checked = int(time.time())
                     self.release = item if newer else None
@@ -220,7 +417,7 @@ class Updater:
     def fetch_installer(self):
         item = self.release
         version = item['version']
-        url = f'{RELEASES}/download/v{version}/{filename(version)}'
+        url = f'{RELEASES}/download/v{version}/{filename(version, incremental=self.incremental)}'
         with tempfile.TemporaryDirectory(dir=self.folder) as tmp:
             staged = Path(tmp) / 'setup.part'
             with staged.open('xb') as out:
@@ -241,11 +438,18 @@ class Updater:
                 raise UpdateError()
         except (OSError, UpdateError):
             self.state = 'available'
-            raise UpdateError('安装包或签名已变化，请重新检查并下载。') from None
+            raise UpdateError('安装包、签名或本机文件已变化，请重新检查并下载。') from None
 
-    def install(self, restore_shared):
+    def install(self, restore_shared, *, launch=None):
         args = [str(self.installer), '/ROAMDECKUPDATE=1']
-        if restore_shared:
+        if launch:
+            args.extend(['/ROAMDECKLOGON=1' if launch == 'logon' else '/ROAMDECKREOPEN=1',
+                         '/SILENT', '/NORESTART'])
+        elif self.incremental:
+            if restore_shared:
+                raise UpdateError('增量更新无需退出 Codex，请重新检查。')
+            args.extend(['/SILENT', '/NORESTART'])
+        elif restore_shared:
             # Only the local host can request this after a confirmed graceful exit.
             args.extend(['/ROAMDECKSHARED=1', '/SILENT', '/NORESTART'])
         try:

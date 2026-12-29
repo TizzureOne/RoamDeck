@@ -373,9 +373,13 @@
           </div>
         </div>
         <progress id="updateProgress" aria-label="安装包下载进度" hidden></progress>
+        <div id="updateLater" hidden>
+          <span id="updateLaterHint" class="muted-text"></span>
+          <button id="updateDefer" class="small-btn" type="button">下次启动时更新</button>
+        </div>
           <div id="updatePrompt" class="info-item" role="group" aria-labelledby="updateQuestion" hidden>
             <strong id="updateQuestion">退出 Codex 并安装更新？</strong>
-            <p>请先保存草稿。确认后会再次检查任务，空闲时关闭 Codex 和 ChatGPT 窗口。安装完成后会自动打开漫游终端并共享启动 Codex。</p>
+            <p id="updateImpact"></p>
             <p id="updateConnections" hidden></p>
             <div class="sub-head-actions">
               <button id="updateCancel" class="small-btn" type="button">取消</button>
@@ -384,6 +388,7 @@
           </div>
         <p id="updateBlocker" class="caution-text" hidden></p>
         <p id="updateError" class="error-text" role="alert"></p>
+        <button id="updateFull" class="small-btn" type="button" hidden>改用完整包</button>
           <p id="updateNotes" class="muted-text" hidden></p>
         <details id="updateOptions">
           <summary id="updateSummary">更新设置与代理</summary>
@@ -469,7 +474,7 @@
     <div class="foot-left">
       <button id="openToolsBtn" class="textbtn" type="button">更多工具</button>
       <span class="sep">·</span>
-      <button id="openUpdate" class="ver textbtn" type="button" title="应用更新与代理设置">v0.27.1</button>
+      <button id="openUpdate" class="ver textbtn" type="button" title="应用更新与代理设置">v0.27.2</button>
     </div>
     <span id="feedback" role="status" aria-live="polite"></span>
   </footer>

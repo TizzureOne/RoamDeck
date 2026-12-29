@@ -34,7 +34,12 @@ AppPublisher=RoamDeck
 VersionInfoVersion={#Version}.0
 VersionInfoDescription={#Product} 安装程序
 VersionInfoProductName={#Product}
+#ifdef PatchFiles
+OutputBaseFilename=RoamDeck-v{#Version}-Patch-x64
+ExtraDiskSpaceRequired={#PayloadSize}
+#else
 OutputBaseFilename=RoamDeck-v{#Version}-Setup-x64
+#endif
 SetupIconFile=..\desktop\src-tauri\icons\icon.ico
 SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
@@ -78,47 +83,126 @@ ConfirmUninstall=卸载 %1 及其快捷方式？设置、证书和已授权的�
 UninstalledAll=已卸载 %1。个人设置和设备授权已保留。
 
 [Files]
+#ifdef PatchFiles
+#include PatchFiles
+#else
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{#MenuLinks}\{#Product}"; Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"
 Name: "{#DesktopLinks}\{#Product}"; Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"
+#endif
 
 [Run]
 Filename: "{app}\RoamDeck.exe"; WorkingDir: "{app}"; Description: "打开漫游终端"; Flags: postinstall nowait skipifsilent; Check: not SharedUpdate
 
 [Code]
+var
+  OriginalAppHash: String;
+  InstallationStarted, InstallationComplete: Boolean;
+
+#ifdef PatchFiles
+#include "incremental.iss"
+#endif
+
 function SharedUpdate: Boolean;
 begin
   Result := (ExpandConstant('{param:ROAMDECKUPDATE|0}') = '1') and
             (ExpandConstant('{param:ROAMDECKSHARED|0}') = '1');
 end;
 
-{ Only the completed update may request a one-time restore. No persistent
-  preference or pending file can cause a later unrelated launch to replay it. }
-procedure CurStepChanged(CurStep: TSetupStep);
-var Args: String;
-    Code: Integer;
+procedure OpenApp(Args: String; Recovery: Boolean);
+var Code, I: Integer;
+    Dir: String;
 begin
-  if (CurStep <> ssDone) or not SharedUpdate then Exit;
-  Args := '--restore-shared-once';
+  Dir := ExpandConstant('{#Destination}');
+  for I := 1 to 15 do begin
+    if not CheckForMutexes('{#RunningMutex}') then Break;
+    Sleep(100);
+  end;
+  if CheckForMutexes('{#RunningMutex}') then Exit;
 #ifdef TestRoot
   { Never invoke the real shared desktop from an isolated installer test. }
+  if Args = '' then Args := 'normal';
+  if Recovery then Args := 'recovered ' + Args;
   SaveStringToFile('{#TestRoot}\restore-test.txt', Args + #13#10, True);
 #else
-  if not Exec(ExpandConstant('{app}\RoamDeck.exe'), Args, ExpandConstant('{app}'),
+  if not Exec(Dir + '\RoamDeck.exe', Args, Dir,
               SW_SHOWNORMAL, ewNoWait, Code) then
-    SuppressibleMsgBox('更新已完成。请打开漫游终端，点「共享启动 Codex」。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('请从桌面重新打开漫游终端。', mbError, MB_OK, IDOK);
 #endif
+end;
+
+function ResumeArgs: String;
+begin
+  Result := '';
+  if ExpandConstant('{param:ROAMDECKLOGON|0}') = '1' then Result := '--autostart';
+end;
+
+function ResumeUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:ROAMDECKUPDATE|0}') = '1';
+#ifndef PatchFiles
+  Result := Result and ((ExpandConstant('{param:ROAMDECKREOPEN|0}') = '1') or (ResumeArgs <> ''));
+#endif
+end;
+
+{ Only an explicit, successful full update may request a one-time shared launch. }
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then begin
+    InstallationStarted := True;
+#ifdef PatchFiles
+    ApplyPatch;
+#endif
+  end;
+  if CurStep = ssPostInstall then begin
+    InstallationComplete := True;
+#ifdef PatchFiles
+    PatchComplete := True;
+    UnlockApp;
+#endif
+  end;
+  if CurStep <> ssDone then Exit;
+  if SharedUpdate then OpenApp('--restore-shared-once', False)
+  else if ResumeUpdate then OpenApp(ResumeArgs, False);
+end;
+
+procedure DeinitializeSetup;
+var OK: Boolean;
+    App: String;
+begin
+  if InstallationComplete then Exit;
+  OK := not InstallationStarted;
+#ifdef PatchFiles
+  OK := RollBackPatch;
+  UnlockApp;
+  if not OK then
+    SuppressibleMsgBox('未能恢复全部文件。请用完整安装包修复漫游终端。', mbError, MB_OK, IDOK);
+#endif
+  if OK and (OriginalAppHash <> '') then begin
+    App := ExpandConstant('{#Destination}\RoamDeck.exe');
+    if FileExists(App) and (GetSHA256OfFile(App) = OriginalAppHash) then
+      OpenApp(ResumeArgs, True);
+  end;
 end;
 
 { During in-app handoff the verified installer may start before Tauri exits.
   Keep both AppMutex and the independent running-process check in force. }
 function InitializeSetup: Boolean;
 var I: Integer;
+    App: String;
 begin
+#ifdef PatchFiles
+  if ExpandConstant('{param:ROAMDECKSHARED|0}') <> '0' then begin
+    Result := False;
+    Exit;
+  end;
+#endif
   Result := True;
   if ExpandConstant('{param:ROAMDECKUPDATE|0}') <> '1' then Exit;
+  App := ExpandConstant('{#Destination}\RoamDeck.exe');
+  if (ResumeUpdate or SharedUpdate) and FileExists(App) then OriginalAppHash := GetSHA256OfFile(App);
   for I := 1 to 100 do begin
     if not CheckForMutexes('{#RunningMutex}') then Exit;
     Sleep(100);
@@ -128,10 +212,16 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
   MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
+#ifdef PatchFiles
+  Result := '{#Product}  ·  v{#Version} 增量更新' + NewLine + ExpandConstant('{app}') +
+    NewLine + NewLine + '请先退出漫游终端。Codex 和共享任务可以继续运行。' + NewLine +
+    '只替换有变化的程序文件，保留本机设置、证书和已信任的浏览器。';
+#else
   Result := '{#Product}  ·  v{#Version}' + NewLine + ExpandConstant('{app}') +
     NewLine + NewLine + '在桌面和开始菜单创建快捷方式。' + NewLine +
     '沿用本机设置、证书和已信任的浏览器。' + NewLine +
     '安装时不会开启外网直连，也不会修改防火墙。';
+#endif
 end;
 
 function HasWebView(Root: Integer): Boolean;
@@ -142,7 +232,7 @@ begin
 end;
 
 { The shared Codex launcher can outlive the window. Never terminate it. }
-function BusyMessage(Dir: String): String;
+function BusyMessage(Dir: String; AllowShared: Boolean): String;
 var Locator, Service, Processes, Image: Variant;
     I: Integer;
     Path: String;
@@ -152,13 +242,20 @@ begin
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('.', 'root\CIMV2');
-    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE ' +
+    Processes := Service.ExecQuery('SELECT ExecutablePath, CommandLine FROM Win32_Process WHERE ' +
       'Name=''python.exe'' OR Name=''pythonw.exe'' OR Name=''RoamDeck.exe''');
     for I := 0 to Processes.Count - 1 do begin
       Image := Processes.ItemIndex(I).ExecutablePath;
       if not VarIsNull(Image) then begin
         Path := Image;
         if Pos(Lowercase(AddBackslash(Dir)), Lowercase(Path)) = 1 then begin
+#ifdef PatchFiles
+          if AllowShared then begin
+            if IsSharedHelper(Dir, Path, Processes.ItemIndex(I).CommandLine) then Continue;
+            Result := '漫游终端或其他程序还在使用安装目录。请退出漫游终端后重试。Codex 可继续运行。';
+            Exit;
+          end;
+#endif
           Result := '漫游终端或其共享后台仍在运行。请等任务结束，退出共享启动的 Codex 和漫游终端后重试。';
           Exit;
         end;
@@ -184,13 +281,21 @@ begin
       'https://developer.microsoft.com/microsoft-edge/webview2/';
     Exit;
   end;
-  Result := BusyMessage(Dir);
+#ifdef PatchFiles
+  Result := BusyMessage(Dir, True);
+#else
+  Result := BusyMessage(Dir, False);
+#endif
   { The helper can outlive the window mutex. Each WMI scan can take seconds
     on a busy machine, so give the helper time to exit between two retries. }
-  if SharedUpdate and (Result <> '') then begin
+  if (ExpandConstant('{param:ROAMDECKUPDATE|0}') = '1') and (Result <> '') then begin
     for I := 1 to 2 do begin
       Sleep(1500 * I);
-      Result := BusyMessage(Dir);
+#ifdef PatchFiles
+      Result := BusyMessage(Dir, True);
+#else
+      Result := BusyMessage(Dir, False);
+#endif
       if Result = '' then Break;
     end;
   end;
@@ -201,12 +306,20 @@ begin
        (ComparePackedVersion(Installed, Target) > 0) then
       Result := '无法确认现有版本或已安装更新版本。已保留原程序。';
   end;
+#ifdef PatchFiles
+  if Result = '' then begin
+    if not FileExists(Dir + '\RoamDeck.exe') or (ComparePackedVersion(Installed, Target) >= 0) then
+      Result := '增量包只能升级已有的较早安装版。'
+    else
+      Result := PreparePatch(Dir);
+  end;
+#endif
 end;
 
 function InitializeUninstall: Boolean;
 var Problem: String;
 begin
-  Problem := BusyMessage(ExpandConstant('{app}'));
+  Problem := BusyMessage(ExpandConstant('{app}'), False);
   Result := Problem = '';
   if not Result then SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
 end;

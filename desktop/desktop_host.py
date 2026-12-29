@@ -576,6 +576,13 @@ class Host:
         if self.updater.state == 'installing' and action != 'status':
             raise ActionError('安装程序已启动。')
         if action in ('startup_begin','startup_logon','startup_update','startup_tick') and not fields:
+            if (action in ('startup_begin','startup_logon') and not self.resume_started
+                    and self.updater.deferred and not self.gateway and not self.share_deadline
+                    and not self.desktop_switch.view().get('running')):
+                mode = self.desktop_mode()
+                if self.updater.on_launch(logon=action == 'startup_logon',
+                                          shared=mode in ('shared','starting') or desktop_shared()):
+                    return 'installing'
             return self.resume(action != 'startup_tick', logon=action == 'startup_logon',
                                after_update=action == 'startup_update')
         if action == 'startup_configure':
@@ -585,7 +592,8 @@ class Host:
                 raise ActionError(str(exc)) from None
             except OSError:
                 raise ActionError('未能保存启动偏好，请检查当前账户权限和磁盘空间。') from None
-        elif action in ('update_check','update_download','update_configure','update_prepare','update_install'):
+        elif action in ('update_check','update_download','update_configure','update_defer','update_full',
+                        'update_prepare','update_install'):
             try:
                 if action in ('update_prepare','update_install'):
                     snapshot = self.status()

@@ -10,6 +10,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'deploy'))
 sys.path.insert(0, str(ROOT / 'desktop'))
 from windows_runtime import protect
 import updates
@@ -38,6 +39,17 @@ def publishing_key(path, create):
         with path.open('xb') as out:
             out.write(sealed)
     return Ed25519PrivateKey.from_private_bytes(protect(path.read_bytes(), decrypt=True))
+
+
+def signed_manifest(key, release, patch=None):
+    def sign(value):
+        return base64.b64encode(key.sign(updates.canonical(value))).decode('ascii')
+    document = {'release':release, 'signature':sign(release)}
+    if patch is not None:
+        document.update(patch=patch, patchSignature=sign({'release':release, 'patch':patch}))
+    raw = updates.canonical(document) + b'\n'
+    updates.verify(raw)
+    return raw
 
 
 def main():
@@ -70,13 +82,19 @@ def main():
     installer = ROOT / 'release' / updates.filename(version)
     payload = {'version':version, 'size':installer.stat().st_size, 'sha256':updates.digest(installer),
                'notes':args.notes}
-    signature = base64.b64encode(key.sign(updates.canonical(payload))).decode('ascii')
-    document = updates.canonical({'release':payload, 'signature':signature})
-    assert updates.verify(document) == payload
+    patch_file = installer.parent / updates.filename(version, incremental=True)
+    patch = None
+    if patch_file.is_file():
+        from build_installer import check_payload
+        folder = ROOT/'.build/setup-build/payload'/f'RoamDeck-v{version}-win-x64'
+        check_payload(folder)
+        patch = {'size':patch_file.stat().st_size, 'sha256':updates.digest(patch_file),
+                 'base':updates.patch_base(updates.patch_plan(folder))}
+    document = signed_manifest(key, payload, patch)
     target = installer.parent / ('v' + version) / 'roamdeck-update.json'
     target.parent.mkdir(exist_ok=True)
     with target.open('xb') as out:
-        out.write(document + b'\n')
+        out.write(document)
     print(target.name, hashlib.sha256(target.read_bytes()).hexdigest())
 
 
