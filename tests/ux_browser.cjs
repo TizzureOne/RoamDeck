@@ -6391,8 +6391,9 @@ test("oversized paste can become a local TXT without moving the request, and res
   await undo.tap();
   assert.equal(await field.inputValue(),prefix+incoming+suffix);
   assert.equal(await page.locator("#chatPicks .picked").count(),0);
-  await paste();
+  assert.match(await convert.textContent(),/粘贴.*TXT/);
   await convert.tap();
+  assert.equal(await field.inputValue(),prefix+suffix);
   await page.evaluate(id=>location.hash=id,two);
   await page.locator("#chatPicks .picked").waitFor({state:"detached"});
   assert.equal(await field.inputValue(),"");
@@ -6477,4 +6478,118 @@ test("oversized first message converts only on request, keeps the project and ne
   await page.waitForURL("**/#"+two);
   assert.ok(uploaded.length===1 && uploaded[0]===text);
   assert.deepEqual(sent.map(p=>[p.text,p.projectKey,p.attachments]),[["整理这份材料",root,["c".repeat(32)]]]);
+});
+
+test("checking another tab's new conversation leaves this page's original project, files and message intact",async t=>{
+  const projectKey="a".repeat(64), posts=[];
+  const {page,calls}=await mobile(t,{last:one,api(path,req,url){
+    if(!path.endsWith("/new"))return;
+    if(req.method()==="POST"){posts.push(req.postDataJSON());return "abort";}
+    if(url.searchParams.has("id"))return {json:{status:"accepted",thread:two}};
+    return {json:{projects:[{name:"旅行计划",project:"trail",projectKey}]}};
+  }});
+  await page.locator("#navNew").tap();
+  await page.locator("#createProject").selectOption(projectKey);
+  await page.locator("#createText").fill("甲页的行程草稿");
+  await page.locator("#firstFiles").setInputFiles({name:"路线.txt",mimeType:"text/plain",buffer:Buffer.from("draft")});
+  await page.locator("#createClose").tap();
+  const other=await page.context().newPage();
+  other.setDefaultTimeout(4500);
+  await other.goto(page.url());
+  await other.locator("#navNew").tap();
+  await other.locator("#createText").fill("乙页的独立任务");
+  await other.locator("#createSubmit").tap();
+  await other.getByRole("button",{name:"核对上次提交"}).waitFor();
+  await page.locator("#navNew").tap();
+  await page.getByRole("button",{name:"核对上次提交"}).tap();
+  await page.waitForURL("**/#"+two);
+  await page.locator("#navNew").tap();
+  await page.locator("#createProject:enabled").waitFor();
+  assert.equal(await page.locator("#createProject").inputValue(),projectKey);
+  assert.equal(await page.locator("#createText").inputValue(),"甲页的行程草稿");
+  assert.match(await page.locator("#firstPicks").innerText(),/路线\.txt/);
+  assert.deepEqual(posts.map(body=>body.text),["乙页的独立任务"]);
+  assert.ok(!calls.some(s=>s.endsWith("/attachments")));
+});
+
+for (const switched of [false,true]) test("a failed send while reading "+(switched?"another":"the original")+" thread restores the draft filter in the open drawer",async t=>{
+  let finish;
+  const delay=new Promise(resolve=>finish=resolve);
+  const {page,calls}=await mobile(t,{last:one,api:async path=>{
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false,csrf:"fixture"}};
+    if(path.endsWith("/send")){await delay;return {status:400,json:{error:"未发送"}};}
+  }});
+  const label=page.locator('[data-thread="'+one+'"] .draft-label'), draft=page.locator('[data-filter="draft"]');
+  await page.locator("#text").fill("尚未发出的要求");
+  try {
+    await page.locator("#send").tap();
+    await showSidebar(page,{filters:true});
+    if (switched) {
+      await page.locator('[data-thread="'+two+'"]').tap();
+      await page.waitForURL("**/#"+two);
+      await showSidebar(page,{filters:true});
+    }
+    assert.equal(await label.innerText(),"待核对");
+    assert.ok(await draft.isHidden());
+  } finally { finish(); }
+  await draft.waitFor();
+  assert.equal(await label.innerText(),"有草稿");
+  await draft.tap();
+  await page.locator(".thread").tap();
+  assert.equal(await page.locator("#text").inputValue(),"尚未发出的要求");
+  assert.equal(calls.filter(s=>s.endsWith("/send")).length,1);
+});
+
+test("draft filter follows another tab's pending and rejected submissions without changing the local text",async t=>{
+  let finish;
+  const delay=new Promise(resolve=>finish=resolve);
+  const {page,calls}=await mobile(t,{last:one,api:async path=>{
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false,csrf:"fixture"}};
+    if(path.endsWith("/send")){await delay;return {status:400,json:{error:"未发送"}};}
+  }});
+  const draft=page.locator('[data-filter="draft"]'), label=page.locator('[data-thread="'+one+'"] .draft-label');
+  await page.locator("#text").fill("甲页独立的草稿");
+  const other=await page.context().newPage();
+  other.setDefaultTimeout(4500);
+  await other.goto(origin+"/#"+one);
+  await other.locator("#text").fill("乙页的消息");
+  await other.locator("#send:enabled").waitFor();
+  await page.bringToFront();
+  await page.evaluate(id=>location.hash=id,two);
+  await showSidebar(page,{filters:true});
+  await draft.tap();
+  try {
+    await other.locator("#send").evaluate(button=>button.click());
+    await label.filter({hasText:"待核对"}).waitFor();
+    assert.ok(await draft.isHidden());
+  } finally { finish(); }
+  await label.filter({hasText:"有草稿"}).waitFor();
+  assert.equal(await draft.innerText(),"草稿 1");
+  await draft.tap();
+  await page.locator(".thread").tap();
+  assert.equal(await page.locator("#text").inputValue(),"甲页独立的草稿");
+  assert.equal(calls.filter(s=>s.endsWith("/send")).length,1);
+});
+
+test("a new draft waiting for another tab's receipt reloads projects when the other tab finishes",async t=>{
+  const projectKey="a".repeat(64);
+  const {page,calls}=await mobile(t,{last:one,api(path){
+    if(path.endsWith("/new"))return {json:{projects:[{name:"旅行计划",project:"trail",projectKey}]}};
+  }});
+  await page.locator("#navNew").tap();
+  await page.locator("#createProject").selectOption(projectKey);
+  await page.locator("#createText").fill("暂存的要求");
+  await page.locator("#createClose").tap();
+  const other=await page.context().newPage();
+  await other.goto(page.url());
+  await other.evaluate(()=>localStorage.setItem("neko.mobile.pending.new","other"));
+  await page.bringToFront();
+  await page.locator("#navNew").tap();
+  await page.getByRole("button",{name:"核对上次提交"}).waitFor();
+  await other.evaluate(()=>localStorage.removeItem("neko.mobile.pending.new"));
+  await page.locator("#createProject:enabled").waitFor();
+  assert.equal(await page.locator("#createProject").inputValue(),projectKey);
+  assert.equal(await page.locator("#createText").inputValue(),"暂存的要求");
+  assert.ok(await page.locator("#createSubmit").isEnabled());
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
 });

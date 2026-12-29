@@ -59,7 +59,8 @@ const tiers = {priority:"快速",fast:"快速",ultrafast:"超快"};
 let initialProject = "";
 // Tabs share receipt IDs, but only the submitting tab owns the matching draft.
 const submitted = new Map();
-const pendingKey = id => "neko.mobile.pending." + id;
+const pendingPrefix = "neko.mobile.pending.";
+const pendingKey = id => pendingPrefix + id;
 if (window.history) window.history.scrollRestoration = "manual";
 let csrf, scope, logged, hasApproval, approvalReady, readOnly = true, group = 0;
 let sid, nextList, nextPage, headTag, approvalTag, timer;
@@ -497,6 +498,7 @@ function restoreTextFile(key,file) {
   const prefix=unchanged || !at || field.value.endsWith("\n") ? "" : "\n";
   field.setRangeText(prefix+text,at,at,"end");
   setPickedFiles(key,files.filter(item=>item!==file));
+  if (unchanged && rest) field.pasted={key,start,end:start+text.length,length:field.value.length};
   field.oninput();
   field.focus({preventScroll:true});
 }
@@ -2102,7 +2104,7 @@ async function newDialog(project = "") {
   if (readOnly || !logged || quotaPage || creating?.busy) return;
   const pending = pendingId("new");
   const folder=(drawerOpen || taskPage?.drawer) && shelf.folders.some(f=>f.id===drawerTab) ? drawerTab : null;
-  const panel = creating = {group, folder, busy:false, loading:!pending, unlock:false, error:""};
+  const panel = creating = {group, folder, project, waiting:!!pending, busy:false, loading:!pending, unlock:false, error:""};
   const select = $("createProject");
   select.replaceChildren(new Option(pending ? "正在核对的会话" : "正在读取项目…",""));
   $("createText").value = newDraft;
@@ -2241,11 +2243,15 @@ $("createSubmit").onclick = async () => {
         shelf.filed[value.thread]=filingNew.folder;
         saveShelf();
       }
+      // Receipts are shared across tabs. The draft and its attachments belong to this tab.
+      const own=submitted.get("new")===id;
       clearPending("new",id);
-      pickedFiles.delete("new"); showFiles("new",false);
-      pickedSkills.delete("new");
-      newSelection = null; newLive = false;
-      newLocation = newDraft = $("createText").value = "";
+      if (own) {
+        pickedFiles.delete("new"); showFiles("new",false);
+        pickedSkills.delete("new");
+        newSelection = null; newLive = false;
+        newLocation = newDraft = $("createText").value = "";
+      }
       closePage("create",false);
       listLoaded = false;
       justCreated = value.thread;
@@ -5634,6 +5640,10 @@ function updateComposer() {
   showSkills(sid,isLocked);
   if (isLocked) { closeSuggest(); clearQuote(); }
   showNotes(isLocked);
+  if (drawerOpen) {
+    saveDraft();
+    refreshDraftLabel(sid);
+  }
   const incomplete=unfinishedNotes(sid);
   $("noteDone").disabled=!!editingNote && !editingNote.annotation.trim();
   field.readOnly = isLocked;
@@ -6131,6 +6141,7 @@ $("compose").onsubmit = async event => {
     if (err.notSent || [400,401,403,404].includes(err.status)) {
       clearPending(thread,op);
       if (sid === thread) sendHint(err.message,true);
+      else if (logged && listLoaded) refreshDraftLabel(thread);
     } else if (sid === thread) {
       sendHint("送达情况待核对，恢复连接后将自动查回执。",true);
     }
@@ -6158,10 +6169,16 @@ window.addEventListener("storage", event => {
     if (modelPanel) showModels();
   }
   if (event.key === saverKey || event.key === null) { saving = event.newValue !== "off"; networkChanged(); }
-  if (creating && !creating.busy && event.key === pendingKey("new")) createControls();
+  if (creating && !creating.busy && event.key === pendingKey("new")) {
+    if (creating.waiting && !pendingId("new")) newDialog(creating.project);
+    else createControls();
+  }
   if (sid && !readOnly && event.key === pendingKey(sid)) {
     pendingState();
     schedule(0);
+  } else if (logged && !readOnly && listLoaded && event.key?.startsWith(pendingPrefix)) {
+    const thread=event.key.slice(pendingPrefix.length);
+    if (threads.has(thread)) refreshDraftLabel(thread);
   }
 });
 
