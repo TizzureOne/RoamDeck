@@ -1758,6 +1758,12 @@ button.add-button { color: var(--ink) }
 button.add-button svg:not(.katex svg) { width: 24px; height: 24px; stroke-width: 1.8 }
 /* Keep the full 44px hit targets around the smaller controls. */
 #compose .send-modes :is(#steer,#send) { padding: 0; border: 3px solid transparent; background-clip: padding-box }
+#stopReply {
+  flex: none; min-height: 44px; padding: 0 13px; gap: 5px; border: 3px solid transparent; border-radius: 24px;
+  color: var(--bad); background: color-mix(in srgb,var(--bad) 10%,transparent) padding-box; font-size: .9rem; font-weight: 600;
+}
+#stopReply svg { width: 16px; height: 16px; fill: currentColor; stroke: none }
+#stopReply:disabled { color: var(--muted); background-color: var(--soft) }
 #compose .send-modes #send:not(.queue-action) { border-radius: 50% }
 #compose .send-modes #send:disabled:not(.queue-action) { background-color: color-mix(in srgb,var(--muted) 11%,transparent) }
 .send-info { font-size: .84rem; color: var(--muted); padding: .15rem .35rem .35rem; overflow-wrap: anywhere }

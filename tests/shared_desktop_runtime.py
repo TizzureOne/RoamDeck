@@ -15,6 +15,8 @@ from interactions import ASYNC, desktop_cards, desktop_reply
 from phone_question_browser import verify_card
 from queue_runtime import fixture_server
 from shared_desktop import DesktopPipe, NO_IO, desktop_command, stop
+from desktop_switch import check_shared_tasks
+from native import NotSent
 
 
 class Approval(QuestionStub):
@@ -67,7 +69,7 @@ def actions(mode, package=None):
     seen.clear()
     for event in (done,entered,finish):
         event.clear()
-    stub = {'async':AsyncQuestion,'shared-steer':Stub,'native':QuestionStub}.get(mode, Approval)
+    stub = {'async':AsyncQuestion,'shared-steer':Stub,'shared-stop':Stub,'native':QuestionStub}.get(mode, Approval)
     with isolated(stub) as (exe, project), fixture_server(exe):
         owner = FixtureOwner(exe)
         phone = Native(exe)
@@ -84,12 +86,19 @@ def actions(mode, package=None):
             if mode == 'native':
                 params['collaborationMode']={'mode':'plan','settings':{'model':'gpt-5.4'}}
             turn = owner._call('turn/start', params)['turn']['id']
-            if mode in ('async','shared-steer'):
+            if mode in ('async','shared-steer','shared-stop'):
                 assert entered.wait(7)
             else:
                 until(lambda:owner.inbox.cards(sid,turn,approvals=True))
             assert phone.steer_source(sid,turn) == 'shared'
             assert not phone.steer_source(sid,op())
+            if mode == 'shared-stop':
+                try:
+                    check_shared_tasks(exe)
+                except NotSent as exc:
+                    assert '进行中的任务' in str(exc), str(exc)
+                else:
+                    raise AssertionError('A shared update accepted a running turn')
             if mode == 'async':
                 until(lambda:desktop_cards(Path(os.environ['CODEX_HOME']),phone.thread(sid),turn))
             if stub is Approval:
@@ -104,11 +113,14 @@ def actions(mode, package=None):
             until(lambda:owner.turns(sid)['data'][0]['status'] != 'inProgress')
             latest = owner.turns(sid)['data'][0]
             assert latest['id'] == turn
-            assert latest['status'] == ('interrupted' if mode=='cancel' else 'completed'), latest['status']
+            assert latest['status'] == ('interrupted' if mode in ('cancel','shared-stop') else 'completed'), latest['status']
             assert not owner.inbox.cards(sid,turn,approvals=True)
             messages=[i['content'][0]['text'] for i in latest['items'] if i['type']=='userMessage']
             if mode == 'shared-steer':
                 assert messages == ['ROAM-INITIAL','ROAM-STEER','ROAM-QUEUE'], messages
+            elif mode == 'shared-stop':
+                assert messages == ['ROAM-INITIAL'], messages
+                check_shared_tasks(exe)
             elif mode == 'async':
                 assert desktop_reply(messages[-1]) == [('call_rd_sample','0','用哪种配色？','松绿'),
                                                        ('call_rd_sample','1','选哪种材质？','丝绸')]
@@ -201,6 +213,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.official:
         asyncio.run(official_client())
-    for mode in args.modes or ([] if args.official else ['shared-steer','native','async','cancel','accept']):
+    for mode in args.modes or ([] if args.official else ['shared-steer','shared-stop','native','async','cancel','accept']):
         print('Checking',mode,flush=True)
         actions(mode,args.package.resolve() if args.package else None)

@@ -3986,7 +3986,7 @@ test("live steering is opt-in for one idle send, never turns a stale request int
   assert.equal(await page.locator("#text").inputValue(),"先检查这项");
   assert.equal(posts.length,1);
   await page.locator("#send").tap();
-  await page.locator("#steer").waitFor();
+  await page.locator("#stopReply").waitFor();
   assert.ok(await model.isDisabled());
   await page.locator("#chatMenu").tap();
   assert.ok(await page.locator("#interrupt").isVisible());
@@ -4018,7 +4018,7 @@ test("phone-owned turn supports queue, new steering, and confirmed queued steeri
     }
     if(req.method()==="POST"){ posts.push(req.postDataJSON()); return {json:{status:"accepted"}}; }
   }});
-  await page.locator("#steer").waitFor();
+  await page.locator("#stopReply").waitFor();
   await shot(page,"steer");
   await page.locator("#queueToggle").tap();
   await page.locator("#queueRows .guide-action").tap();
@@ -4726,6 +4726,80 @@ test("new independent chat works in an empty list, read-only cannot create",asyn
   }
 });
 
+for (const width of [320,390,1200]) test("empty composer interrupts only after confirmation and restores queue and guide for content at "+width,async t=>{
+  const writes=[], data=head("我正在核对第二天的步行路线和沿途的休息点。");
+  Object.assign(data,{canSteer:true,canInterrupt:true,steerSource:"shared",model:"GPT-5.4",effort:"high",
+    queued:true,queueItems:[{id:"queued-1",text:"列出备选路线",editable:true}]});
+  data.turns[0].status="inProgress";
+  const {page}=await mobile(t,{thread:one,width,height:width===320?620:816,touch:width<960,
+    colorScheme:width===320?"dark":"light",api(path,req){
+      if(path.endsWith(one))return {json:data};
+      if(req.method()==="POST"){
+        writes.push([path,req.postDataJSON()]);
+        Object.assign(data.turns[0],{status:"interrupted",ended:true});
+        return {json:{status:"accepted"}};
+      }
+    }});
+  const stop=page.getByRole("button",{name:"中断",exact:true});
+  const send=page.locator("#send"), guide=page.locator("#steer"), field=page.locator("#text");
+  await stop.waitFor();
+  await checkTouchTargets(stop);
+  assert.ok(await send.isHidden() && await guide.isHidden());
+  const right=await stop.evaluate(b=>b.getBoundingClientRect().right);
+  await shot(page,"stop-empty-"+width);
+  await field.fill("  \n ");
+  await field.press("Control+Enter");
+  assert.ok(await stop.isVisible());
+  await field.fill("先看看沿湖步道");
+  assert.ok(await stop.isHidden());
+  assert.equal(await send.innerText(),"排队");
+  assert.equal(await guide.innerText(),"引导");
+  assert.ok(await send.isEnabled() && await guide.isEnabled());
+  assert.ok(Math.abs(await guide.evaluate(b=>b.getBoundingClientRect().right)-right)<1);
+  await shot(page,"stop-draft-"+width);
+  await field.fill("");
+  await stop.waitFor();
+  if(width===390){
+    await page.locator("#chatFiles").setInputFiles({name:"路线.txt",mimeType:"text/plain",buffer:Buffer.from("步道")});
+    await page.locator("#chatPicks .picked").waitFor();
+    assert.ok(await stop.isHidden() && await send.isEnabled() && await guide.isEnabled());
+    await page.locator("#chatPicks button").last().click();
+    await stop.waitFor();
+  }
+  page.once("dialog",d=>d.dismiss());
+  await stop.click();
+  assert.deepEqual(writes,[]);
+  assert.ok(await stop.isEnabled());
+  page.once("dialog",async d=>{
+    assert.match(d.message(),/排队的消息会保留/);
+    await d.accept();
+  });
+  await stop.click();
+  await stop.waitFor({state:"hidden"});
+  assert.deepEqual(writes,[["/api/threads/"+one+"/interrupt",{turn:"turn-1"}]]);
+  assert.ok(await send.isVisible() && await guide.isHidden());
+  await page.locator("#queueToggle").click();
+  assert.match(await page.locator("#queueRows").innerText(),/列出备选路线/);
+  assert.doesNotMatch(await page.locator("#notice").textContent(),/正在核对本轮/);
+});
+
+test("independent replies explain how to stop and do not offer a remote interruption",async t=>{
+  const data=head();
+  data.turns[0].status="inProgress";
+  const {page,calls}=await mobile(t,{thread:one,api:path=>path.endsWith(one)?{json:data}:undefined});
+  const help=page.locator("#steerHelp");
+  await help.waitFor();
+  assert.equal(await help.innerText(),"如何中断");
+  await help.tap();
+  assert.match(await page.locator("#steerDialog").innerText(),/在电脑上的 Codex 中停止回复/);
+  await help.tap();
+  assert.ok(await page.locator("#stopReply").isHidden());
+  await page.locator("#text").fill("稍后处理");
+  assert.equal(await help.innerText(),"桌面引导");
+  assert.ok(await page.locator("#send").isEnabled());
+  assert.ok(!calls.some(s=>s.includes("/interrupt")));
+});
+
 test("interrupt requires confirmation and names only the current turn",async t=>{
   const data=head();data.turns[0].status="inProgress";data.canSteer=data.canInterrupt=true;
   const writes=[];
@@ -4740,6 +4814,9 @@ test("interrupt requires confirmation and names only the current turn",async t=>
   assert.ok(await page.locator("#interrupt").isHidden());
   await page.locator("#menuClose").tap();
   await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  await page.locator("#text").fill("先保留这条草稿");
+  assert.ok(await page.locator("#stopReply").isHidden());
   await page.locator("#chatMenu").tap();
   page.once("dialog",d=>d.dismiss());
   await page.locator("#interrupt").tap();
@@ -4748,6 +4825,7 @@ test("interrupt requires confirmation and names only the current turn",async t=>
   await page.locator("#interrupt").tap();
   await page.locator("#interrupt").waitFor({state:"hidden"});
   assert.deepEqual(writes,[{turn:"turn-1"}]);
+  assert.equal(await page.locator("#text").inputValue(),"先保留这条草稿");
 });
 
 test("thread links use the selected ID, omit URL secrets, and return to the same thread without desktop side effects",async t=>{
@@ -7680,7 +7758,7 @@ test("response annotations from the excerpt menu stay with the thread and can be
 });
 test("response annotations and dollar skills queue together without leaking raw metadata",async t=>{
   const data=head("可以送去检查。"),posts=[];
-  data.turns[0].status="inProgress";data.canSteer=true;
+  data.turns[0].status="inProgress";data.canSteer=data.canInterrupt=true;
   const {page}=await mobile(t,{thread:one,api(path,req){
     if(path.endsWith(one))return {json:data};
     if(path==="/api/skills")return {json:{skills:skillRows}};
@@ -7690,12 +7768,15 @@ test("response annotations and dollar skills queue together without leaking raw 
       return {json:{status:"accepted"}};
     }
   }});
+  await page.locator("#stopReply").waitFor();
   await selectForNote(page,"article.user .message");
   assert.ok(await page.locator("#noteSelection").isHidden());
   await selectForNote(page,"article.codex .message p");
   await page.locator("#noteSelection").tap();
   await page.locator("#noteText").fill("检查这一处的排版。");
   await page.locator("#noteDone").tap();
+  assert.ok(await page.locator("#stopReply").isHidden());
+  assert.ok(await page.locator("#steer").isEnabled() && await page.locator("#send").isEnabled());
   await page.locator("#text").fill("$pdf");
   await page.locator("#suggestRows button").tap();
   assert.ok(await page.locator("#steer").isHidden());
@@ -7764,14 +7845,14 @@ test("mobile skills bind multiple selected entries only to this draft and retain
 
 test("mobile skills dollar shortcut preserves math, attachment order and queues explicitly on active turns",async t=>{
   const posts=[],data=head("正在整理资料。");
-  data.canSteer=true;data.turns[0].status="inProgress";
+  data.canSteer=data.canInterrupt=true;data.turns[0].status="inProgress";
   const {page}=await mobile(t,{thread:one,width:320,height:630,colorScheme:"dark",api(path,req){
     if(path.endsWith(one))return {json:data};
     if(path==="/api/skills")return {json:{skills:skillRows}};
     if(path==="/api/attachments")return {json:{id:"f".repeat(32)}};
     if(path.endsWith("/send")){posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
   }});
-  await page.locator("#steer").waitFor();
+  await page.locator("#stopReply").waitFor();
   const input=page.locator("#text");
   await input.fill("保留 $a^2$ 和 $25");
   assert.equal(await page.locator("#chatSkills button").count(),0);
@@ -7786,6 +7867,9 @@ test("mobile skills dollar shortcut preserves math, attachment order and queues 
   await page.setViewportSize({width:320,height:630});
   assert.ok(await page.locator("#steer").isHidden());
   assert.equal((await input.inputValue()).trim(),"整理附件");
+  await input.fill("");
+  assert.ok(await page.locator("#stopReply").isHidden() && await page.locator("#send").isEnabled());
+  await input.fill("整理附件");
   await page.locator("#chatFiles").setInputFiles([{name:"笔记.md",mimeType:"text/markdown",buffer:Buffer.from("test")}]);
   await page.locator("#chatPicks .picked").waitFor();
   await shot(page,"skill-queue");
@@ -7795,7 +7879,8 @@ test("mobile skills dollar shortcut preserves math, attachment order and queues 
   assert.equal(posts[0].queueOnly,true);
   assert.equal(posts[0].attachments.length,1);
   assert.equal(posts[0].steer,undefined);
-  assert.ok(await page.locator("#steer").isVisible());
+  await page.locator("#stopReply").waitFor();
+  assert.ok(await page.locator("#steer").isHidden());
 });
 
 test("mobile skills in new conversations follow the chosen project, reset on change, and submit once",async t=>{

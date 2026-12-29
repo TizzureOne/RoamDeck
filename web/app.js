@@ -2676,26 +2676,35 @@ $("createSubmit").onclick = async () => {
     if (creating === panel) createControls(note);
   }
 };
-$("interrupt").onclick = async () => {
-  if (readOnly || !activeTurn || !canSteer || offline || stale || paused || stoppingTurn ||
-      menuThread?.id !== sid || menuThread.activeTurn !== activeTurn || $("interrupt").hidden) return;
+function canInterruptTurn() {
+  return logged && !readOnly && !!sid && loaded && !!activeTurn && canSteer && headBase?.canInterrupt === true;
+}
+const interruptProgress="已请求中断，正在核对本轮状态。";
+async function interruptTurn(fromMenu) {
+  if (!canInterruptTurn() || offline || stale || paused || stoppingTurn) return;
+  if (fromMenu ? menuThread?.id !== sid || menuThread.activeTurn !== activeTurn || $("interrupt").hidden :
+                 $("stopReply").hidden) return;
+  const turn=activeTurn, thread=sid, current=group;
   if (!confirm("中断「"+$("title").textContent+"」当前这一轮？已排队的消息会保留，之后可能继续执行。")) return;
-  closeThreadMenu();
-  const turn = activeTurn, current = group;
+  if (current!==group || turn!==activeTurn || !canInterruptTurn() || offline || stale || paused) return;
+  if (fromMenu) closeThreadMenu();
   stoppingTurn = turn;
-  $("interrupt").disabled = true;
+  $("interrupt").disabled = $("stopReply").disabled = true;
   try {
-    const {value} = await api("/api/threads/"+sid+"/interrupt",{body:{turn}});
-    if (group === current) {
+    const {value} = await api("/api/threads/"+thread+"/interrupt",{body:{turn}});
+    if (group === current && turn === activeTurn) {
       quickSyncUntil = Date.now()+1800;
-      notice(value.status === "accepted" ? "已请求中断，正在核对本轮状态。" : "中断结果未确认，请核对进度。");
+      notice(value.status === "accepted" ? interruptProgress : "中断结果未确认，请核对进度。");
     }
   } catch (err) { if (group === current) notice(err.message); }
   finally {
     stoppingTurn = "";
-    if (group === current) { updateComposer(); schedule(0); }
+    updateComposer();
+    if (group === current) schedule(0);
   }
-};
+}
+$("interrupt").onclick=()=>interruptTurn(true);
+$("stopReply").onclick=()=>interruptTurn(false);
 
 function linkedThread(value) {
   const prefix = value.startsWith(codexPrefix) ? codexPrefix : location.origin+"/#";
@@ -2713,7 +2722,7 @@ function menuRow(id) {
   return threads.get(id);
 }
 function updateInterrupt() {
-  $("interrupt").hidden = readOnly || !activeTurn || !canSteer || !headBase?.canInterrupt ||
+  $("interrupt").hidden = !canInterruptTurn() ||
     menuThread?.id !== sid || menuThread.activeTurn !== activeTurn;
 }
 function openThreadMenu(id, title, trigger) {
@@ -6854,12 +6863,20 @@ function composerState() {
   state.hasText=String(!!field.value.trim() || noteDrafts.has(sid) || hasSkills(sid));
   state.hasFiles=String(hasFiles(sid));
   state.running=String(!!activeTurn);
+  const empty=state.hasText==="false" && state.hasFiles==="false";
+  const stop=empty && canInterruptTurn();
+  $("stopReply").hidden=!stop;
+  $("send").hidden=stop;
+  const dualAction=!!activeTurn && canSteer && !readOnly && !hasSkills(sid);
+  $("steer").hidden=stop || !dualAction;
+  $("steerHelp").textContent=empty ? "如何中断" : "桌面引导";
+  return dualAction;
 }
 $("text").onfocus=$("text").onblur=composerState;
 function updateComposer() {
   composerState();
   updateAction();
-  $("interrupt").disabled = !!stoppingTurn || paused || offline || stale || !canSteer;
+  $("interrupt").disabled = $("stopReply").disabled = !!stoppingTurn || paused || offline || stale || !canInterruptTurn();
   if (readOnly || !sid) return;
   const field = $("text"), busy = sending.has(sid);
   const op = pendingId(sid);
@@ -7089,8 +7106,7 @@ function modelLabel() {
   const queueAction = !!activeTurn || !!headBase?.queued;
   const choice = queueAction ? null : selections.get(sid);
   const live = !!liveAfter || !!choice;
-  const dualAction = !!activeTurn && canSteer && !readOnly && !hasSkills(sid);
-  $("steer").hidden = !dualAction;
+  const dualAction = composerState();
   $("steer").classList?.toggle("primary", dualAction);
   $("steer").title = "引导当前任务 (Ctrl / ⌘ + Shift + Enter)";
   $("steerHelp").hidden = !activeTurn || readOnly || canSteer || hasSkills(sid);
@@ -7651,7 +7667,9 @@ function showHead(page) {
     resumeFallback=null;
   }
   const latest = page.turns[0];
+  const previousTurn=activeTurn;
   activeTurn = latest && (latest.status==="inProgress" || page.desktopApproval) ? latest.id : "";
+  if (previousTurn!==activeTurn && $("notice").textContent===interruptProgress) notice();
   const available = page.canStartLive && !page.queued && !activeTurn ? latest?.id || "" : "";
   if (available !== liveAvailable) {
     if (modelPanel && !modelPanel.create) closeEditing();
@@ -7885,7 +7903,8 @@ async function navigate({missing=false,fallback=null}={}) {
   clearTimeout(listTimer);
   headBase = trackedState = null;
   showComputerApproval();
-  $("interrupt").hidden = true;
+  $("interrupt").hidden = $("stopReply").hidden = true;
+  $("send").hidden = false;
   closeAction(true);
   closeQueueDialogs();
   queueFolded = true;

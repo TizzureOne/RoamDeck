@@ -145,7 +145,7 @@ async function run() {
           await page.locator(button).tap();
           await page.waitForFunction(()=>!document.querySelector("#text").value);
         };
-        await page.locator("#steer").waitFor();
+        await page.locator("#stopReply").waitFor();
         await send("ROAM-STEER","#steer");
         await send("ROAM-QUEUED","#send");
         await page.locator("#queueToggle").tap();
@@ -154,13 +154,12 @@ async function run() {
         await page.locator("#queue").waitFor({state:"hidden"});
         await page.locator("#messages").getByText("ROAM-QUEUED",{exact:true}).waitFor();
         page.once("dialog",dialog=>dialog.accept());
-        await page.locator("#chatMenu").tap();
-        await page.locator("#interrupt").tap();
+        await page.locator("#stopReply").tap();
         await page.locator("#modelButton:enabled").tap();
         await page.locator("#modelLive").check();
         await page.keyboard.press("Escape");
         await send("ROAM-RESUME","#send");
-        await page.locator("#steer").waitFor();
+        await page.locator("#stopReply").waitFor();
         await send("ROAM-SECOND","#steer");
         await page.locator("#messages").getByText("ROAM-SECOND",{exact:true}).waitFor();
       }
@@ -168,13 +167,22 @@ async function run() {
       console.log("PASS HTTPS touch, create and open correct new conversation",mode);
       return;
     }
-    if (mode !== "shared-steer") await page.locator("#drawerPending").tap();
+    if (!["shared-steer","shared-stop"].includes(mode)) await page.locator("#drawerPending").tap();
     if (mode==="async") {
       await page.locator('[data-thread="'+sid+'"] .attention-mobile').filter({hasText:"可回答"}).waitFor();
     }
     await page.locator('[data-thread="'+sid+'"]').tap();
+    if (mode === "shared-stop") {
+      page.once("dialog",dialog=>dialog.accept());
+      await page.locator("#stopReply").tap();
+      await page.getByText("本轮已中断",{exact:true}).waitFor();
+      assert.ok(await page.locator("#stopReply").isHidden());
+      assert.deepEqual(errors,[]);
+      console.log("PASS shared turn stopped from the empty HTTPS composer");
+      return;
+    }
     if (mode === "shared-steer") {
-      await page.locator("#steer").waitFor();
+      await page.locator("#stopReply").waitFor();
       await page.locator("#text").fill("ROAM-STEER");
       await page.locator("#steer").tap();
       await page.waitForFunction(()=>!document.querySelector("#text").value);

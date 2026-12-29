@@ -337,6 +337,9 @@
             <button type="button" class="plain circle add-button" id="addContent" aria-label="添加附件和工具" aria-controls="addDialog" aria-expanded="false"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
             <div class="send-actions">
               <button type="button" class="plain" id="steerHelp" aria-controls="steerDialog" aria-expanded="false" hidden>桌面引导</button>
+              <button id="stopReply" type="button" title="中断本轮，保留排队消息" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>中断
+              </button>
               <button class="primary" id="send" type="submit" disabled aria-label="发送" title="发送 (Ctrl / ⌘ + Enter)">
                 <svg aria-hidden="true"><use href="#i-send"/></svg>
               </button>
@@ -614,7 +617,7 @@
     </div>
   </section>
   <section id="steerDialog" hidden aria-label="在桌面引导">
-    <p>这轮由桌面独立运行。先排队，再到电脑点「引导」。想在手机上引导后续任务，可用电脑上的「共享启动」。</p>
+    <p>手机暂时无法控制这一轮。请在电脑上的 Codex 中停止回复。若要补充要求，可先排队，再到电脑点「引导」。用「共享启动」打开 Codex 后，手机可以中断和引导后续任务。</p>
     <button id="steerOpen" type="button" class="plain">在电脑打开此会话</button>
   </section>
   <section id="modelDialog" aria-label="选择模型" hidden>
