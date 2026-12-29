@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from contextlib import nullcontext
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
@@ -109,6 +110,79 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ActionError):
             h.dispatch('startup_configure', {'autoStart': True})
         self.assertTrue(h.status()['startup']['autoError'])
+
+    def test_logon_launch_is_independent_of_direct_access_and_one_shot(self):
+        self.running.return_value = False
+        with patch('desktop_host.subprocess.Popen') as spawn:
+            spawn.return_value.poll.return_value = None
+            self.assertFalse(self.fresh().dispatch('startup_logon', {}))
+            self.host.dispatch('startup_configure', {'loginShared':True})
+            self.assertFalse(self.fresh().dispatch('startup_begin', {}))
+            h = self.fresh()
+            self.assertTrue(h.status()['startup']['loginShared'])
+            self.assertFalse(h.status()['startup']['restoreDirect'])
+            self.assertFalse(h.dispatch('startup_tick', {}))
+            spawn.assert_not_called()
+            self.assertEqual(h.desktop_mode(), 'stopped')
+            self.assertTrue(h.dispatch('startup_logon', {}))
+            self.assertTrue(h.dispatch('startup_logon', {}))
+            self.assertEqual(h.desktop_mode(), 'starting')
+            self.running.return_value = True
+            self.assertTrue(h.dispatch('startup_tick', {}))
+            self.shared.return_value = True
+            self.assertFalse(h.dispatch('startup_tick', {}))
+            self.assertEqual(h.desktop_mode(), 'shared')
+            self.assertIsNone(h.direct)
+            self.assertIsNone(h.gateway)
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0][-1], '--automatic')
+            self.assertFalse(h.dispatch('startup_logon', {}))
+            h.dispatch('startup_configure', {'loginShared':False})
+            self.assertFalse(h.startup.path.exists())
+
+    def test_logon_keeps_an_existing_desktop_and_does_not_convert_old_preferences(self):
+        self.arm(shared=True)
+        self.host.startup.forget()
+        prefs = self.host.startup
+        write_private(prefs.path, dict(enabled=True, shared=True, host='', runtime=prefs.runtime))
+        self.running.return_value = False
+        with patch('desktop_host.subprocess.Popen') as spawn:
+            old = self.fresh()
+            self.assertFalse(old.startup.login_shared)
+            self.assertFalse(old.dispatch('startup_logon', {}))
+            old.dispatch('startup_configure', {'loginShared':True})
+            self.running.return_value = True
+            for shared, name in ((False,'independent'),(True,'shared')):
+                self.shared.return_value = shared
+                h = self.fresh()
+                self.assertEqual(h.desktop_mode(), name)
+                self.assertFalse(h.dispatch('startup_logon', {}))
+                self.assertIsNone(h.direct)
+            spawn.assert_not_called()
+
+    def test_logon_sharing_survives_stopped_disabled_and_expired_direct(self):
+        for case in ('stopped','disabled','expired','ready'):
+            certificate = patch('desktop_host.certificate_summary', return_value=(1,'expired')) if case == 'expired' else nullcontext()
+            with self.subTest(case=case), patch('desktop_host.subprocess.Popen') as spawn, certificate:
+                self.host = self.fresh()
+                self.arm()
+                self.host.dispatch('startup_configure', {'loginShared':True})
+                if case == 'stopped':
+                    self.host.dispatch('direct_stop', {})
+                elif case == 'disabled':
+                    self.host.dispatch('startup_configure', {'restoreDirect':False})
+                self.running.return_value = self.shared.return_value = False
+                spawn.return_value.poll.return_value = None
+                h = self.fresh()
+                self.assertTrue(h.dispatch('startup_logon', {}))
+                spawn.assert_called_once()
+                self.assertIsNone(h.direct)
+                self.running.return_value = self.shared.return_value = True
+                self.assertFalse(h.dispatch('startup_tick', {}))
+                self.assertEqual(h.direct is not None, case == 'ready')
+                self.assertEqual(bool(h.startup.error), case == 'expired')
+                h.stop()
+                self.host.dispatch('startup_configure', {'restoreDirect':False})
 
     def test_recovers_real_https_on_loopback_only_after_listening(self):
         h = self.host

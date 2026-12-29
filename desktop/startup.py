@@ -55,24 +55,34 @@ class Startup:
         self.path = state / 'startup.bin'
         self.runtime = str(Path(sys.executable).resolve()).casefold()
         self.lock = threading.RLock()
-        self.enabled = self.shared = self.waiting = False
+        self.enabled = self.shared = self.login_shared = self.waiting = False
         self.host = self.live = self.error = self.read_error = ''
         try:
             saved = read_private(self.path)
             if saved is not None:
-                if (saved.get('enabled') is not True or type(saved.get('shared')) is not bool
-                        or not isinstance(saved.get('host'), str)):
+                login_shared = saved.get('loginShared', False)
+                if (type(saved.get('enabled')) is not bool or type(saved.get('shared')) is not bool
+                        or type(login_shared) is not bool or not isinstance(saved.get('host'), str)
+                        or (not saved['enabled'] and (saved['host'] or saved['shared'] or not login_shared))):
                     raise ValueError
                 if saved.get('runtime') != self.runtime:
                     self.error = '程序位置已变化，未自动恢复直连。请核对防火墙后重新开启恢复。'
                 else:
-                    self.enabled, self.shared, self.host = True, saved['shared'], saved['host']
+                    self.enabled, self.shared, self.host = saved['enabled'], saved['shared'], saved['host']
+                    self.login_shared = login_shared
         except (OSError, ValueError):
             self.read_error = '启动偏好无法读取，未自动开启直连。请核对 Windows 账户。'
 
-    def _save(self, shared, host):
-        write_private(self.path, dict(enabled=True, shared=shared, host=host, runtime=self.runtime))
-        self.enabled, self.shared, self.host = True, shared, host
+    def _save(self, shared, host, *, enabled=True, login_shared=None):
+        if login_shared is None:
+            login_shared = self.login_shared
+        if enabled or login_shared:
+            write_private(self.path, dict(enabled=enabled, shared=shared, host=host,
+                                          loginShared=login_shared, runtime=self.runtime))
+        else:
+            self.path.unlink(missing_ok=True)
+        self.enabled, self.shared, self.host = enabled, shared, host
+        self.login_shared = login_shared
 
     def configure(self, fields):
         if len(fields) != 1 or type(next(iter(fields.values()))) is not bool:
@@ -83,11 +93,13 @@ class Startup:
         with self.lock:
             if self.read_error:
                 raise ValueError(self.read_error)
-            if 'restoreDirect' in fields:
+            if 'loginShared' in fields:
+                self._save(self.shared, self.host, enabled=self.enabled, login_shared=fields['loginShared'])
+            elif 'restoreDirect' in fields:
                 if not fields['restoreDirect']:
-                    self.path.unlink(missing_ok=True)
-                    self.enabled = self.shared = self.waiting = False
-                    self.host = self.error = ''
+                    self._save(False, '', enabled=False)
+                    self.waiting = False
+                    self.error = ''
                 elif not self.enabled:
                     self._save(False, self.live)
                     self.error = ''
@@ -121,9 +133,9 @@ class Startup:
                     # previously armed endpoint from returning on next launch.
                     try:
                         self.path.unlink(missing_ok=True)
-                        self.enabled = self.shared = False
+                        self.enabled = self.shared = self.login_shared = False
                         self.host = ''
-                        self.error = '无法保存关闭状态，已一并关闭自动恢复。'
+                        self.error = '无法保存关闭状态，已关闭自动恢复和登录时共享启动。'
                     except OSError:
                         self.error = '直连已关闭，但无法清除恢复记录。请先关闭自动恢复再重启。'
                         raise DirectError(self.error) from None
@@ -138,5 +150,6 @@ class Startup:
             message = '暂时无法读取 Windows 启动项，请检查当前账户权限。'
         with self.lock:
             return dict(autoStart=auto, autoError=message, restoreDirect=self.enabled,
-                        startShared=self.shared, armed=bool(self.host), waiting=self.waiting,
+                        startShared=self.shared, loginShared=self.login_shared,
+                        armed=bool(self.host), waiting=self.waiting,
                         error=self.error, readError=self.read_error)

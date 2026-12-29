@@ -10,6 +10,7 @@ from phone_files import MIMES
 
 
 PRIVATE_NAME = re.compile(r'password|passwd|credentials?|secrets?|tokens?|private[ _-]?key|api[ _-]?key|id_(?:rsa|ed25519)|密码|口令|凭据|密钥|私钥', re.I)
+REPORT_ANCHOR = re.compile(r'[\w.:-]{1,160}')
 DOCUMENTS = {'.htm','.html','.md','.markdown','.csv','.json'}
 
 
@@ -59,7 +60,7 @@ MEDIA = {**MIMES, '.mp4':'video/mp4'}
 # copy of a report's base64 payloads. The latter also indexes fonts and data.
 FONT_TYPES = {'.woff':'font/woff', '.woff2':'font/woff2', '.otf':'font/otf', '.ttf':'font/ttf'}
 ASSET_TYPES = {**MEDIA, **FONT_TYPES, '.svg':'image/svg+xml', '.avif':'image/avif',
-               '.mp3':'audio/mpeg', '.webm':'video/webm'}
+               '.mp3':'audio/mpeg', '.ogg':'audio/ogg', '.webm':'video/webm'}
 EMBEDDED_TYPES = {**ASSET_TYPES, '.bin':'application/octet-stream', '.json':'application/json',
                   '.js':'text/javascript', '.css':'text/css'}
 SUFFIXES = {mime:ext for ext,mime in EMBEDDED_TYPES.items()}
@@ -291,7 +292,7 @@ class Report(HTMLParser):
             return
         raw, _, anchor = url.partition('#')
         anchor = unquote(anchor)
-        if re.fullmatch(r'[\w.:-]{1,160}',anchor) and (not raw or self.allow_files):
+        if REPORT_ANCHOR.fullmatch(anchor) and (not raw or self.allow_files):
             item['jump'] = anchor
         if not raw or not self.allow_files:
             return
@@ -384,7 +385,7 @@ class Report(HTMLParser):
         if len(self.stack)>64:
             return
         item = {'tag':tag,'children':[]}
-        if re.fullmatch(r'[\w.:-]{1,160}',a.get('id','')):
+        if REPORT_ANCHOR.fullmatch(a.get('id','')):
             item['anchor'] = a['id']
         if tag=='a':
             self.reference(item,a.get('href',''))

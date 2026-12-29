@@ -93,7 +93,7 @@ async function run() {
     const beforeReport=requests.filter(p=>p.endsWith("/file")).length;
     await page.locator("#text").fill("保留草稿");
     await inline.last().tap();
-    await page.locator("#notice").filter({hasText:"项目之外"}).waitFor();
+    await page.locator("#notice").filter({hasText:"文件不在当前项目的可读范围内。请把文件复制到项目里"}).waitFor();
     assert.deepEqual(tabs(),[origin]);
     await page.locator("#messages .message strong a.file").tap();
     const frame=page.frameLocator("#reportFrame");
@@ -135,7 +135,7 @@ async function run() {
         await page.getByText("测试回信 1",{exact:true}).evaluate(e=>getSelection().selectAllChildren(e));
         await page.locator("#noteSelection").tap();
         await page.locator("#noteText").fill("请检查这句。");
-        await page.locator("#noteDone").tap();
+        assert.ok(await page.locator("#send").isEnabled());
       }
       await page.locator("#send").click();
       await page.getByText("测试回信 "+(i+1),{exact:true}).waitFor();

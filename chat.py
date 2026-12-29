@@ -1,18 +1,20 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 from native import NotSent
 from message_format import display_text, quiet_heartbeat
-from phone_files import MIMES, document_refs, trusted_image, uploaded_reference
+from phone_files import MIMES, document_refs, recorded_image, trusted_image, uploaded_reference, work_image_root
 from interactions import desktop_reply
-from preview import DOCUMENTS
-from reports import PRIVATE_NAME, protected_part
+from preview import DOCUMENTS, PLAYABLE, RestrictedDocument, check_linked
+from reports import PRIVATE_NAME, REPORT_ANCHOR, protected_part
 
 
 class OutsideProject(KeyError):
@@ -20,6 +22,10 @@ class OutsideProject(KeyError):
 
 
 class MissingAttachment(KeyError):
+    pass
+
+
+class MissingSnapshot(MissingAttachment):
     pass
 
 
@@ -38,6 +44,17 @@ class Receipts:
                          '(id TEXT PRIMARY KEY, thread TEXT, digest TEXT, state TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS created_threads '
                          '(id TEXT PRIMARY KEY, source TEXT, target TEXT)')
+            conn.execute('CREATE TABLE IF NOT EXISTS last_sends '
+                         '(thread TEXT PRIMARY KEY, sent_at REAL NOT NULL)')
+
+    def sent_times(self, threads):
+        """A queued message has a receipt before it appears in the desktop transcript."""
+        if not threads:
+            return {}
+        placeholders = ','.join('?' for _ in threads)
+        with closing(sqlite3.connect(self.path)) as conn:
+            return dict(conn.execute(f'SELECT thread,sent_at FROM last_sends WHERE thread IN ({placeholders})',
+                                     threads))
 
     def created(self, source, key, target=None):
         with closing(sqlite3.connect(self.path)) as conn, conn:
@@ -74,6 +91,18 @@ class Receipts:
         state = result if result in ('checkQueue', 'submitted', 'resolved') else 'accepted'
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE receipts SET state=? WHERE id=?", (state,key))
+            # Commit the timestamp with the first successful receipt. Rechecking
+            # an operation, editing a queue or approving a command isn't a send.
+            kind = payload[0] if isinstance(payload, list) and payload else None
+            if state in ('accepted', 'resolved') and (
+                    kind in ('send', 'steer', 'live', 'new', 'new-live') or
+                    (kind == 'respond' and len(payload) > 3 and payload[3] != 'command')):
+                if kind in ('new', 'new-live'):
+                    created = conn.execute('SELECT target FROM created_threads WHERE id=? AND source=?',
+                                           (key,thread)).fetchone()
+                    thread = created[0] if created else None
+                if thread:
+                    conn.execute('INSERT OR REPLACE INTO last_sends VALUES (?,?)', (thread, time.time()))
         return state
 
 
@@ -244,6 +273,9 @@ def computer_link(raw):
 def file_hint(raw):
     """Classify a label without opening any local or remote resource."""
     try:
+        target = re.fullmatch(r'codex://threads/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})/?',raw,re.I)
+        if target:
+            return {'kind':'thread','id':target[1].lower()}
         if raw.startswith(('https://', 'http://')):
             host = external_url(raw)[0]
             return {'kind':'computer'} if computer_link(raw) else {'kind':'link','host':host}
@@ -251,12 +283,32 @@ def file_hint(raw):
             image = raw[5:64].partition(';')[0].lower() in MIMES.values()
         else:
             suffix = Path(ref_path(raw)).suffix.lower()
+            if suffix in PLAYABLE:
+                return {'kind':PLAYABLE[suffix].split('/')[0],'format':suffix[1:].upper()}
             if suffix in DOCUMENTS:
-                return {'kind':'document','format':suffix[1:].upper()}
+                hint = {'kind':'document','format':suffix[1:].upper()}
+                if suffix in ('.htm','.html'):
+                    anchor = unquote(raw.partition('#')[2])
+                    if REPORT_ANCHOR.fullmatch(anchor):
+                        hint['jump'] = anchor
+                return hint
             image = suffix in MIMES
         return {'kind':'image' if image else 'file'}
     except ValueError:
         return {'kind':'unavailable'}
+
+
+def file_hints(refs):
+    hints = [file_hint(raw) for _, raw in refs]
+    for i, hint in enumerate(hints):
+        # A desktop-only preview may supply the title for its adjacent local
+        # chapter. Keep both original indices and never forward the preview URL.
+        if (i and hint.get('jump') and hints[i-1]['kind'] == 'computer'
+                and refs[i][0] in ('离线原件','本地永久版','永久网页')):
+            preview = unquote(refs[i-1][1].partition('#')[2])
+            if not preview or preview == hint['jump']:
+                hint['previewIndex'] = i-1
+    return hints
 
 
 ACTIVITY_TYPES = {
@@ -373,7 +425,7 @@ def compaction_message(item_id, state):
     return {'id': item_id, 'role': 'compaction', 'state': state, 'text': label, 'files': []}
 
 
-def page_view(source, *, read_only=False, cwd=None):
+def page_view(source, *, read_only=False, cwd=None, media_copy=None):
     turns = []
     for turn in source['data']:
         rows = []
@@ -421,7 +473,17 @@ def page_view(source, *, read_only=False, cwd=None):
                         r['question'] + '\n我的回答是 ' + r['answer'] for r in replies):
                     rows[-1]['questionReplies'] = replies
                 if refs and not read_only:
-                    rows[-1]['fileHints'] = [file_hint(raw) for _, raw in refs]
+                    rows[-1]['fileHints'] = file_hints(refs)
+                    if media_copy and item.get('type')=='agentMessage':
+                        for hint,(_,raw) in zip(rows[-1]['fileHints'],refs):
+                            if hint['kind'] not in ('image','audio','video') or raw.startswith('data:'):
+                                continue
+                            try:
+                                path = Path(attachment_path(raw))
+                                if path.is_absolute() and media_copy(path):
+                                    hint['previewOnly'] = True
+                            except (OSError,ValueError):
+                                pass
                     if spans:
                         rows[-1]['fileSpans'] = spans
         if steps:
@@ -488,7 +550,27 @@ def attachment_root(thread):
     return root
 
 
-def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=None):
+def attachment_path(raw):
+    path = ref_path(raw)
+    extended = '\\\\?\\'
+    if path.startswith(extended) and re.match(r'^[A-Za-z]:[/\\]', path[4:]):
+        path = path[4:]
+    if re.match(r'^/[A-Za-z]:[/\\]', path):
+        path = path[1:]
+    if path.startswith(('//', '\\\\')) or ':' in re.sub(r'^[A-Za-z]:[/\\]', '', path):
+        raise ValueError('此附件请在桌面查看')
+    return path
+
+
+def mobile_preview_path(codex_home, sid, original):
+    """A desktop-prepared copy belongs to one account, thread and absolute link."""
+    if not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}',sid):
+        raise ValueError('会话编号无效')
+    key = hashlib.sha256(os.path.normcase(str(original)).encode()).hexdigest()
+    return codex_home / 'mobile-previews' / sid / (key+original.suffix.lower())
+
+
+def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=None, turn_id=None, media_preview=False):
     refs = present(item)[1]
     if not 0 <= index < len(refs):
         raise KeyError('找不到附件')
@@ -503,14 +585,7 @@ def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=N
         if computer_link(raw):
             raise OutsideProject('这个链接只能在电脑上打开。')
         return name, 'external', external_url(raw)[1]
-    path = ref_path(raw)
-    extended = '\\\\?\\'
-    if path.startswith(extended) and re.match(r'^[A-Za-z]:[/\\]', path[4:]):
-        path = path[4:]
-    if re.match(r'^/[A-Za-z]:[/\\]', path):
-        path = path[1:]
-    if path.startswith(('//', '\\\\')) or ':' in re.sub(r'^[A-Za-z]:[/\\]', '', path):
-        raise ValueError('此附件请在桌面查看')
+    path = attachment_path(raw)
     root = attachment_root(thread)
     html = Path(path).suffix.lower() in ('.html','.htm')
     if html:
@@ -535,12 +610,38 @@ def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=N
             relative = dated
         elif html:
             raise OutsideProject('报告属于其他会话。')
+    # The phone cannot nominate a path or create a copy. A published preview
+    # never grants read access to the external file or its parent directory.
+    ext = original.suffix.lower()
+    if (item.get('type')=='agentMessage' and original==resolved and '..' not in original.parts
+            and ((html and preview_roots is not None) or (media_preview and (ext in PLAYABLE or ext in MIMES)))):
+        try:
+            copy = mobile_preview_path(codex_home,thread['id'],original)
+            if copy.is_file():
+                check_linked(copy,codex_home/'mobile-previews')
+                return original.name, 'mobile-report' if html else MIMES.get(ext,'application/octet-stream'), copy
+        except (ValueError,OSError,RestrictedDocument):
+            pass
     if (html and relative and preview_roots is not None and item.get('type')=='agentMessage'
             and relative.parts[0]=='.work' and len(relative.parts)>1 and root.resolve() in resolved.parents
             and not any(p.startswith('.') or protected_part(p) for p in relative.parts[1:])):
         return name, 'preview-report', original
     outside = (relative is None or any(p.startswith('.') for p in relative.parts)
                or resolved == codex_home / 'AGENTS.md')
+    # Reading a verified snapshot grants no access to an external file or
+    # directory. A final answer may link the same path as an earlier tool view.
+    typed = item.get('type') == 'imageView' and item.get('path') == raw and Path(raw) == original
+    external = (relative is None and original == resolved and ext in MIMES
+                and not any(p.startswith('.') or protected_part(p) for p in original.parts))
+    project_view = (relative is not None and original == resolved and root.resolve() in resolved.parents
+                    and not any(protected_part(p) for p in relative.parts))
+    eligible = typed and (not outside or external or project_view or work_image_root(original,root))
+    final_link = (external and item.get('type') == 'agentMessage'
+                  and item.get('phase') == 'final_answer' and Path(path).is_absolute())
+    if turn_id and '..' not in original.parts and (eligible or final_link):
+        saved = recorded_image(codex_home,thread,turn_id,item,original)
+        if saved:
+            return saved
     if outside and preview_roots is not None and linked_document(Path(path),item,codex_home,preview_roots):
         # Keep the original path so preview() can reject redirected links before reading.
         return name, 'preview-only', Path(path)
@@ -554,6 +655,8 @@ def attachment(thread, item, index, codex_home, uploads=None, *, preview_roots=N
         if (item.get('type') == 'imageGeneration' and isinstance(item.get('result'),str)
                 and item['result'] and (item.get('path') or item.get('savedPath') or item.get('url'))):
             return attachment(thread, {'type':'imageGeneration','result':item['result']},0,codex_home)
+        if turn_id and eligible:
+            raise MissingSnapshot('未找到可验证的会话图片副本。')
         if outside:
             raise OutsideProject('此文件不在可预览范围内，请在电脑上打开。')
         raise MissingAttachment('电脑上找不到原文件，可能已移动或删除。')

@@ -21,7 +21,8 @@ from direct_cert import Provider, cert_path, certificate_state, certificate_summ
 from direct_network import change_firewall as ipv6_firewall
 from direct_settings import DirectError, TERMS, PORT, read_config, configure as configure_direct
 from lan import LanGateway, firewall, private_networks
-from native import Native, NativeReader
+from native import Native, NativeReader, NotSent
+from desktop_switch import DesktopSwitch
 from ngrok_link import account_settings
 from startup import Startup
 from updates import Updater, UpdateError
@@ -87,6 +88,7 @@ class Host:
             self.settings_error = '连接设置无法读取，请核对 Windows 账户后重新打开漫游终端。'
         self.gateway = self.serving = self.tunnel = None
         self.shared_launcher = None
+        self.desktop_switch = DesktopSwitch(self)
         self.lan = self.lan_thread = None
         self.direct = None
         self.cert_cache = None
@@ -154,6 +156,10 @@ class Host:
             raise ActionError('请先打开电脑上的 Codex Desktop')
         self.state.mkdir(parents=True, exist_ok=True)
         native = NativeReader(paths[1]) if read_only else Native(paths[1], desktop_shared=desktop_shared)
+        # LAN and direct connections reuse this reader, including in read-only mode.
+        native.desktop_mode = self.desktop_mode
+        if not read_only:
+            native.desktop_switch = self.desktop_switch
         try:
             server = bind_bridge(lambda port: Gateway(port, self.state, auth, native, read_only=read_only,
                                                        pairing_only=auth is None),
@@ -337,13 +343,17 @@ class Host:
                 self.direct.auth.pair(fields.get('readOnly',False))
             elif action == 'direct_cancel' and self.direct:
                 self.direct.auth.cancel()
-            elif action in ('direct_approval','direct_revoke'):
+            elif action in ('direct_approval','direct_revoke','direct_renew'):
                 cfg = read_config(self.state)
                 if not cfg:
                     raise DirectError('没有可用的设备设置。')
                 devices = self.direct.auth if self.direct else Devices(self.state,Provider(cfg,self.state).domain,None)
                 if action == 'direct_revoke':
                     devices.revoke(fields.get('id'))
+                elif action == 'direct_renew':
+                    if self.direct and cfg != self.direct.config:
+                        raise DirectError('直连设置与当前入口不一致。')
+                    devices.renew(fields.get('id'))
                 else:
                     if not self.direct and fields.get('enabled') is not False:
                         raise DirectError('请先开启直连，再授予命令审批权限。')
@@ -377,15 +387,34 @@ class Host:
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def resume(self, begin):
+    def resume(self, begin, *, logon=False):
         """Private shell launch handshake. Status reads and WebView reloads never start services."""
         prefs = self.startup
+        launch = begin and not self.resume_started and logon and prefs.login_shared
         if begin and not self.resume_started:
             self.resume_started = True
             prefs.waiting = bool(prefs.enabled and prefs.host)
-        if not prefs.waiting:
+        if not (launch or prefs.waiting or self.share_deadline):
             return False
         try:
+            # A sign-in launch is local. Neither a saved host nor a working
+            # certificate is required. Only the direct branch can open HTTPS.
+            if launch or self.share_deadline:
+                mode = self.desktop_mode()
+                if self.share_deadline:
+                    if mode == 'starting' and time.monotonic() < self.share_deadline:
+                        return True
+                    if mode != 'shared':
+                        raise ActionError('共享启动未完成，请检查 Codex 后手动共享启动。')
+                    self.share_deadline = 0
+                elif mode == 'missing':
+                    raise ActionError('未找到 Codex Desktop，请先检查安装。')
+                elif mode == 'stopped':
+                    self.start_shared(automatic=True)
+                    self.share_deadline = time.monotonic() + 55
+                    return True
+            if not prefs.waiting:
+                return False
             s = self.status()
             d = s['direct']
             if d['active']:
@@ -398,10 +427,6 @@ class Host:
                 raise ActionError('未自动恢复直连。请先手动开启直连，检查或更新 HTTPS 证书。')
             if s['desktop'] == 'missing':
                 raise ActionError('未找到 Codex Desktop，无法恢复直连。请先检查安装。')
-            if self.share_deadline and not s['shared']:
-                if time.monotonic() >= self.share_deadline or not s['sharingStarted']:
-                    raise ActionError('共享启动未完成，请检查 Codex 后手动开启直连。')
-                return True
             if s['desktop'] != 'running' or s['sharingStarted']:
                 if prefs.shared and not s['sharingStarted']:
                     self.start_shared(automatic=True)
@@ -411,7 +436,8 @@ class Host:
         except ActionError as exc:
             prefs.error = str(exc)
         except (OSError, ValueError):
-            prefs.error = '未能自动恢复直连，请打开漫游终端检查连接。'
+            prefs.error = '未能完成自动启动，请打开漫游终端检查启动设置。'
+        self.share_deadline = 0
         prefs.waiting = False
         return False
 
@@ -482,10 +508,22 @@ class Host:
                 raise ActionError('锁定记录已变化，请重新核对')
             auth.manage({'action': 'unblock', 'ip': row['ip']})
 
-    def status(self):
-        self.update_edge()
+    def desktop_state(self):
         paths = desktop_paths()
         desktop = 'missing' if not paths else 'running' if desktop_running(paths[0]) else 'stopped'
+        shared = desktop == 'running' and desktop_shared()
+        starting = self.shared_launcher is not None and self.shared_launcher.poll() is None and not shared
+        return paths, desktop, shared, starting
+
+    def desktop_mode(self):
+        _, desktop, shared, starting = self.desktop_state()
+        if shared or starting:
+            return 'shared' if shared else 'starting'
+        return 'independent' if desktop == 'running' else desktop
+
+    def status(self):
+        self.update_edge()
+        paths, desktop, shared, starting = self.desktop_state()
         if self.gateway and desktop == 'running':
             self.gateway.native.use_executable(paths[1])
         account = self.settings.get('account', {})
@@ -497,8 +535,6 @@ class Host:
             auth = self.auth()
         except ActionError as exc:
             auth, auth_error = None, str(exc)
-        shared = desktop == 'running' and desktop_shared()
-        starting = self.shared_launcher is not None and self.shared_launcher.poll() is None and not shared
         direct = self.direct_info()
         active = [name for name, enabled in (('direct', direct['active']), ('lan', self.lan),
                                              ('ngrok', self.tunnel)) if enabled]
@@ -507,7 +543,10 @@ class Host:
         setup = bool(self.settings.get('setup') or auth or direct['configured'] or account or
                      self.settings_error or auth_error or self.lan)
         blocker = ''
-        if hosted:
+        switching = self.desktop_switch.view()
+        if switching.get('running'):
+            blocker = '请等 Codex 切换完成。'
+        elif hosted:
             blocker = '请先等漫游终端托管的任务完成。'
         elif shared or starting:
             blocker = '请等任务完成，再从托盘退出共享启动的 Codex。'
@@ -516,7 +555,7 @@ class Host:
         elif active or self.gateway:
             blocker = '请先在下方「本机预览与连接控制」停止全部连接。'
         return {'desktop': desktop, 'shared':shared, 'sharingStarted':starting,
-                'startup':self.startup.view(),
+                'desktopSwitch':switching, 'startup':self.startup.view(),
                 'update':{**self.updater.view(), 'blocker':blocker},
                 'hostedTasks':hosted, 'activeEntries':active,
                 'bridge': 'off' if not self.gateway else 'read' if self.gateway.read_only else 'write',
@@ -536,8 +575,8 @@ class Host:
             raise ActionError('设置格式无效')
         if self.updater.state == 'installing' and action != 'status':
             raise ActionError('安装程序已启动。')
-        if action in ('startup_begin','startup_tick') and not fields:
-            return self.resume(action == 'startup_begin')
+        if action in ('startup_begin','startup_logon','startup_tick') and not fields:
+            return self.resume(action != 'startup_tick', logon=action == 'startup_logon')
         if action == 'startup_configure':
             try:
                 self.startup.configure(fields)
@@ -563,7 +602,16 @@ class Host:
             self.setup(fields)
         elif action == 'shared_start':
             if fields:
-                raise ActionError('启动参数无效。')
+                try:
+                    result = self.desktop_switch.request(fields, 'desktop', lambda: None)
+                except NotSent as exc:
+                    raise ActionError(str(exc)) from None
+                status = self.status()
+                if 'switchConfirm' in result:
+                    status['switchConfirm'] = result['switchConfirm']
+                return status
+            if self.desktop_switch.view().get('running'):
+                raise ActionError('请等 Codex 切换完成。')
             self.start_shared()
         elif isinstance(action,str) and action.startswith('direct_'):
             self.direct_action(action, fields)

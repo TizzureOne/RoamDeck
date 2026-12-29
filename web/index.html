@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.0-ui39">
+  <link rel="stylesheet" href="/style.css?v=0.27.0-ui40">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.0-ui39" defer></script>
+  <script src="/app.js?v=0.27.0-ui40" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -44,6 +44,7 @@
     <symbol id="i-zip" viewBox="0 0 24 24"><path d="M4 8v11a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8M3 4h18v4H3zM10 12h4"/></symbol>
     <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.8a1 1 0 0 1 1.5-.86l12 7.2a1 1 0 0 1 0 1.72l-12 7.2A1 1 0 0 1 7 19.2Z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-zoom" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6M10 7v6m-3-3h6"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="3.8" ry="9"/><path d="M3 12h18"/></symbol>
     <symbol id="i-diff" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="4"/><path d="M9 9h6m-3-3v6m-3 4h6"/></symbol>
@@ -137,12 +138,14 @@
           <span id="title"></span>
           <span class="sync">
             <span id="chatReadOnly" hidden>只读</span><span id="chatProject" hidden></span>
-            <span class="continuous" id="continuous" hidden>持续</span><span id="progress" role="status"></span>
+            <span class="continuous" id="continuous" hidden>Persistent</span><span id="progress" role="status"></span>
             <svg aria-hidden="true"><use href="#i-refresh"/></svg>
           </span>
         </button>
         <span hidden id="refreshHint">点按刷新进度</span>
-        <button id="openIndex" class="plain circle" type="button" aria-label="会话地图" title="会话地图" aria-haspopup="dialog" aria-controls="findDialog" aria-expanded="false" disabled><svg aria-hidden="true"><use href="#i-list"/></svg></button>
+        <button id="openIndex" class="plain circle" type="button" aria-label="会话地图" title="会话地图" aria-haspopup="dialog" aria-controls="findDialog" aria-expanded="false" disabled><svg aria-hidden="true"><use href="#i-list"/></svg><span>会话地图</span></button>
+        <button id="desktopNote" class="plain desktop-tool" type="button" aria-label="注释" title="注释当前回复" aria-controls="noteEditor" aria-expanded="false" hidden><svg aria-hidden="true"><use href="#i-pencil"/></svg><span>注释</span></button>
+        <button id="desktopReport" class="plain desktop-tool" type="button" aria-label="报告" title="查看 HTML 报告" aria-controls="documentViewer" aria-expanded="false" hidden><svg aria-hidden="true"><use href="#i-globe"/></svg><span>报告</span></button>
         <button id="navNew" class="plain circle" type="button" aria-label="新建会话" title="新建会话" aria-controls="createDialog" hidden><svg aria-hidden="true"><use href="#i-new"/></svg></button>
         <button id="chatMenu" class="plain circle" type="button" aria-label="会话操作" title="会话操作" aria-controls="threadMenu" hidden><svg aria-hidden="true"><use href="#i-more"/></svg></button>
       </nav>
@@ -163,16 +166,57 @@
           <button id="replyStart" type="button" hidden><svg aria-hidden="true"><use href="#i-down"/></svg>回到回复开头</button>
           <p id="empty"></p>
         </div>
-        <div id="jumpBar">
-          <button type="button" id="returnReply" aria-label="回到本条回复开头" hidden><svg aria-hidden="true"><use href="#i-down"/></svg>开头</button>
-          <button type="button" id="latest" hidden><svg aria-hidden="true"><use href="#i-down"/></svg><span id="latestText">回到最新</span></button>
+        <div id="jumpBar" role="group" aria-label="消息跳转">
+          <div id="messageJumps" hidden>
+            <button type="button" class="plain circle" id="jumpFirst" aria-label="最早已加载的消息" title="最早已加载的消息"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7m-14 7 7-7 7 7"/></svg></button>
+            <button type="button" class="plain circle" id="jumpPrevious" aria-label="上一条消息" title="上一条消息"><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+            <button type="button" class="plain circle" id="jumpNext" aria-label="下一条消息" title="下一条消息"><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+          </div>
+          <button type="button" class="plain circle" id="jumpBottom" aria-label="直达底部" title="直达底部" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 5 7 7 7-7M5 12l7 7 7-7"/></svg></button>
+          <button type="button" id="latest" hidden><svg aria-hidden="true"><use href="#i-down"/></svg><span id="latestText">最新回复</span></button>
         </div>
-        <div id="messageJumps" role="group" aria-label="消息跳转" hidden>
-          <button type="button" class="plain circle" id="jumpFirst" aria-label="最早已加载的消息" title="最早已加载的消息"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7m-14 7 7-7 7 7"/></svg></button>
-          <button type="button" class="plain circle" id="jumpPrevious" aria-label="上一条消息" title="上一条消息"><svg aria-hidden="true"><use href="#i-down"/></svg></button>
-          <button type="button" class="plain circle" id="jumpNext" aria-label="下一条消息" title="下一条消息"><svg aria-hidden="true"><use href="#i-down"/></svg></button>
-          <button type="button" class="plain circle" id="jumpBottom" aria-label="直达底部" title="直达底部"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 5 7 7 7-7M5 12l7 7 7-7"/></svg></button>
-        </div>
+        <button id="reportRestore" type="button" aria-label="继续查看报告" aria-controls="documentViewer" hidden>
+          <svg aria-hidden="true"><use href="#i-globe"/></svg><span>报告</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+        </button>
+        <dialog id="documentViewer" closedby="closerequest" aria-labelledby="documentName">
+          <div class="doc-head">
+            <button id="documentBack" type="button" class="plain circle" aria-label="返回上级报告" hidden>←</button>
+            <span id="documentType"></span>
+            <h2 id="documentName"></h2>
+            <button id="reportMinimize" class="plain circle" type="button" aria-label="收起报告" title="收起报告" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16h14"/></svg>
+            </button>
+            <button id="reportExpand" class="plain circle" type="button" aria-label="全屏查看" title="全屏查看" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/><path d="M4 9h5V4m11 5h-5V4M9 20v-5H4m11 5v-5h5"/></svg>
+            </button>
+            <button id="documentClose" type="button" class="plain circle" aria-label="关闭文档预览" autofocus>×</button>
+          </div>
+          <div id="documentTools" hidden>
+            <select id="documentSheet" aria-label="切换工作表" hidden></select>
+            <p id="documentNote"></p>
+            <button type="button" id="reportPictures" hidden>显示配图</button>
+          </div>
+          <div id="documentScroll" tabindex="0" role="region" aria-label="文档内容">
+            <p id="documentState" role="status"></p>
+            <button id="documentRetry" type="button" hidden>重新加载</button>
+            <div id="documentBody" class="message"></div>
+          </div>
+          <div id="reportStage" hidden></div>
+          <div class="doc-foot">
+            <div id="reportModes" role="group" aria-label="网页显示方式" hidden>
+              <button type="button" id="reportLayout" aria-pressed="false">原排版</button>
+              <button type="button" id="reportRead" aria-pressed="true">阅读</button>
+            </div>
+            <div id="documentPages" hidden>
+              <button id="documentPrev" class="plain circle" type="button" aria-label="上一页">‹</button>
+              <span id="documentPage" aria-live="polite"></span>
+              <button id="documentNext" class="plain circle" type="button" aria-label="下一页">›</button>
+            </div>
+            <button type="button" id="documentZoom" class="plain" hidden>放大</button>
+            <a id="documentDownload" class="file" download>下载原件</a>
+          </div>
+        </dialog>
         <dialog id="findDialog" aria-labelledby="findHeading">
           <div class="viewer-head">
             <button class="plain circle" id="findClose" type="button" aria-label="返回会话"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
@@ -238,7 +282,8 @@
         </div>
       </section>
       <form id="compose" data-focused="false" data-has-text="false" data-running="false" data-has-files="false">
-
+        <button id="noteSelection" class="plain" type="button" aria-controls="noteEditor" hidden>注释所选</button>
+        <button id="noteUndo" class="plain" type="button" hidden>已移除注释 · 撤销</button>
         <div class="send-info">
           <small id="sendState" role="status"></small>
           <button class="plain text-file" id="chatToFile" type="button" hidden><svg aria-hidden="true"><use href="#i-doc"/></svg><span></span></button>
@@ -250,17 +295,35 @@
         <div class="input-row">
           <div class="picks" id="chatPicks" aria-live="polite"></div>
           <div class="picks skill-picks" id="chatSkills" aria-live="polite"></div>
-          <div class="picks note-picks" id="notePicks" role="group" aria-label="待发注释"></div>
-          <button id="noteSelection" type="button" class="plain" hidden><span>添加注释</span><small></small></button>
-          <section id="noteEditor" hidden aria-labelledby="noteLabel">
-            <div class="note-heading">
-              <strong id="noteLabel">注释</strong>
-              <button id="noteRemove" type="button" class="plain">移除</button>
-              <button id="noteDone" type="button" class="plain">完成</button>
-            </div>
-            <blockquote id="noteSource" tabindex="0" aria-label="选中的原文"></blockquote>
-            <textarea id="noteText" aria-labelledby="noteLabel" rows="2" placeholder="写下对这段话的意见…" autocomplete="off"></textarea>
-          </section>
+          <div class="picks note-picks" id="notePicks" role="group" aria-label="待发注释" aria-live="polite"></div>
+          <div id="noteHome">
+            <section id="noteEditor" hidden aria-label="回复注释">
+              <h2 id="notePanelTitle"><svg aria-hidden="true"><use href="#i-pencil"/></svg>回复注释</h2>
+              <div class="note-heading">
+                <div id="noteModes" role="group" aria-label="选取原文">
+                  <button id="noteSentence" type="button" class="plain" data-mode="sentence">按句</button>
+                  <button id="noteParagraph" type="button" class="plain" data-mode="paragraph">按段</button>
+                  <button id="noteExact" type="button" class="plain" data-mode="exact">选字</button>
+                </div>
+                <small id="noteTip" role="status"></small>
+                <button id="noteHide" type="button" class="plain">取消</button>
+              </div>
+              <div id="notePrompt">
+                <small id="noteGuide">点原文，可多选，再点取消</small>
+                <button id="noteAll" type="button" class="plain">整条回复</button>
+              </div>
+              <div id="noteCard" hidden>
+                <div class="note-row">
+                  <button id="noteSource" type="button" class="plain" aria-expanded="false" title="展开或收起引文"></button>
+                  <button id="noteRemove" type="button" class="plain">移除</button>
+                </div>
+                <div class="note-row">
+                  <textarea id="noteText" rows="1" aria-label="我的评论" placeholder="写评论，随消息一起发…" aria-describedby="noteSource noteTip" autocomplete="off"></textarea>
+                  <button id="noteDone" type="button" class="plain">再批一处</button>
+                </div>
+              </div>
+            </section>
+          </div>
           <div class="editor-line">
             <textarea id="text" rows="1" aria-label="后续消息" placeholder="输入后续消息…" aria-describedby="desktopHint sendState count"></textarea>
             <small id="desktopHint" hidden>可能切换电脑会话</small>
@@ -322,14 +385,24 @@
     <div class="drawer-sheet" id="drawerPanel">
       <section id="picker" aria-label="会话列表">
         <div class="section-title">
-          <button id="drawerClose" class="plain" type="button" aria-label="漫游终端，收起侧边栏"><img src="/icon.png?v=4" width="34" height="34" alt="">漫游终端</button>
+          <button id="drawerClose" class="plain" type="button" aria-label="漫游终端，收起侧边栏" aria-describedby="desktopMode">
+            <img src="/icon.png?v=4" width="34" height="34" alt="">
+            <span>漫游终端<small id="desktopMode" hidden></small></span>
+          </button>
           <div class="list-actions">
             <button id="refreshList" class="plain refresh circle" type="button" aria-label="刷新会话列表" title="刷新">
               <svg aria-hidden="true"><use href="#i-refresh"/></svg>
             </button>
             <button id="newChat" class="primary" type="button" aria-label="新建会话" aria-controls="createDialog" hidden>
-              <svg aria-hidden="true"><use href="#i-new"/></svg>
+              <svg aria-hidden="true"><use href="#i-plus"/></svg><span>新建会话</span>
             </button>
+          </div>
+        </div>
+        <div id="shareControl" hidden>
+          <p id="shareHint" role="status" hidden></p>
+          <div>
+            <button type="button" id="shareCancel" class="plain" hidden>取消</button>
+            <button type="button" id="shareAction" class="plain">切换到共享后台</button>
           </div>
         </div>
         <div class="search">
@@ -410,6 +483,7 @@
       <button id="copyDeepLink" type="button"><svg aria-hidden="true"><use href="#i-link"/></svg><span>复制桌面链接<small>在电脑的 Codex 中打开</small></span></button>
       <button id="copyWebLink" type="button"><svg aria-hidden="true"><use href="#i-phone"/></svg><span>复制网页链接<small>在已授权的浏览器中打开</small></span></button>
       <button id="mapChat" type="button" aria-haspopup="dialog" aria-controls="findDialog"><svg aria-hidden="true"><use href="#i-list"/></svg>会话地图</button>
+      <button id="noteHere" type="button" aria-controls="noteEditor" hidden><svg aria-hidden="true"><use href="#i-pencil"/></svg>注释当前回复</button>
       <button id="findChat" type="button" aria-haspopup="dialog" aria-controls="findDialog"><svg aria-hidden="true"><use href="#i-search"/></svg>在会话中查找</button>
       <button id="ignoreInterruption" type="button" hidden><svg aria-hidden="true"><use href="#i-bell-off"/></svg><span><span id="ignoreLabel">忽略本次中断</span><small>仅此浏览器生效，保留会话记录</small></span></button>
       <button id="renameChat" type="button" aria-controls="renameDialog"><svg aria-hidden="true"><use href="#i-pencil"/></svg>重命名会话</button>
@@ -462,6 +536,10 @@
       <button type="button" id="watchClose" class="plain circle" aria-label="返回"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
       <h2 id="watchTitle">全局设置</h2>
     </div>
+    <section id="watchDevice" hidden>
+      <h3>浏览器授权</h3>
+      <p id="watchDeviceState" role="status"></p>
+    </section>
     <section id="watchApproval" hidden>
       <h3>命令审批</h3>
       <p id="watchApprovalState" role="status"></p>
@@ -477,6 +555,9 @@
       </select></label>
       <label>侧栏宽度<select id="drawerWidth">
         <option value="74">窄一些</option><option value="80" selected>标准</option><option value="86">宽一些</option>
+      </select></label>
+      <label>输入区高度<select id="inputHeight">
+        <option value="compact">紧凑</option><option value="standard" selected>标准</option><option value="roomy">宽松</option>
       </select></label>
       <label>输入区描边<select id="outline">
         <option value="clear">无</option><option value="weak" selected>轻</option><option value="firm">明显</option>
@@ -577,38 +658,6 @@
       <button id="undoConfirm" type="button" disabled>确认撤销</button>
     </div>
   </dialog>
-  <dialog id="documentViewer" aria-labelledby="documentName">
-    <div class="doc-head">
-      <button id="documentBack" type="button" class="plain circle" aria-label="返回上级报告" hidden>←</button>
-      <span id="documentType"></span>
-      <h2 id="documentName"></h2>
-      <button id="documentClose" type="button" class="plain circle" aria-label="关闭文档预览" autofocus>×</button>
-    </div>
-    <div id="documentTools" hidden>
-      <select id="documentSheet" aria-label="切换工作表" hidden></select>
-      <p id="documentNote"></p>
-      <button type="button" id="reportPictures" hidden>显示配图</button>
-    </div>
-    <div id="documentScroll" tabindex="0" role="region" aria-label="文档内容">
-      <p id="documentState" role="status"></p>
-      <button id="documentRetry" type="button" hidden>重新加载</button>
-      <div id="documentBody" class="message"></div>
-    </div>
-    <div id="reportStage" hidden></div>
-    <div class="doc-foot">
-      <div id="reportModes" role="group" aria-label="网页显示方式" hidden>
-        <button type="button" id="reportLayout" aria-pressed="false">原排版</button>
-        <button type="button" id="reportRead" aria-pressed="true">阅读</button>
-      </div>
-      <div id="documentPages" hidden>
-        <button id="documentPrev" class="plain circle" type="button" aria-label="上一页">‹</button>
-        <span id="documentPage" aria-live="polite"></span>
-        <button id="documentNext" class="plain circle" type="button" aria-label="下一页">›</button>
-      </div>
-      <button type="button" id="documentZoom" class="plain" hidden>放大</button>
-      <a id="documentDownload" class="file" download>下载原件</a>
-    </div>
-  </dialog>
   <dialog id="viewer" aria-labelledby="previewName">
     <div class="picture-head">
       <button type="button" id="closeViewer" class="circle" aria-label="关闭图片预览"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
@@ -616,8 +665,21 @@
       <span id="pictureCount" aria-live="polite"></span>
     </div>
     <div id="pictureStage">
-      <div class="report-frame" id="pictureFrame"><img id="previewImage" alt="" draggable="false" hidden></div>
-      <div class="picture-state"><p id="previewState" role="status"></p><button type="button" id="retryImage" hidden>重新加载</button></div>
+      <div id="pictureTrack">
+        <div class="report-frame" id="pictureFrame"><img id="previewImage" alt="" draggable="false" hidden></div>
+      </div>
+      <div class="picture-state">
+        <p id="previewState" role="status"></p>
+        <div id="imageIssue" hidden>
+          <p id="imageHelp"></p>
+          <p id="imageCode"></p>
+        </div>
+        <div class="picture-actions">
+          <button type="button" id="retryImage" hidden>重新加载</button>
+          <button type="button" id="copyImageError" hidden>复制诊断</button>
+        </div>
+        <pre id="imageDetails" hidden></pre>
+      </div>
     </div>
     <div class="picture-tools">
       <button type="button" id="prevImage" class="circle" aria-label="上一张"><svg aria-hidden="true"><use href="#i-back"/></svg></button>

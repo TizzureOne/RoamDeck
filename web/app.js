@@ -52,9 +52,9 @@ let activeTurn = "", canSteer = false;
 let liveAvailable = "", liveAfter = "";
 let quotaTimer, quotaTime = 0, queuePanel = null, queueFolded = true;
 let quotaPage = false, quotaReturn = null, quotaAllowed = false, quotaOverview = false;
-let quotaData = null, quotaIndex = 0, quotaClock, quotaRequest = 0, pairTimer, pairUntil = 0;
+let quotaData = null, quotaIndex = 0, quotaClock, quotaRequest = 0, pairTimer, pairUntil = 0, deviceCheck;
 const queueBusy = new Set();
-const efforts = {none:"无",minimal:"最低",low:"低",medium:"中",high:"高",xhigh:"超高",max:"最大",ultra:"极高",persistent:"持续"};
+const efforts = {none:"None",minimal:"Minimal",low:"Low",medium:"Medium",high:"High",xhigh:"Extra High",max:"Max",ultra:"Ultra",persistent:"Persistent"};
 const tiers = {priority:"快速",fast:"快速",ultrafast:"超快"};
 let initialProject = "";
 // Tabs share receipt IDs, but only the submitting tab owns the matching draft.
@@ -70,6 +70,8 @@ let justCreated = "", quickSyncUntil = 0;
 let paused = false, renewEntry = false, refreshAgain = false, loaded = false, storageBlocked = false;
 let lastTop = 0, unseen = false, startupFailed = false;
 let offline = false, stale = false, listFailed = false;
+let desktopMode = "", canSwitch = false;
+let shareOp = null, shareTimer, shareHint = "";
 let updates = false, headBase = null, listBase = null, listTag = null, listTimer, listQuiet = 0;
 let statusFilter = "all", alerts = false, registration = null, trackedState = null;
 let paginated = false, firstPage = new Set();
@@ -139,6 +141,12 @@ async function api(path, {body, upload, tag, sync, snapshot, previewSignal} = {}
     throw Object.assign(Error(timeout ? "电脑响应超时，请稍后重试。" : "连不上电脑，请检查网络和漫游终端。"),
       {syncIssue:timeout ? "读取超时" : "连接失败"});
   }
+  // Even an unchanged thread can carry a desktop renewal. Only /api/auth
+  // supplies the new deadline and refreshes the browser's HttpOnly cookie.
+  if (direct && logged && current === group && path !== "/api/auth" && (response.ok || response.status === 304)
+      && Number(response.headers?.get("X-RoamDeck-Until")) > pairUntil) {
+    checkDevice().catch(()=>{}); // Retry on the next successful poll.
+  }
   if (response.status === 304) return {same:true};
   traffic.received += Number(response.headers?.get("Content-Length")) || 0;
   const json = (response.headers?.get("Content-Type") || "").includes("application/json");
@@ -167,6 +175,7 @@ async function api(path, {body, upload, tag, sync, snapshot, previewSignal} = {}
     // Older gateways still name the former desktop tab in the writer-busy hint.
     if (error.message.includes("改选「交给桌面」")) error.message=error.message.replace("改选「交给桌面」","在模型列表点「恢复默认」");
     error.status = response.status;
+    if (typeof value.code==="string") error.fileCode=value.code;
     if (previewSignal) error.previewOnly = value.previewOnly === true;
     if (typeof value.currentTitle === "string") error.currentTitle = value.currentTitle;
     error.notSent = value.notSent === true;
@@ -361,7 +370,8 @@ for (const id of ["text","createText"]) {
     if (!match || match.start!==suggestion.start || match.end!==suggestion.end) closeSuggest();
   };
 }
-$("createText").onkeydown=skillKey;
+// Don't return skillKey's false to the browser: it would cancel native editing.
+$("createText").onkeydown=event=>{ skillKey(event); };
 function showSkills(key,locked) {
   const first=key==="new", prefix=first ? "first" : "chat", box=$(prefix+"Skills");
   const rows=pickedSkills.get(key);
@@ -712,7 +722,9 @@ function showLogin(expired) {
   liveAfter = liveAvailable = "";
   closeQueueDialogs();
   stopQuota();
-  clearTimeout(pairTimer); pairUntil = 0;
+  clearTimeout(pairTimer); pairUntil = 0; deviceCheck = null;
+  $("watchDevice").hidden = true;
+  $("watchDeviceState").textContent = "";
   quotaPage = quotaAllowed = quotaOverview = false;
   quotaReturn = null;
   $("quotaPage").hidden = $("quotaOpen").hidden = $("pairInfo").hidden = true;
@@ -724,7 +736,10 @@ function showLogin(expired) {
   if (expired && scope) saveDraft();
   else { drafts.clear(); noteDrafts.clear(); submitted.clear(); scope = null; }
   ++group; clearTimeout(timer); logged = false; csrf = null; sid = null;
+  canSwitch = false;
+  clearShareAction();
   resetNoteView();
+  syncDesktop();
   prunePhotos(true); turns.clear(); cards.clear(); threads.clear(); listLoaded = listFailed = false;
   messageStops=[]; latestReply=null; hideMessageJumps();
   projects.clear(); sections.clear(); expansion.clear(); limits.clear(); initialProject = "";
@@ -751,10 +766,17 @@ async function session(initial) {
     const value = initial?.csrf && typeof initial.readOnly === "boolean" ? initial : (await api("/api/auth")).value;
     if (!value.scope || value.scope !== scope) { drafts.clear(); noteDrafts.clear(); submitted.clear(); }
     scope = value.scope; offline = false; renewEntry = false;
+    desktopMode = value.desktopMode || "";
     shelf=readShelf();
     csrf = value.csrf; hasApproval = value.approval; approvalReady = value.approvalLogin; logged = true;
     readOnly = value.readOnly === true;
     updates = value.updates === true;
+    canSwitch = !readOnly && value.desktopSwitch === true;
+    clearShareAction();
+    if (canSwitch && value.switching) {
+      shareOp={submitted:true,retries:0};
+      shareDesktop(shareOp);
+    }
     $("readOnlyLabel").hidden = $("chatReadOnly").hidden = !readOnly;
     $("compose").hidden = readOnly;
     $("newChat").hidden = readOnly;
@@ -763,16 +785,9 @@ async function session(initial) {
     quotaOverview = quotaAllowed && value.quotaOverview === true;
     $("quotaButton").hidden = !quotaAllowed;
     $("quotaOpen").hidden = !quotaOverview;
-    pairUntil = value.deviceUntil || value.pairedUntil || 0;
+    showPair(value);
     checkPairExpiry();
     if (!logged) return;
-    $("pairInfo").hidden = !value.pairedUntil && !value.deviceUntil;
-    $("pairHeading").textContent = value.deviceUntil ? value.trusted ? "已信任此浏览器" : "本次直连" : "本机已临时配对";
-    if (value.deviceUntil) $("pairInfo").lastElementChild.textContent = "使用 IPv6 和 HTTPS 直连。可在电脑的「IPv6 直连」中单独撤销此浏览器。";
-    if (value.deviceUntil) $("pairExpiry").textContent = (value.trusted ? "已信任此浏览器" : "本次授权") +
-      "，有效至 " + localTime(value.deviceUntil) + "。退出登录会立即撤销。";
-    if (value.pairedUntil) $("pairExpiry").textContent = "最晚 " + localTime(value.pairedUntil) +
-      " 到期。关闭局域网、退出登录或重启漫游终端会提前结束配对。";
     $("quotaRefresh").disabled = false;
     await navigate();
     if (logged && !quotaPage) refreshQuota();
@@ -1001,11 +1016,48 @@ function stopQuota(message) {
   clearQuota(message);
 }
 
-function checkPairExpiry() {
+function showPair(value) {
+  pairUntil = value.deviceUntil || value.pairedUntil || 0;
+  $("pairInfo").hidden = !pairUntil;
+  $("watchDevice").hidden = !value.deviceUntil;
+  $("pairHeading").textContent = value.deviceUntil ? value.trusted ? "已信任此浏览器" : "本次直连" : "本机已临时配对";
+  if (value.deviceUntil) {
+    const until = (value.trusted ? "信任至 " : "临时授权至 ") + localTime(pairUntil);
+    $("watchDeviceState").textContent = (readOnly ? "仅查看 · " : "可收发 · ") + until +
+      "。可在电脑「已授权浏览器」中续期。";
+    $("pairInfo").lastElementChild.textContent = "使用 IPv6 和 HTTPS 直连。可在电脑「已授权浏览器」中续期或撤销。";
+    $("pairExpiry").textContent = until + "。退出登录会立即撤销。";
+  }
+  if (value.pairedUntil) $("pairExpiry").textContent = "最晚 " + localTime(pairUntil) +
+    " 到期。关闭局域网、退出登录或重启漫游终端会提前结束配对。";
+  $("quotaPair").textContent = $("pairExpiry").textContent;
+}
+
+function checkDevice() {
+  if (deviceCheck) return deviceCheck;
+  const key = csrf;
+  const request = api("/api/auth").then(({value}) => {
+    if (!logged || key !== csrf || value.csrf !== key) return;
+    if (value.deviceUntil > pairUntil) {
+      showPair(value);
+      checkPairExpiry();
+    }
+    return value;
+  }).finally(()=>{ if (deviceCheck === request) deviceCheck = null; });
+  return deviceCheck = request;
+}
+
+async function checkPairExpiry() {
   clearTimeout(pairTimer);
   if (!logged || !pairUntil) return;
   const ms = pairUntil*1000 - Date.now();
-  if (ms <= 0) { showLogin(true); return; }
+  if (ms <= 0) {
+    // Another tab may have collected a renewal while this page was asleep.
+    const key = csrf;
+    if (direct && !offline) await checkDevice().catch(()=>{});
+    if (logged && csrf === key && pairUntil*1000 <= Date.now()) showLogin(true);
+    return;
+  }
   pairTimer = setTimeout(checkPairExpiry,Math.min(ms,2147483647));
 }
 
@@ -1065,6 +1117,7 @@ function openPage(id) {
   closeEditing();
   closeDrawer(true);
   $("mainScreen").inert=true;
+  syncDesktop();
   page.hidden=false;
   watchBack();
   page.scrollTop=0;
@@ -1078,6 +1131,8 @@ function closePage(id=taskPage?.id,restore=true) {
   if (id==="create") { closeEditing(); creating=null; }
   $(id+"Dialog").hidden=true;
   $("mainScreen").inert=false;
+  syncDesktop();
+  checkReading();
   if (!restore) {
     if (drawer && $("search").value) { $("search").value=""; $("search").oninput(); }
     return;
@@ -1192,6 +1247,7 @@ function applyAppearance() {
   root.theme = theme === "system" ? darkSystem?.matches ? "night" : "blue" : theme;
   root.reading = $("reading").value;
   root.drawerWidth = $("drawerWidth").value;
+  root.inputHeight = $("inputHeight").value;
   root.outline = $("outline").value;
 }
 if (document.documentElement?.dataset && $("appearance").querySelectorAll) {
@@ -1204,7 +1260,7 @@ if (document.documentElement?.dataset && $("appearance").querySelectorAll) {
   applyAppearance();
   darkSystem?.addEventListener("change",applyAppearance);
   $("appearance").onchange = event => {
-    const resize = event.target === $("reading") && sid && loaded && !quotaPage;
+    const resize = (event.target === $("reading") || event.target === $("inputHeight")) && sid && loaded && !quotaPage;
     if (resize) rememberReading();
     applyAppearance();
     if (resize) {
@@ -1245,6 +1301,57 @@ const observePictures = root => globalThis.IntersectionObserver && new Intersect
 const photoObserver = observePictures($("history"));
 const reportObserver = observePictures($("documentScroll"));
 
+// Never display an upstream error body or copy a private path into diagnostics.
+const imageProblems = {
+  missing_file:["找不到原图","请在电脑上确认图片是否移动或删除。可以恢复到原位置，或重新附图。"],
+  snapshot_missing:["缺少会话副本","原图无法读取，会话里也没有能核对的预览。请让 Codex 重新生成或附上这张图。"],
+  outside_project:["超出项目范围","图片位置受限，也没有可用的会话副本。请将图片复制到当前项目，再让 Codex 重新附上。"],
+  report_scope:["报告配图受限","请在电脑上检查报告和配图的相对位置，或重新导出带图的报告。"],
+  attachment_changed:["附件已变化","请点会话标题更新记录。如果原消息已撤回，请重新附图。"],
+  read_denied:["没有读取权限","请在电脑上检查文件权限，关闭可能独占文件的程序后重试。"],
+  read_failed:["电脑读取失败","请检查电脑上的磁盘、共享目录或云盘文件是否可用。"],
+  not_image:["附件类型不符","请在电脑上检查原文件，另存为 PNG 或 JPG 后重新附上。"],
+  preview_unavailable:["报告预览失败","请先确认电脑能打开原报告。配图过大时，可以缩小图片后重新导出。"],
+  login:["需要重新登录","登录已失效。请先留好草稿，回到漫游终端重新登录。"],
+  denied:["访问受限","请检查手机是否已配对、设备权限是否允许查看附件。"],
+  not_found:["找不到附件","电脑没有返回这张图的具体原因。请点会话标题更新记录，再检查电脑上的原文件。"],
+  busy:["电脑暂时忙","请确认电脑上的 Codex 和漫游终端仍在运行，稍后重新加载。"],
+  limited:["请求过于频繁","请稍等片刻，再单独加载这张图片。"],
+  timeout:["读取超时","请检查手机和电脑的网络。如果只有大图超时，可先在电脑上缩小图片。"],
+  offline:["网络已断开","恢复网络后再加载。已经写好的消息会保留在本页。"],
+  network:["连接中断","请检查手机网络和电脑端的连接状态。点会话标题可补载失败的图片。"],
+  unexpected_response:["未收到图片","入口返回了其他内容。请检查是否需要重新登录，或确认图片格式受支持。"],
+  decode:["图片解码失败","浏览器无法识别图片内容。请检查原图是否完整，或另存为 PNG 或 JPG 后重新附上。"],
+  invalid_request:["附件请求无效","请先留好草稿，再刷新网页，确保使用电脑端提供的最新页面。"],
+  unknown:["图片读取失败","请重新加载。若仍失败，可复制下方的诊断信息。"]
+};
+function imageProblem(err) {
+  const status=err.status || 0;
+  const code=Object.hasOwn(imageProblems,err.fileCode) ? err.fileCode :
+    ({400:"invalid_request",401:"login",403:"denied",404:"not_found",408:"timeout",415:"not_image",
+      422:"preview_unavailable",429:"limited",502:"busy",503:"busy",504:"timeout"})[status] || "unknown";
+  const [title,help]=imageProblems[code];
+  return {status,code,title,help,temporary:!!err.temporary};
+}
+function photoFailed(photo,problem) {
+  photo.problem=problem;
+  photo.failed=problem.temporary ? "temporary" : "unavailable";
+  photo.link.dataset.failed="true";
+  photo.info.textContent=problem.title+(problem.temporary ? "，点按重试" : "");
+}
+async function failedMedia(response) {
+  const status=response.status, temporary=[408,502,503,504].includes(status);
+  let fileCode=response.type==="opaqueredirect" ? "login" : null;
+  if (response.headers.get("Content-Type")?.includes("application/json") &&
+      Number(response.headers.get("Content-Length"))<=8192) {
+    try {
+      const value=await response.json();
+      if (typeof value?.code==="string" && Object.hasOwn(imageProblems,value.code)) fileCode=value.code;
+    } catch { /* The HTTP status still identifies a failed or truncated response. */ }
+  }
+  return Object.assign(Error(),{status,temporary,fileCode});
+}
+
 // Retry only idempotent media reads. A timeout starts when the request
 // leaves the queue and covers the response body, not just the headers.
 async function mediaRead(url,signal,{headers,expected,retry=true,visible}={}) {
@@ -1262,22 +1369,27 @@ async function mediaRead(url,signal,{headers,expected,retry=true,visible}={}) {
     if (signal.aborted) throw Error();
     // An old row can leave the viewport while waiting to retry.
     if (delay && (offline || document.hidden || globalThis.navigator?.onLine===false || (visible && !visible())))
-      throw Object.assign(Error(),{temporary:true});
+      throw Object.assign(Error(),{temporary:true,fileCode:offline || globalThis.navigator?.onLine===false ? "offline" : "network"});
     const controller=new AbortController(), cancel=()=>controller.abort();
     const timer=setTimeout(cancel,30000);
     signal.addEventListener("abort",cancel,{once:true});
     try {
       const response=await fetch(url,{headers,signal:controller.signal,cache:"no-store",
         mode:"same-origin",redirect:"manual",credentials:"same-origin"});
-      if (!response.ok) throw Object.assign(Error(),{status:response.status,temporary:[408,502,503,504].includes(response.status)});
-      const type=response.headers.get("Content-Type") || "";
-      if (expected ? type!==expected : !/^image\/(png|jpeg|webp|gif)$/i.test(type)) throw Error();
+      if (!response.ok) throw await failedMedia(response);
+      const type=(response.headers.get("Content-Type") || "").split(";")[0].trim();
+      if (expected ? type!==expected : !/^image\/(png|jpeg|webp|gif)$/i.test(type))
+        throw Object.assign(Error(),{status:response.status,fileCode:"unexpected_response"});
       return {blob:await response.blob(),mime:response.headers.get("X-Report-Type")};
     } catch (err) {
       if (signal.aborted) throw err;
-      if (!retry || !(err.temporary || err.name==="TypeError" || controller.signal.aborted)) throw err;
-      if (attempt+1===delays.length || offline || document.hidden || (visible && !visible()))
-        throw Object.assign(Error(),{temporary:true});
+      const disconnected=offline || globalThis.navigator?.onLine===false;
+      if (controller.signal.aborted || err.name==="TypeError") {
+        const fileCode=disconnected ? "offline" : controller.signal.aborted ? "timeout" : "network";
+        err=Object.assign(Error(),{temporary:true,fileCode});
+      }
+      if (!retry || !err.temporary || attempt+1===delays.length || disconnected || document.hidden ||
+          (visible && !visible())) throw err;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort",cancel);
@@ -1297,7 +1409,8 @@ function loadPhoto(photo,explicit=false) {
   pendingPhotos.delete(photo);
   photoReads++;
   const {link,info}=photo, controller=new AbortController();
-  photo.failed=null;
+  photo.failed=photo.problem=null;
+  delete link.dataset.failed;
   photo.controller=controller;
   info.textContent="加载中…";
   photo.request=mediaRead(link.href+"&image=1",controller.signal,{visible:()=>explicit || photo.visible}).then(({blob})=>{
@@ -1318,13 +1431,16 @@ function loadPhoto(photo,explicit=false) {
       info.textContent = "点按放大";
       if (near) toBottom();
     };
-    image.onerror = () => { info.textContent = "无法解码，点按重试"; photo.failed = "unavailable"; URL.revokeObjectURL(photo.url); photo.url = null; };
+    image.onerror = () => {
+      if (photo.url!==image.src) return;
+      photoFailed(photo,imageProblem({status:200,fileCode:"decode"}));
+      URL.revokeObjectURL(photo.url);
+      photo.url=null;
+    };
     image.src = photo.url = URL.createObjectURL(blob);
   }).catch(err=>{
     if (controller.signal.aborted || !link.isConnected) return;
-    photo.failed=err.temporary ? "temporary" : "unavailable";
-    info.textContent=err.status===404 ? "附件不可用" :
-      [401,403].includes(err.status) ? "访问受限" : "加载失败，点按重试";
+    photoFailed(photo,imageProblem(err));
   }).finally(()=>{
     photo.request=photo.controller=null;
     photoReads--;
@@ -1390,22 +1506,22 @@ function watchInfo(text) {
   const amount = bytes => bytes < 1024 ? bytes+" B" : (bytes/1024).toFixed(1)+" KiB";
   $("traffic").textContent = traffic.calls+" 次请求 · 发送 "+amount(traffic.sent)+" · 接收 "+amount(traffic.received);
 }
-const approvalOff = "此浏览器未开启命令审批。可在电脑上点「管理直连 → 开启审批」。";
+const approvalOff = "此浏览器未开启命令审批。可在电脑上点「已授权浏览器 → 开启审批」。";
 $("watchSettings").onclick = async () => {
   watchInfo();
   $("watchApproval").hidden = !direct || readOnly;
   $("liveSetting").hidden = readOnly;
   openPage("watch");
-  if (!direct || readOnly) return;
+  if (!direct) return;
   const current = group;
   const status = $("watchApprovalState");
   status.textContent = "正在核对权限…";
   try {
-    const {value} = await api("/api/auth");
-    if (current !== group) return;
+    const value = await checkDevice();
+    if (current !== group || !value || readOnly) return;
     status.textContent = value.commandApproval !== true ? approvalOff :
       (value.trusted ? "已开启，信任期内重启或升级后仍有效。" : "已开启，仅本次直连有效。") +
-      "每条命令都需手动确认。可在电脑「管理直连」中关闭。";
+      "每条命令都需手动确认。可在电脑「已授权浏览器」中关闭。";
   } catch {
     if (current === group) status.textContent = "未能核对权限，请重新打开设置。";
   }
@@ -1464,11 +1580,194 @@ let creating = null, newSelection = null, newLive = false, modelPanel = null, ne
 const createPath = "/api/threads/new";
 // The list lives in the drawer even when the chat has no active conversation.
 let drawerOpen = false, drawerTab = "recent", lastListRead = 0;
+// A docked list is not a modal drawer. It shares the same rows and polling,
+// but never blocks reading, draft editing or navigation in the centre column.
+const desktopWidth=globalThis.matchMedia?.("(min-width: 960px)");
+const threeColumns=globalThis.matchMedia?.("(min-width: 1180px)");
+const wideChat=()=>!!desktopWidth?.matches;
+let railOpen=false, railCollapsed=false;
+function desktopTool() {
+  if ($("findDialog").open && $("findDialog").dataset.mode==="map") return "map";
+  if ($("documentViewer").open && $("documentViewer").hasAttribute("data-floating")) return "report";
+  return editingNote ? "notes" : "";
+}
+function syncDesktop() {
+  if (!wideChat() && !railOpen && !document.body?.hasAttribute?.("data-workspace")) return;
+  const body=document.body, drawer=$("drawer"), trigger=$("openDrawer");
+  const enabled=wideChat() && logged && !quotaPage && !taskPage && !$("chat").hidden;
+  const tool=enabled ? desktopTool() : "";
+  const pin=!!enabled && !railCollapsed && (!tool || threeColumns.matches);
+  const change=pin!==railOpen || body.dataset.side!==tool;
+  if (!change && body.hasAttribute("data-workspace")===!!enabled) return;
+  const follow=change && loaded && atBottom() && !jumping;
+  const anchor=change && !follow && loaded && !jumping && readingAnchor();
+  body.toggleAttribute("data-workspace",!!enabled);
+  body.dataset.side=tool;
+  body.toggleAttribute("data-rail",pin);
+  trigger.setAttribute("aria-haspopup",wideChat() ? "false" : "dialog");
+  trigger.ariaLabel=trigger.title=pin ? "收起侧边栏" : "打开侧边栏";
+  trigger.ariaExpanded=String(pin || drawerOpen);
+  $("desktopNote").ariaExpanded=String(tool==="notes");
+  $("desktopReport").ariaExpanded=String(tool==="report");
+  if (railOpen!==pin) {
+    if (railOpen) {
+      drawerTops.set(drawerTab,drawerScroll().scrollTop);
+      if (!shareOp?.submitted) clearShareAction();
+    }
+    railOpen=pin;
+    // Native showModal() is reserved for the phone. Do not autofocus on resize.
+    drawer.inert=!pin;
+    drawer.open=pin;
+    drawer.dataset.state=pin ? "docked" : "closed";
+    if (pin) {
+      updateDrawerAlert();
+      drawerScroll().scrollTop=drawerTops.get(drawerTab) || 0;
+      revealDrawerTab();
+      locateDrawerThread();
+      if (sid && loaded && !listLoaded && !listBusy && !offline && !paused) list(false);
+    }
+  }
+  if (!enabled || !change || !loaded) return;
+  fitText();
+  if (follow) toBottom();
+  else if (anchor) {
+    const card=cards.get(anchor.key)?.card;
+    if (card) alignReading(anchor,card);
+  }
+}
+function deskBreakpoint() {
+  if (drawerOpen) closeDrawer(true);
+  if (swipeStart) cancelDrawerSwipe();
+  if ($("findDialog").open && $("findDialog").dataset.mode==="map") {
+    $("history").inert=!wideChat();
+    $("history").style.transform=wideChat() ? "" : "translate3d(-100%,0,0)";
+  }
+  if (wideChat() && editingNote && desktopTool()!=="notes") finishNote();
+  syncDesktop();
+}
+desktopWidth?.addEventListener("change",deskBreakpoint);
+threeColumns?.addEventListener("change",deskBreakpoint);
+function toggleRail() {
+  if (!wideChat()) return openDrawer();
+  if (!logged || quotaPage || taskPage) return;
+  dismissActions();
+  railCollapsed=railOpen;
+  if (!railCollapsed && !threeColumns.matches) {
+    if (desktopTool()==="map") closeFind();
+    else if (desktopTool()==="report") minimizeReport();
+    else if (editingNote) finishNote();
+  }
+  syncDesktop();
+  if (!railOpen) $("openDrawer").focus({preventScroll:true});
+}
+$("noteHere").onclick=$("desktopNote").onclick=event=>{
+  const fromMenu=event.currentTarget===$("noteHere");
+  if (fromMenu) closeThreadMenu();
+  if (!mayAnnotate()) return;
+  if (editingNote) return finishNote(true);
+  const pending=noteDrafts.get(sid)?.at(-1);
+  if (pending && !fromMenu) return openNote(pending);
+  const bounds=$("history").getBoundingClientRect();
+  const replies=[...$("messages").querySelectorAll(".note-start")].map(b=>b.closest("article").querySelector(".message"));
+  let body=replies.at(-1), best=0;
+  for (const reply of replies) {
+    const rect=reply.getBoundingClientRect();
+    const visible=Math.min(rect.bottom,bounds.bottom)-Math.max(rect.top,bounds.top);
+    if (visible>best) { body=reply; best=visible; }
+  }
+  if (body) {
+    pickReply(body);
+    if (body.getBoundingClientRect().top>=bounds.bottom || body.getBoundingClientRect().bottom<=bounds.top)
+      jumpToMessage(body.parentElement);
+  }
+};
+$("desktopReport").onclick=()=>{
+  if (desktopTool()==="report") return minimizeReport();
+  if (documentView && !$("reportRestore").hidden) return presentDocument(documentView);
+  const reports=$("messages").querySelectorAll(".result-main");
+  reports[reports.length-1]?.click();
+};
+// Edge can carry keyboard focus visibility into a subsequent tap or swipe.
+// Only the two navigation targets change appearance. Tab restores the ring.
+document.addEventListener("pointerdown",()=>document.documentElement.setAttribute("data-pointer-nav",""),true);
+document.addEventListener("keydown",()=>document.documentElement.removeAttribute("data-pointer-nav"),true);
 const drawerTops = new Map();
 // Phone folders are independent of desktop projects. Persist only preferences,
 // folder names chosen here and opaque IDs, never titles or chat text.
 const drawerKey="roamdeck.drawer";
 let shelf, drawerObserver, locatedThread={}, searchTop=null;
+// Per-browser reading positions contain only opaque IDs and completion times.
+const readKey="roamdeck.readReplies";
+let readState=readReplies(), readCheck;
+function readReplies() {
+  try {
+    const data=JSON.parse(localStorage.getItem(readKey));
+    if (Number.isFinite(data?.since) && data.seen && typeof data.seen==="object") return data;
+  } catch {}
+  return {since:0,seen:{}};
+}
+function saveReads() {
+  try { localStorage.setItem(readKey,JSON.stringify(readState)); } catch {}
+}
+function trackReplies(rows) {
+  const first=!readState.since;
+  if (first) readState.since=Math.floor(Date.now()/1000);
+  let changed=first;
+  for (const row of rows) {
+    if (!sessionId.test(row.id) || Object.hasOwn(readState.seen,row.id)) continue;
+    // Baseline existing history once, including chats still waiting for a first answer.
+    if (first || !row.replyAt || row.replyAt<=readState.since) {
+      readState.seen[row.id]=[row.replyAt || 0,row.replyTurn || ""];
+      changed=true;
+    }
+  }
+  if (changed) saveReads();
+}
+function hasUnread(row) {
+  if (!row?.replyAt || !row.replyTurn || !readState.since) return false;
+  const saved=readState.seen[row.id];
+  const [at,turn]=Array.isArray(saved) ? saved : [readState.since,""];
+  return row.replyAt>at || (row.replyAt===at && !!turn && row.replyTurn!==turn);
+}
+function unreadDot(button,unread) {
+  button.toggleAttribute("data-unread",unread);
+  if (unread) button.setAttribute("aria-description","有未读回复");
+  else button.removeAttribute("aria-description");
+}
+function updateUnread() {
+  unreadDot($("openDrawer"),[...threads.values()].some(hasUnread));
+  checkReading();
+}
+function checkReading() {
+  if (readCheck || !sid || !hasUnread(threads.get(sid))) return;
+  readCheck=setTimeout(()=>{
+    readCheck=null;
+    const row=threads.get(sid);
+    if (!hasUnread(row) || !logged || !loaded || document.hidden || drawerOpen || taskPage || quotaPage ||
+        jumping || document.querySelector(wideChat() ? "dialog:modal" : "dialog[open]")) return;
+    const turn=turns.get(row.replyTurn);
+    if (turn?.status!=="completed") return;
+    const answer=turn.messages.findLast(msg=>msg.role==="codex");
+    const card=answer && cards.get(turn.id+"/"+answer.id)?.card;
+    if (!card?.isConnected) return;
+    const rect=(card.querySelector(".message") || card).getBoundingClientRect();
+    const box=$("history").getBoundingClientRect();
+    if (!rect.height || Math.min(rect.bottom,box.bottom)-Math.max(rect.top,box.top)<Math.min(32,rect.height/2)) return;
+    readState.seen[sid]=[row.replyAt,row.replyTurn];
+    saveReads();
+    const button=$("threads").querySelector('[data-thread="'+sid+'"]');
+    if (button) unreadDot(button,false);
+    updateUnread();
+  },220);
+}
+document.addEventListener("close",checkReading,true);
+document.addEventListener("visibilitychange",checkReading);
+window.addEventListener("storage",event=>{
+  if (event.key!==readKey || !logged) return;
+  readState=readReplies();
+  for (const b of $("threads").querySelectorAll("[data-thread]")) unreadDot(b,hasUnread(threads.get(b.dataset.thread)));
+  updateUnread();
+});
 function readShelf() {
   const empty={sort:"updatedAt",folders:[],pins:{},filed:{}};
   try {
@@ -1485,13 +1784,13 @@ function saveShelf(top=false) {
   let kept=true;
   try { localStorage.setItem(drawerKey,JSON.stringify(shelf)); }
   catch { kept=false; }
-  if (drawerOpen) {
-    renderList();
-    if (top) drawerScroll().scrollTop=0;
+  if (drawerOpen || railOpen) {
+    if (top) reorderList(0);
+    else renderList();
   }
   if (!kept) {
     const warning="浏览器未能保存整理结果，本次只在当前页面有效。";
-    if (drawerOpen) $("listState").textContent=warning; else notice(warning);
+    if (drawerOpen || railOpen) $("listState").textContent=warning; else notice(warning);
   }
 }
 function pinnedThread(id) {
@@ -1514,11 +1813,11 @@ function editFolder(folder,thread) {
       folder={id:submissionId(),name:label};
       shelf.folders.push(folder);
       if (thread) shelf.filed[thread]=folder.id;
-      else if (drawerOpen) selectDrawerTab(folder.id);
+      else if (drawerOpen || railOpen) selectDrawerTab(folder.id);
     } else folder.name=label;
     closeReply();
     saveShelf();
-    if (drawerOpen) revealDrawerTab(folder.id);
+    if (drawerOpen || railOpen) revealDrawerTab(folder.id);
   });
   save.className="folder-save";
   name.onkeydown=event=>{ if (event.key==="Enter" && !event.isComposing) { event.preventDefault(); save.click(); } };
@@ -1549,7 +1848,7 @@ function moveToFolder(id) {
     else delete shelf.filed[id];
     closeReply();
     saveShelf();
-    if (folder && drawerOpen) revealDrawerTab(folder.id);
+    if (folder && (drawerOpen || railOpen)) revealDrawerTab(folder.id);
   }
   const buttons=shelf.folders.map(folder=>{
     const option=replyButton(folder.name,()=>choose(folder));
@@ -1589,7 +1888,7 @@ function dismissActions(restore=false) {
   if (panel.id==="renameDialog") closeRename();
 }
 function showActions(id,trigger=document.activeElement) {
-  const panel=$(id), slot=$(drawerOpen ? "drawerActions" : "chatActions");
+  const panel=$(id), slot=$(drawerOpen || (railOpen && $("drawer").contains(trigger)) ? "drawerActions" : "chatActions");
   if (inlineAction?.panel!==panel) {
     dismissActions();
     closeEditing();
@@ -1621,7 +1920,7 @@ function updateSortMenu() {
   }
 }
 $("drawerManage").onclick=()=>{
-  if (!drawerOpen || drawerClosing) return;
+  if (!drawerOpen && !railOpen || drawerClosing) return;
   if (!$("sortMenu").hidden) return dismissActions(true);
   updateSortMenu();
   showActions("sortMenu",$("drawerManage"));
@@ -1720,7 +2019,7 @@ function bindHold(area,match,action,context=true) {
   area.onpointerdown=event=>{
     stopHold();
     if (event.pointerType==="mouse" || !event.isPrimary) return;
-    const target=match(event.target);
+    const target=match(event.target,event);
     if (!target) return;
     holding={x:event.clientX,y:event.clientY,timer:setTimeout(()=>{
       if (target.isConnected && match(target)) fire(target);
@@ -1732,7 +2031,7 @@ function bindHold(area,match,action,context=true) {
   };
   area.onpointercancel=area.onpointerup=stopHold;
   area.oncontextmenu=event=>{
-    const target=match(event.target);
+    const target=match(event.target,event);
     if (!target) return;
     event.preventDefault();
     if (context && !heldTouch && !inlineAction) fire(target);
@@ -1741,7 +2040,7 @@ function bindHold(area,match,action,context=true) {
 bindHold($("drawer"),target=>target.closest("[data-thread],[data-folder]"),item=>{
   const row=threads.get(item.dataset.thread);
   const folder=shelf.folders.find(f=>f.id===item.dataset.folder);
-  if (row) openThreadMenu(row.id,row.title);
+  if (row) openThreadMenu(row.id,row.title,item);
   else if (folder) folderOptions(folder);
 });
 function locateDrawerThread() {
@@ -1823,6 +2122,7 @@ function chatScreen(state) {
   const active=state==="thread", loading=state==="loading";
   $("chat").hidden=false;
   $("chat").dataset.screen=state;
+  syncDesktop();
   $("chatWelcome").hidden=active;
   $("compose").hidden=!active || readOnly;
   if (!active) $("send").disabled=true;
@@ -1861,7 +2161,7 @@ async function openHome() {
   const last=savedThread();
   let latest;
   for (const row of threads.values()) {
-    if (sessionId.test(row.id) && (!latest || (row.updatedAt || 0)>(latest.updatedAt || 0))) latest=row;
+    if (sessionId.test(row.id) && (!latest || row.sortAt>latest.sortAt)) latest=row;
   }
   // A saved conversation can be on an older page. The thread endpoint
   // validates it against the same account without downloading every page.
@@ -1874,6 +2174,7 @@ async function openHome() {
   openThread(id,fallback);
 }
 function openDrawer(drag=false) {
+  if (wideChat()) { if (!railOpen) toggleRail(); return; }
   if (!logged || quotaPage || taskPage || drawerOpen || document.querySelector("dialog[open]")) return;
   dismissActions();
   closeEditing();
@@ -1884,6 +2185,7 @@ function commitDrawer() {
   saveDraft();
   const dialog=$("drawer");
   dialog.inert=false;
+  if (document.activeElement?.matches("textarea,input,[contenteditable]")) $("openDrawer").focus({preventScroll:true});
   dialog.showModal();
   $("openDrawer").ariaExpanded="true";
   $("drawerClose").focus({preventScroll:true});
@@ -1893,20 +2195,89 @@ function commitDrawer() {
   if (!offline && !paused && !renewEntry && (!listLoaded || Date.now()-lastListRead>5000)) list(false,listLoaded);
   else scheduleList();
 }
+function clearShareAction(message="") {
+  clearTimeout(shareTimer);
+  shareOp = null;
+  shareHint = message;
+}
+
+function renderShareControl(mode) {
+  const box=$("shareControl"), hint=$("shareHint"), action=$("shareAction");
+  const supported=canSwitch && ["independent","stopped"].includes(mode);
+  if ((shareOp && !shareOp.submitted && shareOp.mode!==mode) ||
+      (!shareOp && mode==="shared" && shareHint)) clearShareAction();
+  const confirm=!!shareOp?.token, pending=shareOp && !confirm;
+  box.hidden=!canSwitch || (!supported && !pending && !shareHint);
+  box.toggleAttribute("data-confirm",confirm);
+  hint.hidden=!shareHint;
+  hint.textContent=shareHint;
+  $("shareCancel").hidden=!confirm;
+  action.hidden=!supported || !!pending;
+  action.textContent=mode==="stopped" ? (confirm ? "确认启动" : "共享启动 Codex") :
+    (confirm ? "确认关闭并切换" : "切换到共享后台");
+}
+
+async function shareDesktop(op,body) {
+  try {
+    const {value}=await api("/api/desktop/share",{body});
+    if (op!==shareOp || !logged) return;
+    desktopMode=value.desktopMode;
+    if (value.switchConfirm && body?.prepare===desktopMode) {
+      op.token=value.switchConfirm;
+      shareHint=desktopMode==="stopped" ? "将在电脑上打开 Codex 并接入共享后台。" :
+        "将退出电脑上的 Codex 和 ChatGPT，再以共享方式打开。请先保存草稿，等任务完成。";
+      shareTimer=setTimeout(()=>{
+        if (op===shareOp) { clearShareAction("确认已过期，请重新操作。"); updateDrawerAlert(); }
+      },60000);
+    } else if (value.running) {
+      shareHint=value.message;
+      shareTimer=setTimeout(()=>shareDesktop(op),900);
+    } else {
+      clearShareAction(value.phase==="failed" ? value.message : "");
+    }
+  } catch (err) {
+    if (op!==shareOp || !logged) return;
+    // A lost response may already have started the switch. Only poll, never re-submit.
+    if (!body?.prepare && !err.status && op.retries++<2) {
+      shareHint="正在重新核对后台状态…";
+      shareTimer=setTimeout(()=>shareDesktop(op),1400);
+    } else clearShareAction(err.message);
+  }
+  updateDrawerAlert();
+}
+$("shareCancel").onclick=()=>{ clearShareAction(); updateDrawerAlert(); };
+$("shareAction").onclick=()=>{
+  if (!canSwitch || (shareOp && !shareOp.token) || !["independent","stopped"].includes(desktopMode)) return;
+  const token=shareOp?.token;
+  clearShareAction("正在核对 Codex 状态…");
+  shareOp={mode:desktopMode,submitted:!!token,retries:0};
+  updateDrawerAlert();
+  shareDesktop(shareOp,token ? {confirm:token} : {prepare:desktopMode});
+};
+
+const desktopLabels = {shared:"共享后台", independent:"独立后台", starting:"启动中", stopped:"未运行", missing:"未安装"};
 function updateDrawerAlert() {
   const note=offline ? "已离线" : paused || renewEntry ? "同步已暂停" :
     stale || $("listState").dataset.disconnected==="true" ? "同步异常" : "";
   $("drawerAlert").hidden=!note;
   $("drawerAlert").textContent=note;
+  const label=$("desktopMode");
+  const mode=note ? "unknown" : desktopMode;
+  label.hidden=!desktopMode;
+  label.dataset.mode=mode;
+  label.textContent=desktopMode ? (Object.hasOwn(desktopLabels,mode) ? desktopLabels[mode] : "状态未知") : "";
+  renderShareControl(mode);
 }
 function closeDrawer(keepSearch=false) {
   if (!drawerOpen) return;
+  if (!shareOp?.submitted) { clearShareAction(); updateDrawerAlert(); }
   const dialog=$("drawer");
   dismissActions();
   swipeStart = null;
   placeDrawer(0);
   stopHold();
   drawerOpen = false;
+  checkReading();
   dialog.dataset.state="closed";
   if (dialog.inert) return;
   const top=searchTop ?? drawerScroll().scrollTop;
@@ -1923,7 +2294,7 @@ function closeDrawer(keepSearch=false) {
   $("openDrawer").focus({preventScroll:true});
 }
 function selectDrawerTab(tab) {
-  if (!drawerOpen) return;
+  if (!drawerOpen && !railOpen) return;
   if (drawerTab===tab && !$("search").value) return revealDrawerTab();
   drawerTops.set(drawerTab,searchTop ?? drawerScroll().scrollTop);
   searchTop=null;
@@ -1935,8 +2306,10 @@ function selectDrawerTab(tab) {
   revealDrawerTab();
   locateDrawerThread();
 }
-$("welcomeDrawer").onclick = $("openDrawer").onclick = ()=>openDrawer();
-$("drawerClose").onclick = $("drawerShade").onclick = ()=>settleDrawer(false);
+$("welcomeDrawer").onclick=()=>openDrawer();
+$("openDrawer").onclick=toggleRail;
+$("drawerClose").onclick=()=>railOpen ? toggleRail() : settleDrawer(false);
+$("drawerShade").onclick=()=>settleDrawer(false);
 $("drawer").oncancel = event=>{
   event.preventDefault();
   if (inlineAction) { if (!renaming?.busy) dismissActions(true); }
@@ -1961,9 +2334,14 @@ function showMap() {
   const dialog=$("findDialog");
   delete dialog.dataset.peek;
   dialog.inert=false;
-  $("history").inert=true;
-  $("openIndex").ariaExpanded="true";
+  $("history").inert=!wideChat();
+  const trigger=$("openIndex");
+  trigger.ariaExpanded="true";
+  // A tap or swipe can leave the draft focused. The dialog restores that
+  // focus synchronously on close, before a message jump can focus history.
+  if (document.activeElement?.matches("textarea,input,[contenteditable]")) trigger.focus({preventScroll:true});
   dialog.show();
+  syncDesktop();
   watchBack();
 }
 function settleMap(show) {
@@ -2000,9 +2378,9 @@ document.addEventListener("touchstart",event=>{
   const target = event.target;
   // A quick reverse swipe can start over the outgoing history while the map is still moving.
   const inMap=$("findDialog").open && $("findDialog").dataset.mode==="map" && !!target.closest(".timeline");
-  if (!logged || quotaPage || event.touches.length !== 1 || window.visualViewport?.scale > 1.05 ||
+  if (wideChat() || !logged || quotaPage || event.touches.length !== 1 || window.visualViewport?.scale > 1.05 ||
       (!inMap && !target.closest(drawerOpen ? "#drawer" : "#chat")) ||
-      target.closest("input,textarea,select,video,.compare-stage") || window.getSelection()?.type === "Range") return;
+      target.closest("input,textarea,select,audio,video,.compare-stage,#documentViewer,#reportRestore") || window.getSelection()?.type === "Range") return;
   const scroller = target.closest("pre,.table-wrap,.math-block,.math-inline,.picks,#drawerRail,#filters");
   const p = event.touches[0];
   if (scroller && scroller.scrollWidth > scroller.clientWidth+1) {
@@ -2102,7 +2480,7 @@ let filingNew=null;
 async function newDialog(project = "") {
   if (readOnly || !logged || quotaPage || creating?.busy) return;
   const pending = pendingId("new");
-  const folder=(drawerOpen || taskPage?.drawer) && shelf.folders.some(f=>f.id===drawerTab) ? drawerTab : null;
+  const folder=(drawerOpen || railOpen || taskPage?.drawer) && shelf.folders.some(f=>f.id===drawerTab) ? drawerTab : null;
   const panel = creating = {group, folder, project, waiting:!!pending, busy:false, loading:!pending, unlock:false, error:""};
   const select = $("createProject");
   select.replaceChildren(new Option(pending ? "正在核对的会话" : "正在读取项目…",""));
@@ -2314,7 +2692,7 @@ function updateInterrupt() {
   $("interrupt").hidden = readOnly || !activeTurn || !canSteer || !headBase?.canInterrupt ||
     menuThread?.id !== sid || menuThread.activeTurn !== activeTurn;
 }
-function openThreadMenu(id, title) {
+function openThreadMenu(id, title, trigger) {
   if (!logged || !sessionId.test(id) || menuThread) return;
   const row = menuRow(id);
   menuThread = {id,title,request:0,turn:interruptedTurn(row),restore:ignored(row),
@@ -2327,9 +2705,10 @@ function openThreadMenu(id, title) {
   $("organizeThread").hidden=false;
   $("pinLabel").textContent=pinnedThread(id) ? "取消置顶" : "置顶";
   $("mapChat").hidden = $("findChat").hidden = sid !== id || !loaded;
+  $("noteHere").hidden = wideChat() || drawerOpen || sid!==id || !loaded || !!editingNote || $("desktopNote").hidden;
   $("renameChat").hidden = readOnly;
   $("copyStatus").textContent = "网页链接包含当前入口地址，不含配对码。";
-  showActions("threadMenu",drawerOpen ? document.activeElement : $("chatMenu"));
+  showActions("threadMenu",trigger || (drawerOpen ? document.activeElement : $("chatMenu")));
 }
 function refreshInterruption() {
   if (!logged) return;
@@ -2459,7 +2838,7 @@ $("renameForm").onsubmit = async event => {
   }
   if (current === title) {
     closeRename();
-    if (!sid || drawerOpen) $("threads").querySelector('[data-thread="'+panel.id+'"]')?.focus({preventScroll:true});
+    if (!sid || drawerOpen || railOpen) $("threads").querySelector('[data-thread="'+panel.id+'"]')?.focus({preventScroll:true});
   } else renameControls();
 };
 
@@ -2479,9 +2858,35 @@ function showDraftLabel(meta,id) {
   if (note && current?.textContent!==note) meta.append(node("b",note,"draft-label"));
 }
 function drawerRowKey(row) {
-  return [row.title,row.attention || "",row.workState || "",!!row.continuous];
+  return [row.title,row.attention || "",row.workState || "",!!row.continuous,row.replyAt,row.replyTurn,row.sortAt];
+}
+function reorderList(top) {
+  const scroll=drawerScroll();
+  const move=(drawerOpen || railOpen) && $("drawer").open && !swipeStart && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  const positions=()=>{
+    const visible=new Map(), box=scroll.getBoundingClientRect();
+    for (const b of $("threads").querySelectorAll(".thread-row .thread")) {
+      const el=b.parentElement, rect=el.getBoundingClientRect();
+      if (rect.height && rect.bottom>box.top && rect.top<box.bottom)
+        visible.set(b.dataset.thread,{el,y:rect.top});
+    }
+    return visible;
+  };
+  const before=move && positions();
+  renderList();
+  if (top!=null) scroll.scrollTop=top;
+  if (!before?.size) return;
+  const after=positions();
+  if ([...before.keys()].join() === [...after.keys()].join()) return;
+  for (const [id,{el,y}] of after) {
+    const old=before.get(id), dy=old ? old.y-y : 16;
+    if (Math.abs(dy)<1) continue;
+    el.animate?.([{transform:"translateY("+dy+"px)",opacity:old ? 1 : 0},
+                  {transform:"translateY(0)",opacity:1}],{duration:265,easing:"cubic-bezier(.22,.55,.28,1)"});
+  }
 }
 function renderList() {
+  updateUnread();
   const reusable=new Map(Array.from($("threads").querySelectorAll(".thread-row .thread"),
     button=>[button.dataset.thread,button.parentElement]));
   drawerObserver?.disconnect();
@@ -2491,7 +2896,7 @@ function renderList() {
   const query = $("search").value.trim().toLocaleLowerCase();
   const filter = query ? "all" : drawerTab==="attention" ? "attention" : statusFilter;
   const folderFilter = !query && sessionId.test(drawerTab);
-  const order = drawerOrder();
+  const order = drawerOrder()==="createdAt" ? "createdAt" : "sortAt";
   if (!$("sortMenu").hidden) updateSortMenu();
   $("clearSearch").hidden = !$("search").value;
   const grouped = projects.size > 0 && !query && drawerTab==="project";
@@ -2525,17 +2930,19 @@ function renderList() {
     const previous=reusable.get(row.id);
     if (previous && previous.rowKey===key) {
       reusable.delete(row.id);
+      unreadDot(previous.querySelector(".thread"),hasUnread(row));
       showDraftLabel(previous.querySelector(".thread-meta"),row.id);
       return previous;
     }
     const match = row.title.toLocaleLowerCase().indexOf(query);
     const button = node("button", "", "thread");
     button.dataset.thread = row.id;
+    unreadDot(button,hasUnread(row));
     if (row.id === sid) button.setAttribute("aria-current","page");
     button.title=row.title;
     const meta = node("span", "", "thread-meta");
     if (withProject && projects.has(row.project)) meta.append(node("span",projects.get(row.project),"project-tag"));
-    if (row.continuous) meta.append(node("span","持续","continuous"));
+    if (row.continuous) meta.append(node("span",efforts.persistent,"continuous"));
     if (row.attention) meta.append(node("b",waitLabel[row.attention] || "待处理",
       "attention " + (mobileAttention.has(row.attention) ? "attention-mobile" : "attention-pc")));
     else if (row.workState === "inProgress") meta.append(node("b","进行中","running"));
@@ -2555,7 +2962,7 @@ function renderList() {
     more.setAttribute("aria-label","会话操作「"+row.title+"」");
     more.setAttribute("aria-controls","threadMenu");
     more.innerHTML = '<svg aria-hidden="true"><use href="#i-more"/></svg>';
-    more.onclick = () => openThreadMenu(row.id,row.title);
+    more.onclick = () => openThreadMenu(row.id,row.title,more);
     line.rowKey=key;
     line.append(button,more);
     return line;
@@ -2654,7 +3061,7 @@ function renderList() {
     button.append(name);
     const waiting = rows.filter(r => r.attention).length;
     if (waiting) button.append(node("span",waiting+" 待处理","attention"));
-    else if (rows.some(row=>row.continuous && row.workState==="inProgress")) button.append(node("span","持续","continuous"));
+    else if (rows.some(row=>row.continuous && row.workState==="inProgress")) button.append(node("span",efforts.persistent,"continuous"));
     else if (rows.some(row=>row.workState==="inProgress")) button.append(node("span","进行中","in-work"));
     button.append(node("span",String(rows.length),"folder-count"));
     const inner=node("div","","folder-body");
@@ -2756,7 +3163,10 @@ async function list(append,quiet = false) {
     const result = await api("/api/threads" + (append ? "?cursor=" + encodeURIComponent(nextList) : ""),
       {sync:!append,tag:quiet && listLoaded ? listTag : null,snapshot:listBase});
     if (current !== group || revision !== titleRevision) return;
-    if (!append) lastListRead = Date.now();
+    if (!append) {
+      lastListRead = Date.now();
+      if (!result.same) desktopMode = result.value.desktopMode || "";
+    }
     // Some bridges return an unchanged 200 instead of a conditional 304.
     if (result.same || (quiet && listLoaded && !append &&
         JSON.stringify(result.value)===JSON.stringify(listBase))) {
@@ -2778,8 +3188,18 @@ async function list(append,quiet = false) {
     }
     const extra = quiet && listLoaded && paginated ? [...threads.values()].filter(r=>!firstPage.has(r.id)) : [];
     if (!append) firstPage = new Set(value.threads.map(r=>r.id));
+    const incoming=value.threads.map(row=>{
+      const old=threads.get(row.id);
+      // A send can arrive via the open conversation before the slower list.
+      // Never use tool/progress update times in place of a known activity time.
+      const sentAt=Math.max(row.sentAt || 0,old?.sentAt || 0);
+      const sortAt=Math.max(sentAt,row.replyAt || 0) || old?.sortAt ||
+        (row.replyAt===0 && row.createdAt) || row.updatedAt || 0;
+      return {...row,sentAt,sortAt};
+    });
+    trackReplies(incoming);
     if (!append) threads.clear();
-    for (const row of value.threads) threads.set(row.id,{...row});
+    for (const row of incoming) threads.set(row.id,row);
     for (const row of extra) if (!threads.has(row.id)) threads.set(row.id,row);
     setLayout(value.sidebar,append || extra.length > 0);
     if (!quiet || !listLoaded || !paginated) nextList = value.next;
@@ -2790,7 +3210,9 @@ async function list(append,quiet = false) {
       // Preserve that newer state without touching the server's delta base.
       const row = threads.get(sid);
       if (row && trackedState && trackedState !== headAtStart) {
-        Object.assign(row,trackedState,{continuous:!!headBase?.continuous});
+        const sentAt=Math.max(row.sentAt || 0,trackedState.sentAt || 0);
+        Object.assign(row,trackedState,{continuous:!!headBase?.continuous,sentAt});
+        row.sortAt=Math.max(row.replyAt || 0,sentAt) || row.sortAt;
         if (headBase?.title) row.title=headBase.title;
       }
       $("chatProject").textContent = projects.get(threads.get(sid)?.project) || "";
@@ -2798,8 +3220,7 @@ async function list(append,quiet = false) {
     }
     // A cold start immediately prepares the selected chat's drawer. Avoid
     // sorting and constructing a second list before that selection is known.
-    if (sid || drawerOpen || !threads.size || $("chat").dataset.screen!=="loading") renderList();
-    if (quiet || append) drawerScroll().scrollTop=top;
+    if (sid || drawerOpen || !threads.size || $("chat").dataset.screen!=="loading") reorderList(quiet || append ? top : null);
     locateDrawerThread();
   } catch (err) {
     if (current !== group) return;
@@ -3055,6 +3476,8 @@ function richText(body, text, interactive = true) {
 
 function closeDocument() {
   if (!documentView) return;
+  $("reportRestore").hidden = true;
+  $("reportRestore").removeAttribute("title");
   clearLayout(documentView);
   documentView.request?.abort();
   documentView = null;
@@ -3065,6 +3488,8 @@ function closeDocument() {
   $("documentName").textContent = $("documentState").textContent = "";
   $("documentDownload").removeAttribute("href");
   $("documentRetry").onclick = null;
+  $("desktopReport").hidden=!$("messages").querySelector(".result-main");
+  syncDesktop();
 }
 
 function previewTable(rows) {
@@ -3234,7 +3659,7 @@ function reportComparison(view,data,part) {
 // request a relative media name. The API URL and attachment are parent-owned.
 function localMedia(id) {
   return typeof id==="string" && id.length<=2048 && !/^\/|[\\:\x00-\x1f?#]/.test(id) &&
-    /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mp3|woff2?|[ot]tf)$/i.test(id);
+    /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mp3|ogg|woff2?|[ot]tf)$/i.test(id);
 }
 function clearLayout(view) {
   const layout=view?.layout;
@@ -3275,7 +3700,7 @@ function reportMode(original,note="",recover=false) {
   $("documentNote").textContent=pictures.length ? total+" · 点图单独加载" : note;
   $("documentTools").hidden=!note && !pictures.length;
   if (layout?.ready) {
-    const enabled=original && !offline && !document.hidden && (layout.showImages || autoPhotos());
+    const enabled=original && $("documentViewer").open && !offline && !document.hidden && (layout.showImages || autoPhotos());
     if (recover || enabled!==layout.imagesEnabled) layout.port.postMessage({type:"images",enabled});
     layout.imagesEnabled=enabled;
   }
@@ -3380,7 +3805,9 @@ async function openLayout(view) {
   frame.title=view.label;
   frame.setAttribute("sandbox","allow-scripts");
   frame.referrerPolicy="no-referrer";
-  frame.src="/report-frame.html?v=0.27.0-ui39";
+  // Some reports reveal a hidden tab from location.hash before scrolling.
+  // Keep the chapter inside the sandbox, separate from the chat's thread ID.
+  frame.src="/report-frame.html?v=0.27.0-ui40"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -3401,24 +3828,24 @@ async function openLayout(view) {
             ref.lazy ? [] : [load(id).then(blob=>[id,blob])]));
           if (!active()) return;
           if (initial.some(([,blob])=>!blob)) layout.note="部分资源加载失败，仍可查看正文。";
-          port.postMessage({type:"render",display,initial,auto:autoPhotos(),jump:view.jump});
+          port.postMessage({type:"render",display,initial,auto:$("documentViewer").open && autoPhotos(),jump:view.jump});
         } else if (data.type==="ready") resolve();
         else if (data.type==="failed") reject();
         else if (data.type==="asset" && (valid(data.id) || relative(data.id))) {
           const blob=await load(data.id);
           if (active()) port.postMessage({type:"asset",id:data.id,blob,temporary:layout.temporary.has(data.id)});
-        } else if (layout.ready && !$("reportStage").hidden && data.type==="zoom") {
+        } else if (layout.ready && $("documentViewer").open && !$("reportStage").hidden && data.type==="zoom") {
           const {ids,index}=data;
           if (!Array.isArray(ids) || ids.length>1024 || !Number.isInteger(index) || !ids.every(id=>
               (valid(id) && layout.assets[id].mime.startsWith("image/")) ||
               (ids.length===1 && relative(id) && /\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(id)))) return;
-          showPicture(ids.map(id=>({name:view.label,load:async()=>{
+          showPicture(ids.map(id=>({name:view.label,cached:()=>layout.urls.get(id),load:async()=>{
             const blob=await load(id);
             if (!active() || !blob || !blob.type.startsWith("image/")) throw Error();
             if (!layout.urls.has(id)) layout.urls.set(id,URL.createObjectURL(blob));
             return layout.urls.get(id);
           }})),index);
-        } else if (layout.ready && !$("reportStage").hidden && data.type==="document" && Number.isInteger(data.id)) {
+        } else if (layout.ready && $("documentViewer").open && !$("reportStage").hidden && data.type==="document" && Number.isInteger(data.id)) {
           const ref=view.resources[data.id];
           if (ref?.kind==="document") previewDocument({href:reportResource(view,ref)},"关联文档",ref.format,true);
         }
@@ -3594,7 +4021,7 @@ async function documentPage(page, sheet = documentView.sheet) {
       body.classList.add("plain-text");
       body.textContent = data.text;
     }
-    const note = data.previewOnly && !view.previous ? "仅供预览" :
+    const note = data.mobileCopy ? "手机预览 · 原件在电脑上" : data.previewOnly && !view.previous ? "仅供预览" :
       data.kind === "word" || data.kind === "slide" ? "正文预览 · 图片和原排版请查看原件" :
       data.sheets ? "显示单元格保存的值，横滑可查看更多列" : "";
     $("documentNote").textContent = note;
@@ -3631,7 +4058,8 @@ async function documentPage(page, sheet = documentView.sheet) {
     if (!active()) return;
     $("documentDownload").hidden=!!view.previous || err.status!==422 || err.previewOnly || html;
     if (!$("documentDownload").hidden) $("documentDownload").href=view.href;
-    const reason=html && err.status===422 ?
+    const reason=html && err.status===404 && err.message.includes("不在可预览范围") ?
+      "这份报告不在可预览范围内。可让 Codex 在电脑上准备手机预览，再点重试。" : html && err.status===422 ?
       err.message.replace(/请下载原件查看/g,"请在电脑上查看") : err.message;
     status.textContent = request.signal.aborted ? "预览超时，请检查连接后重试。" :
       [403,404,422].includes(err.status) ? reason :
@@ -3642,6 +4070,49 @@ async function documentPage(page, sheet = documentView.sheet) {
   } finally { clearTimeout(timeout); }
 }
 
+// Closing just the dialog leaves the sandboxed frame and its live document
+// attached. Only a different document, explicit close or navigation tears it down.
+function presentDocument(view) {
+  const dialog=$("documentViewer"), html=/^HTML?$/i.test(view.format);
+  const floating=html && !view.full;
+  if (wideChat() && floating) {
+    if ($("findDialog").open) closeFind();
+    if (editingNote) finishNote();
+  }
+  if (dialog.open && dialog.hasAttribute("data-floating")!==floating) dialog.close();
+  dialog.toggleAttribute("data-floating",floating);
+  $("reportMinimize").hidden=$("reportExpand").hidden=!html;
+  $("reportExpand").ariaPressed=String(!!view.full);
+  $("reportExpand").ariaLabel=$("reportExpand").title=view.full ? "退出全屏" : "全屏查看";
+  $("reportRestore").hidden=true;
+  if (html) $("desktopReport").hidden=false;
+  if (!dialog.open) {
+    // Avoid returning focus to the keyboard when the report is minimized.
+    if (document.activeElement?.matches("textarea,input,[contenteditable]")) document.activeElement.blur();
+    if (floating) dialog.show();
+    else dialog.showModal();
+  }
+  syncDesktop();
+  if (view.layout?.ready && !$("reportStage").hidden) reportMode(true,view.layout.note);
+}
+function minimizeReport() {
+  if (!$("documentViewer").open || $("reportMinimize").hidden) return;
+  const follow=atBottom() && canFollow();
+  $("documentViewer").close();
+  const dock=$("reportRestore");
+  dock.title=documentView.label;
+  dock.hidden=false;
+  syncDesktop();
+  if (follow) toBottom();
+  (wideChat() ? $("desktopReport") : dock).focus({preventScroll:true});
+  if (documentView.layout?.ready && !$("reportStage").hidden) reportMode(true,documentView.layout.note);
+}
+$("reportMinimize").onclick=minimizeReport;
+$("reportRestore").onclick=()=>presentDocument(documentView);
+$("reportExpand").onclick=()=>{
+  documentView.full=!documentView.full;
+  presentDocument(documentView);
+};
 function showDocument(view) {
   clearLayout(documentView);
   documentView?.request?.abort();
@@ -3650,10 +4121,12 @@ function showDocument(view) {
   $("documentType").textContent = view.format;
   $("documentName").textContent = view.label;
   $("documentDownload").removeAttribute("href");
-  if (!$("documentViewer").open) $("documentViewer").showModal();
+  presentDocument(view);
   documentPage(view.page);
 }
 function previewDocument(link,label,format,nested=false,jump,mode) {
+  if (!nested && !mode && !$("reportRestore").hidden && documentView?.href===link.href && documentView.jump===jump)
+    return presentDocument(documentView);
   const previous = nested ? documentView : null;
   if (previous) {
     previous.top = $("documentScroll").scrollTop;
@@ -3666,6 +4139,7 @@ $("documentClose").onclick = closeDocument;
 $("documentViewer").oncancel = event => {
   event.preventDefault();
   if (documentView?.previous) showDocument(documentView.previous);
+  else if (!$("reportMinimize").hidden) minimizeReport();
   else closeDocument();
 };
 $("documentPrev").onclick = () => documentPage(documentView.page-1);
@@ -3680,57 +4154,242 @@ function closePreview() {
   closeChanges();
   closeUndo();
   stopSpeaking();
+  closePlayback();
   closePicture();
   closeDocument();
 }
 let gallery = null;
 const pictureStage = $("pictureStage"), touches = new Map();
 let pan, pinch, lastTap;
-function clearPicture() {
-  gallery = null;
+// Paging moves the track. Zooming and panning stay local to each image.
+const pictureTrack = $("pictureTrack");
+const picturePitch = ()=>pictureStage.clientWidth+12;
+const pictureOffset = x=>"translate3d("+x+"px,0,0)";
+const pictureReducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
+let peer, pictureMotion;
+function dropPeer() {
+  if (!peer) return;
+  peer.img.onload=peer.img.onerror=null;
+  peer.frame.remove();
+  peer=null;
+}
+function resetTrack() {
+  pictureMotion?.cancel();
+  pictureMotion=null;
+  dropPeer();
+  pictureTrack.style.transform="";
+  delete pictureTrack.dataset.waiting;
+}
+function settleTrack(from) {
+  pictureMotion?.cancel();
+  if (Math.abs(from)<1 || pictureReducedMotion?.matches || !pictureTrack.animate) return resetTrack();
+  pictureTrack.style.transform="";
+  const duration=180+110*Math.min(1,Math.abs(from)/picturePitch());
+  const move=pictureMotion=pictureTrack.animate(
+    [{transform:pictureOffset(from)},{transform:pictureOffset(0)}],
+    {duration,easing:"cubic-bezier(.28,.38,.32,1)"});
+  move.onfinish=()=>{ if (move===pictureMotion) resetTrack(); };
+}
+function fitPicture(frame,img) {
+  frame.style.setProperty("--ratio",img.naturalWidth/img.naturalHeight);
+  img.hidden=false;
+}
+function sidePicture(step) {
+  const item=gallery.items[gallery.index+step];
+  if (item && peer?.item===item) return peer;
+  dropPeer();
+  if (!item) return;
+  const frame=node("div","","report-frame"), img=node("img");
+  frame.setAttribute("aria-hidden","true");
+  frame.style.translate=step*picturePitch()+"px";
+  img.draggable=false;
+  img.alt="";
+  img.hidden=true;
+  frame.append(img);
+  pictureTrack.append(frame);
+  peer={frame,img,item};
+  // Only reuse local or already requested data while the gesture can be cancelled.
+  const preview=()=>{
+    if (peer?.img!==img) return;
+    const url=item.local || item.url || item.cached?.();
+    if (url) {
+      img.onload=()=>fitPicture(frame,img);
+      img.src=url;
+    }
+  };
+  if (item.request) item.request.then(preview);
+  else preview();
+  return peer;
+}
+function switchFrames(step,offset) {
+  // Reversing a button or keyboard step should start where the last one is now.
+  if ((pictureMotion || pictureTrack.hasAttribute("data-waiting")) && peer?.item===gallery.items[gallery.index+step]) {
+    offset=pictureTrack.getBoundingClientRect().left-pictureStage.getBoundingClientRect().left;
+  }
+  const next=sidePicture(step), frame=$("pictureFrame"), img=$("previewImage");
+  if (gallery.scale>1) {
+    // Keep a zoomed photo inside its old viewport as it slides away.
+    const bounds=frame.getBoundingClientRect(), stage=pictureStage.getBoundingClientRect();
+    const inset=px=>Math.max(0,px/gallery.scale)+"px";
+    frame.style.clipPath="inset(0 "+inset(bounds.right-stage.right)+" 0 "+inset(stage.left-bounds.left)+")";
+  }
+  pictureMotion?.cancel();
+  pictureMotion=null;
+  img.onload=img.onerror=null;
+  frame.removeAttribute("id");
+  img.removeAttribute("id");
+  frame.setAttribute("aria-hidden","true");
+  frame.style.translate=-step*picturePitch()+"px";
+  peer={frame,img,item:gallery.items[gallery.index]};
+  next.frame.id="pictureFrame";
+  next.frame.removeAttribute("aria-hidden");
+  next.frame.style.translate="";
+  next.frame.style.clipPath="";
+  next.img.id="previewImage";
+  // Rebase both frames at once so the exact pixels under the finger stay put.
+  const from=offset+step*picturePitch();
+  pictureTrack.style.transform=pictureOffset(from);
+  pictureTrack.dataset.waiting="";
+  return from;
+}
+function describeImageError(problem,item) {
+  const {code,title,help,status}=problem;
+  const label=(status ? "HTTP "+status+" · " : "")+code;
+  $("previewState").textContent=title;
+  $("imageHelp").textContent=help;
+  $("imageCode").textContent=label;
+  $("imageIssue").hidden=false;
+  $("retryImage").hidden=$("copyImageError").hidden=false;
+
+  // Keep only short record identifiers. Never copy a filename, URL, headers
+  // or the text of a conversation, even for a proxy's custom error response.
+  const lines=["漫游终端 · 图片诊断",title+" · "+label];
+  const location=item.report || item.load ? "报告配图" : item.local ? "本地预览" : "会话图片";
+  const trace=[location];
+  if (item.link?.href) {
+    const url=new URL(item.link.href), params=url.searchParams;
+    const thread=url.pathname.split("/")[3];
+    for (const [name,id] of [["会话",thread],["轮次",params.get("turn")],["消息",params.get("item")]]) {
+      if (id && sessionId.test(id)) trace.push(name+"尾号 "+id.slice(-8));
+    }
+    const n=params.get("index");
+    if (/^\d{1,6}$/.test(n)) trace.push("附件 "+(Number(n)+1));
+  }
+  if (gallery.items.length>1) trace.push("第 "+(gallery.index+1)+"/"+gallery.items.length+" 张");
+  const version=document.querySelector('script[src^="/app.js"]')?.src;
+  const build=version && new URL(version).searchParams.get("v");
+  lines.push(trace.join(" · "),new Date().toISOString());
+  if (build && /^[0-9.]+-ui\d+(?:-\d+)?$/.test(build)) lines.push("网页 "+build);
+  $("imageDetails").textContent=lines.join("\n");
+}
+$("copyImageError").onclick=async()=>{
+  const current=gallery, button=$("copyImageError"), details=$("imageDetails");
+  try {
+    await navigator.clipboard.writeText(details.textContent);
+    if (current===gallery) button.textContent="已复制";
+  } catch {
+    if (current!==gallery) return;
+    details.hidden=false;
+    button.textContent="长按下方文字复制";
+    const range=document.createRange();
+    range.selectNodeContents(details);
+    const selection=window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    details.scrollIntoView({block:"nearest"});
+  }
+};
+function resetPictureControls() {
+  gallery?.controller?.abort();
+  if (gallery?.manualUrl) URL.revokeObjectURL(gallery.manualUrl);
+  $("imageIssue").hidden=$("imageDetails").hidden=$("copyImageError").hidden=true;
+  $("imageCode").textContent=$("imageHelp").textContent=$("imageDetails").textContent="";
+  $("copyImageError").textContent="复制诊断";
   touches.clear();
   pan = pinch = lastTap = null;
-  const img = $("previewImage");
-  img.onload = img.onerror = null;
-  img.removeAttribute?.("src");
-  img.hidden = true;
-  $("pictureFrame").querySelector?.("svg")?.remove();
-  $("pictureFrame").removeAttribute?.("style");
   $("toggleOverlay").hidden = $("retryImage").hidden = $("openImage").hidden = true;
   $("toggleOverlay").onclick = null;
   $("openImage").removeAttribute?.("href");
-  $("previewName").textContent = img.alt = "";
+  $("previewName").textContent = "";
+}
+function clearPicture() {
+  if (gallery) resetTrack();
+  resetPictureControls();
+  gallery = null;
+  const img = $("previewImage");
+  img.onload = img.onerror = null;
+  img.removeAttribute?.("src");
+  img.alt = "";
+  img.hidden = true;
+  $("pictureFrame").querySelector?.("svg")?.remove();
+  $("pictureFrame").removeAttribute?.("style");
 }
 function closePicture() {
   clearPicture();
   if ($("viewer").open) $("viewer").close();
 }
 
+function pictureItems(parent) {
+  // Work screenshots can arrive in separate messages. Follow chat order,
+  // but keep reports separate and skip their hidden slides.
+  return [...parent.querySelectorAll("a.file")].map(a=>photos.get(a))
+    .filter(photo=>photo && (!photo.report || photo.link.getClientRects().length));
+}
 function previewImage(link,name,local) {
-  const parent = link.closest?.("article,.report");
-  const items = parent ? [...parent.querySelectorAll("a.file")].filter(a=>photos.has(a) && a.getClientRects().length)
-    .map(a=>({link:a,name:photos.get(a).name})) : [];
+  const parent = link.closest?.("#messages,.report");
+  const items = parent ? pictureItems(parent) : [];
   const index = items.findIndex(item=>item.link === link);
   if (index < 0) showPicture([{link,name,local}],0);
   else showPicture(items,index);
 }
-async function showPicture(items,index) {
-  if (!items[index]) return;
-  clearPicture();
-  const current = gallery = {items,index,x:0,y:0,scale:1};
-  const {link,name,local,load} = items[index], photo = photos.get(link);
-  const img = $("previewImage"), count = items.length;
-  $("previewName").textContent = img.alt = name;
-  $("previewState").textContent = "正在读取图片…";
+function picturePosition(items,index) {
+  const count = items.length;
+  const changed = gallery.index !== index || gallery.items.length !== count;
+  gallery.items = items;
+  gallery.index = index;
+  if (!changed) return;
   $("pictureCount").textContent = count > 1 ? (index+1)+" / "+count : "";
   $("prevImage").hidden = $("nextImage").hidden = count < 2;
   $("prevImage").disabled = !index;
   $("nextImage").disabled = index === count-1;
+}
+function refreshChatPictures(box) {
+  if (!gallery) return;
+  const photo = photos.get(gallery.items[gallery.index].link);
+  if (!photo || photo.report) return;
+  // A streaming update can rebuild a card. Its attachment URL stays stable.
+  const items = pictureItems(box);
+  const index = items.findIndex(item=>item.link.href === photo.link.href);
+  if (index < 0) return closePicture();
+  if (photo.request && photo !== items[index] && $("previewImage").hidden) return showPicture(items,index);
+  picturePosition(items,index);
+}
+async function showPicture(items,index,step=0,offset=0) {
+  if (!items[index]) return;
+  let from=0;
+  if (step && !pictureReducedMotion?.matches) {
+    from=switchFrames(step,offset);
+    resetPictureControls();
+  } else clearPicture();
+  const current = gallery = {x:0,y:0,scale:1};
+  picturePosition(items,index);
+  const {link,name,local,load} = items[index], photo = photos.get(link);
+  const img = $("previewImage");
+  $("previewName").textContent = img.alt = name;
+  $("previewState").textContent = "正在读取图片…";
   $("zoomImage").hidden = true;
+  const arrive=()=>{
+    img.onload=img.onerror=null;
+    if (pictureTrack.hasAttribute("data-waiting")) {
+      delete pictureTrack.dataset.waiting;
+      settleTrack(from);
+    }
+  };
   img.onload = () => {
     if (gallery !== current) return;
-    img.hidden = false;
-    $("pictureFrame").style.setProperty("--ratio",img.naturalWidth/img.naturalHeight);
+    arrive();
+    fitPicture($("pictureFrame"),img);
+    $("pictureFrame").querySelector("svg")?.remove();
     $("zoomImage").hidden = false;
     zoomPicture(1);
     if (photo?.overlay) {
@@ -3744,35 +4403,57 @@ async function showPicture(items,index) {
     }
     $("openImage").hidden = !link;
     $("previewState").textContent = "";
+    if (photo && !photo.url && photo.problem) {
+      photo.failed=photo.problem=null;
+      delete link.dataset.failed;
+      photo.info.textContent="点按查看";
+    }
   };
-  img.onerror = () => {
-    if (gallery !== current) return;
-    $("previewState").textContent = photo?.failed==="unavailable" ? photo.info.textContent :
-      "图片暂时无法显示，请检查连接或原文件。";
-    $("retryImage").hidden = false;
+  const fail=problem=>{
+    if (gallery!==current) return;
+    arrive();
+    img.hidden=true;
+    if (photo && !photo.url && !photo.request) photoFailed(photo,problem);
+    describeImageError(problem,items[index]);
   };
-  if (link) $("openImage").href = photo?.report || local || load ? link.href+"&image=1" : link.href;
+  img.onerror=()=>fail(imageProblem({fileCode:"decode",status:local ? 0 : 200}));
+  if (link) $("openImage").href = photo?.report || link.dataset?.previewOnly || local || load ? link.href+"&image=1" : link.href;
   if (!$("viewer").open) {
     $("viewer").showModal();
     $("closeViewer").focus({preventScroll:true});
+  }
+  if (img.hasAttribute("src")) {
+    if (img.complete) img.naturalWidth ? img.onload() : img.onerror();
+    return;
   }
   if (load) {
     try {
       const url = await load();
       if (gallery === current) img.src = url;
-    } catch { if (gallery === current) img.onerror(); }
+    } catch (err) { fail(imageProblem(err)); }
     return;
   }
   if (photo && !photo.url && !photo.request && autoPhotos()) loadPhoto(photo,true);
   if (photo?.request) {
     await photo.request;
     if (gallery!==current) return;
-    if (!photo.url) return img.onerror();
+    if (!photo.url) return fail(photo.problem || imageProblem({fileCode:"network",temporary:true}));
   }
-  if (gallery === current) img.src = local || photo?.url || link.href+"&image=1";
+  if (local || photo?.url) {
+    img.src=local || photo.url;
+    return;
+  }
+  // On tap-only networks the browser's <img> error event hides the status.
+  // Fetch just the selected picture and release it when the viewer moves on.
+  current.controller=new AbortController();
+  try {
+    const {blob}=await mediaRead(link.href+"&image=1",current.controller.signal,{retry:false});
+    if (gallery===current) img.src=current.manualUrl=URL.createObjectURL(blob);
+  } catch (err) { fail(imageProblem(err)); }
 }
 function zoomPicture(scale,x=0,y=0) {
   if (!gallery || $("previewImage").hidden) return;
+  if (scale>1 && pictureMotion) resetTrack();
   const frame = $("pictureFrame");
   scale = Math.min(5,Math.max(1,scale));
   const limit = (value,size,space)=>{
@@ -3786,8 +4467,8 @@ function zoomPicture(scale,x=0,y=0) {
   $("zoomImage").ariaPressed = String(scale > 1);
   $("zoomImage").ariaLabel = scale > 1 ? "还原图片" : "放大图片";
 }
-function changePicture(step) {
-  if (gallery) showPicture(gallery.items,gallery.index+step);
+function changePicture(step,offset=0) {
+  if (gallery) showPicture(gallery.items,gallery.index+step,step,offset);
 }
 $("closeViewer").onclick = closePicture;
 $("viewer").oncancel = closePicture;
@@ -3795,31 +4476,36 @@ $("retryImage").onclick = ()=>changePicture(0);
 $("prevImage").onclick = ()=>changePicture(-1);
 $("nextImage").onclick = ()=>changePicture(1);
 $("zoomImage").onclick = ()=>zoomPicture(gallery.scale > 1 ? 1 : 2.5);
-// Some touch browsers suppress the synthetic click immediately after panning.
-$("zoomImage").ontouchend = event=>{
-  if (event.touches.length || !event.cancelable) return;
-  event.preventDefault();
-  const point = event.changedTouches[0];
-  if (document.elementFromPoint(point.clientX,point.clientY)?.closest("#zoomImage")) $("zoomImage").click();
-};
-$("viewer").onkeydown = event=>{
+// Some touch browsers suppress the synthetic click immediately after a swipe.
+for (const button of [$("zoomImage"),$("prevImage"),$("nextImage"),$("closeViewer")]) {
+  button.ontouchend = event=>{
+    if (event.touches.length || !event.cancelable) return;
+    event.preventDefault();
+    const point = event.changedTouches[0];
+    if (button.contains(document.elementFromPoint(point.clientX,point.clientY))) button.click();
+  };
+}
+// At either end the focused arrow becomes disabled and key events go to body.
+document.addEventListener("keydown",event=>{
+  if (!gallery || !$("viewer").open || event.defaultPrevented || event.isComposing) return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
     changePicture(event.key === "ArrowRight" ? 1 : -1);
   }
-};
+});
 function pinchPosition() {
   const [a,b] = touches.values(), rect = pictureStage.getBoundingClientRect();
   return {distance:Math.max(1,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)),
     x:(a.clientX+b.clientX-rect.left-rect.right)/2, y:(a.clientY+b.clientY-rect.top-rect.bottom)/2};
 }
 pictureStage.onpointerdown = event=>{
-  if (!gallery || event.target.closest("button") || event.button !== 0) return;
+  if (!gallery || event.target.closest("button,#imageDetails") || event.button !== 0) return;
   pictureStage.setPointerCapture(event.pointerId);
   touches.set(event.pointerId,event);
   if (touches.size === 1) {
-    pan = {x:event.clientX,y:event.clientY,left:gallery.x,top:gallery.y};
+    pan = {x:event.clientX,y:event.clientY,left:gallery.x,top:gallery.y,offset:0};
   } else if (touches.size === 2) {
+    resetTrack();
     pan = lastTap = null;
     pinch = {...pinchPosition(),scale:gallery.scale,left:gallery.x,top:gallery.y};
   }
@@ -3832,23 +4518,46 @@ pictureStage.onpointermove = event=>{
     zoomPicture(pinch.scale*factor,current.x+(pinch.left-pinch.x)*factor,current.y+(pinch.top-pinch.y)*factor);
   } else if (pan && gallery.scale > 1) {
     zoomPicture(gallery.scale,pan.left+event.clientX-pan.x,pan.top+event.clientY-pan.y);
+  } else if (pan && gallery.items.length>1 && !pictureReducedMotion?.matches) {
+    const dx=event.clientX-pan.x;
+    if (!pan.dragging) {
+      if (Math.abs(dx)<Math.max(6,Math.abs(event.clientY-pan.y)*1.2)) return;
+      if (pictureMotion) {
+        pan.offset=pictureTrack.getBoundingClientRect().left-pictureStage.getBoundingClientRect().left;
+        pictureMotion.cancel();
+        pictureMotion=null;
+      }
+      if (pictureTrack.hasAttribute("data-waiting")) resetTrack();
+      pan.dragging=true;
+      pan.pitch=picturePitch();
+      lastTap=null;
+    }
+    const pitch=pan.pitch;
+    const x=dx+pan.offset*Math.max(0,1-Math.abs(dx)/pitch);
+    // Pull against the end of the gallery with diminishing resistance.
+    pan.travel=sidePicture(x<0 ? 1 : -1) ? Math.max(-pitch,Math.min(pitch,x)) : x/(3+Math.abs(x)/60);
+    pictureTrack.style.transform=pictureOffset(pan.travel);
   }
 };
 pictureStage.onpointerup = pictureStage.onpointercancel = event=>{
   if (!gallery || !touches.delete(event.pointerId)) return;
   const start = pan;
   pan = pinch = null;
-  if (!start || touches.size || event.type === "pointercancel") return;
+  if (!start || touches.size) return;
   const dx = event.clientX-start.x, dy = event.clientY-start.y;
-  if (Math.hypot(dx,dy) < 12) {
+  const step=dx<0 ? 1 : -1;
+  if (event.type!=="pointercancel" && gallery.scale===1 && Math.abs(dx)>Math.max(48,Math.abs(dy)*1.5)
+      && gallery.items[gallery.index+step]) {
+    changePicture(step,start.travel || 0);
+  } else if (start.dragging) {
+    settleTrack(start.travel);
+  } else if (event.type!=="pointercancel" && Math.hypot(dx,dy) < 12) {
     if (lastTap && event.timeStamp-lastTap.timeStamp < 320 &&
         Math.hypot(lastTap.clientX-event.clientX,lastTap.clientY-event.clientY) < 32) {
       const rect = pictureStage.getBoundingClientRect();
       zoomPicture(gallery.scale > 1 ? 1 : 2.5,1.5*((rect.left+rect.right)/2-event.clientX),1.5*((rect.top+rect.bottom)/2-event.clientY));
       lastTap = null;
     } else lastTap = event;
-  } else if (gallery.scale === 1 && Math.abs(dx) > Math.max(48,Math.abs(dy)*1.5)) {
-    changePicture(dx < 0 ? 1 : -1);
   }
 };
 
@@ -3876,14 +4585,81 @@ async function downloadFile(link) {
     notice();
   } catch (err) {
     if (current !== group || !link.isConnected) return;
-    info.textContent = err.status === 404 ? "暂不可用" : "重试";
+    info.textContent = err.fileCode==="missing_file" ? "找不到原文件" :
+      Object.hasOwn(imageProblems,err.fileCode) ? imageProblems[err.fileCode][0] :
+      err.status === 404 ? "找不到附件" : "重试";
     notice(err.message,err.status === 404 ? null : ()=>downloadFile(link));
   } finally { link.ariaBusy = "false"; }
+}
+
+let playback;
+function closePlayback() {
+  if (!playback) return;
+  const {link,box,player}=playback;
+  playback=null;
+  player.onerror=null;
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
+  box.remove();
+  link.hidden=false;
+  link.ariaExpanded="false";
+  $("chat").removeAttribute("data-media-overlap");
+}
+
+function placePlayback() {
+  const rect=playback.box.getBoundingClientRect();
+  const bottom=$("history").getBoundingClientRect().bottom;
+  // Four 44px navigation buttons above the 64px jump bar.
+  $("chat").toggleAttribute("data-media-overlap",rect.top<bottom && rect.bottom>bottom-(4*44+64));
+}
+
+function togglePlayback(link,label,kind,original) {
+  const previous=playback?.link;
+  closePlayback();
+  if (link===previous) return;
+  stopSpeaking();
+  const box=node("div","","media-player"), bar=node("div","","media-bar");
+  const player=node(kind), status=node("div","","media-status");
+  const save=node("a");
+  save.href=original;
+  save.append(node("span","下载"));
+  save.ariaLabel="下载原件";
+  save.onclick=event=>{event.preventDefault(); downloadFile(save);};
+  bar.append(node("strong",label),link.dataset.previewOnly ? node("small","手机预览") : save,
+    replyButton("关闭播放器",closePlayback,"close"));
+  player.controls=true;
+  player.playsInline=true;
+  player.onplay=stopSpeaking;
+  player.onloadedmetadata=()=>{if (playback?.player===player) placePlayback();};
+  player.setAttribute("controlslist","nodownload");
+  player.ariaLabel=label;
+  status.setAttribute("role","status");
+  player.onerror=()=>{
+    status.textContent=player.error?.code===2 ? "连接中断，点按重试。" : "当前浏览器无法播放此文件。";
+    status.append(replyButton("重试",play));
+  };
+  function play() {
+    status.replaceChildren();
+    player.src=link.href;
+    player.play().catch(err=>{
+      if (err.name==="NotAllowedError") status.textContent="点播放器里的播放键开始。";
+    });
+  }
+  box.append(bar,player,status);
+  (link.closest("p,.table-wrap") || link).after(box);
+  link.hidden=link.classList.contains("attachment");
+  link.ariaExpanded="true";
+  playback={link,box,player};
+  play();
+  box.scrollIntoView({block:"nearest"});
+  placePlayback();
 }
 
 function fileBadge(label,hint) {
   const ext = (hint?.format || label.split(".").pop()).toLowerCase();
   const kind = hint?.kind === "link" ? "link" : hint?.kind === "image" ? "photo" :
+    hint?.kind==="audio" || hint?.kind==="video" ? "play" :
     /^(csv|xlsx?)$/.test(ext) ? "grid" : /^html?$/.test(ext) ? "page" :
     /^(zip|rar|7z|tar|gz)$/.test(ext) ? "zip" : "doc";
   const badge = node("span","","file-icon "+(ext === "pdf" ? "pdf" : kind));
@@ -3891,25 +4667,89 @@ function fileBadge(label,hint) {
   return badge;
 }
 
+function replyLink(label,href) {
+  const link=node("a",label,"reply-link");
+  link.href=href;
+  if (!href.startsWith("#")) {
+    link.target="_blank";
+    link.rel="noopener noreferrer";
+    link.referrerPolicy="no-referrer";
+  }
+  return link;
+}
+
+function linkReplyText(body) {
+  // Only scan prose. Keep code examples, formulae and existing links intact.
+  const walk=document.createTreeWalker(body,NodeFilter.SHOW_TEXT), nodes=[];
+  while (walk.nextNode()) {
+    const text=walk.currentNode;
+    if (text.data.includes("://") && !text.parentElement.closest("a,button,pre,code,.math-block,.math-inline,.computer-link"))
+      nodes.push(text);
+  }
+  const links=/(?<![\w@.\/:+-])(?:codex:\/\/threads\/([\da-f-]{36})\/?(?![\w/?#-])|https?:\/\/[^\s<>"'`\\，。；、！？：‘’“”《》【】（）\u0000-\u001f]+)/gi;
+  for (const text of nodes) {
+    const parts=[], source=text.data;
+    let start=0;
+    for (const hit of source.matchAll(links)) {
+      let label=hit[0], href;
+      if (hit[1]) {
+        const id=hit[1].toLowerCase();
+        if (!sessionId.test(id)) continue;
+        href="#"+id;
+      } else {
+        label=label.replace(/[.,;:!?*]+$/,"");
+        // Keep parentheses in URLs such as /wiki/Name_(topic).
+        for (const [open,close] of ["()","[]","{}"]) {
+          let extra=label.split(close).length-label.split(open).length;
+          while (extra>0 && label.endsWith(close)) {
+            label=label.slice(0,-1);
+            extra--;
+          }
+        }
+        let url;
+        try { url=new URL(label); } catch { continue; }
+        if (url.username || url.password || /^(?:localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0)\.?$/i.test(url.hostname)) continue;
+        href=url.href;
+      }
+      parts.push(source.slice(start,hit.index),replyLink(label,href));
+      start=hit.index+label.length;
+    }
+    if (parts.length) text.replaceWith(...parts,source.slice(start));
+  }
+}
+
 function attachmentLink(href,label,hint,report = false, hasReport = false) {
   if (hint?.kind==="computer" || (hint?.kind==="link" && /^(?:127(?:\.\d+){1,3}|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(hint.host)))
     return node("span",hasReport ? "电脑临时链接 · 请打开 HTML 报告" : "此链接仅在电脑上可用，请让 Codex 附上 HTML 文件。","computer-link");
   if (readOnly || hint?.kind === "unavailable")
     return node("span",label + (readOnly ? "" : " · 请在电脑查看"),"file");
+  if (hint?.kind==="thread" && sessionId.test(hint.id)) return replyLink(label,"#"+hint.id);
   const link = node("a","","file");
   link.title = label;
+  if (hint?.previewOnly) link.dataset.previewOnly="true";
   if (!report) {
     link.dataset.kind = hint?.kind || "file";
     link.append(fileBadge(label,hint));
   }
   link.append(node("span",label,"file-name"));
+  const playable = hint?.kind==="audio" || hint?.kind==="video";
+  const showFormat = playable && !label.toUpperCase().includes(hint.format);
   const info = hint?.kind === "link" ? hint.host + " ↗" : hint?.kind === "document" ?
-    hint.format+" 预览" : hint?.kind === "image" ? "点按查看" : "下载";
+    hint.format+" 预览" : playable ? (showFormat ? hint.format : "播放") : hint?.kind === "image" ? "点按查看" : "下载";
   link.append(node("small",info));
   link.href = href;
   link.rel = "noopener noreferrer";
   if (hint?.kind === "link") link.target = "_blank";
-  else if (hint?.kind === "image") {
+  else if (playable) {
+    link.classList.add("play-link");
+    link.ariaLabel="播放 "+label+(showFormat ? " "+hint.format : "");
+    link.href += "&play=1";
+    link.ariaExpanded="false";
+    link.onclick=event=>{
+      event.preventDefault();
+      togglePlayback(link,label,hint.kind,href);
+    };
+  } else if (hint?.kind === "image") {
     photos.set(link,{link,name:label,info:link.lastElementChild,report});
     (report ? reportObserver : photoObserver)?.observe(link);
     link.onclick = event => {
@@ -3931,13 +4771,24 @@ function attachmentLink(href,label,hint,report = false, hasReport = false) {
 
 // Use exact ranges supplied by the bridge. A repeated label or a code example
 // must never inherit a different file's action. Offsets count Unicode characters.
-function markFiles(msg) {
+function markFiles(msg,chapters) {
   if (readOnly || !msg.fileSpans?.length || messageText(msg).includes("\uE000")) return msg.text;
   const text = Array.from(msg.text), parts = [];
-  let cursor = 0;
+  let cursor = 0, previous = -1;
   for (const [start,end,index] of msg.fileSpans) {
-    if (start<cursor || start>=end || end>text.length || !msg.files[index]) return msg.text;
-    parts.push(text.slice(cursor,start).join(""),"\uE000"+index+"\uE001");
+    if (start<cursor || start>=end || end>text.length || !msg.files[index]) {
+      chapters?.clear();
+      return msg.text;
+    }
+    const gap = text.slice(cursor,start).join(""), marker = "\uE000"+index+"\uE001";
+    // Collapse only adjacent preview · original pairs. Preserve emphasis
+    // around the title, and use the local document's attachment index.
+    if (chapters && previous>=0 && msg.fileHints?.[index]?.previewIndex===previous &&
+        /^(\*\*)?[ \t　]*[·\u2022][ \t　]*$/.test(gap)) {
+      parts[parts.length-1] = marker + (gap.startsWith("**") ? "**" : "");
+      chapters.set(index,previous);
+    } else parts.push(gap,marker);
+    previous=index;
     cursor=end;
   }
   return parts.join("")+text.slice(cursor).join("");
@@ -3976,7 +4827,7 @@ function insertFiles(body,files) {
   // Keep references within sentences, lists and emphasis exactly where they were.
   for (const p of body.querySelectorAll("p:has(> .inline-ref)")) {
     const children = [...p.childNodes];
-    if (!children.every(n=>n.matches?.("a.inline-ref,br") || n.nodeType === 3 && !n.textContent.trim())) continue;
+    if (!children.every(n=>n.matches?.("a.inline-ref:not(.chapter-link,.reply-link,[data-kind=link]),br") || n.nodeType === 3 && !n.textContent.trim())) continue;
     const attachments = children.filter(n=>n.matches?.("a.inline-ref"));
     const previous = p.previousElementSibling;
     const row = previous?.matches(".attachments") ? previous : node("div","","attachments");
@@ -4030,58 +4881,118 @@ function appendDraft(value) {
 const quoted = value=>value.split("\n").map(line=>"> "+line).join("\n")+"\n\n";
 // Keep excerpts and comments in this tab, scoped like the rest of each draft.
 const noteDrafts=new Map();
-let editingNote=null, selectedQuote="";
-const unfinishedNotes=key=>noteDrafts.get(key)?.some(row=>!row.annotation.trim());
+let editingNote=null, notePick=null, removedNote=null, nativeQuote=null;
+const noteReady=row=>!!(row?.text && row.annotation.trim());
+const unfinishedNotes=key=>noteDrafts.get(key)?.some(row=>!noteReady(row));
+const mayAnnotate=()=>sid && loaded && !readOnly && !$("text").readOnly;
+const noteBody=row=>cards.get(row?.key)?.card.querySelector(".message");
+const noteRow=body=>({key:body?.parentElement.dataset.messageKey,mode:"sentence",marks:[],text:"",annotation:""});
 function chatText() {
   const body=$("text").value.trim(), rows=noteDrafts.get(sid);
   if (!rows) return body;
   // The bridge prepends skill names and a space. Keep the desktop header
   // on a line of its own, even when the same message also binds a skill.
   const label=hasSkills(sid) ? "· "+rows.length+" 条注释\n" : "";
-  const data=JSON.stringify(rows).replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
+  const data=JSON.stringify(rows,["text","annotation"]).replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
   return label+"# Response annotations:\n以下是用户对先前回复的注释。text 是引用的原文，annotation 是用户的意见。\n"+
     "<response-annotations>\n"+data+"\n</response-annotations>\n\n## My request:"+(body ? "\n"+body : "");
 }
+// The editable row itself joins the draft as soon as a quote or comment exists.
+// Only text and annotation cross the bridge. A browser selection alone never joins it.
+function keepNote(row) {
+  const rows=noteDrafts.get(sid) || [];
+  if (row.text || row.annotation.trim()) {
+    if (!rows.includes(row)) noteDrafts.set(sid,[...rows,row]);
+  } else if (rows.includes(row)) dropNote(row);
+}
+function dropNote(row) {
+  const rows=noteDrafts.get(sid).filter(item=>item!==row);
+  if (rows.length) noteDrafts.set(sid,rows); else noteDrafts.delete(sid);
+}
 function showNotes(locked) {
-  const rows=noteDrafts.get(sid), picks=$("notePicks");
-  if (picks.rows===rows && picks.editing===editingNote && picks.locked===locked) return;
-  picks.rows=rows; picks.editing=editingNote; picks.locked=locked;
+  const rows=noteDrafts.get(sid), picks=$("notePicks"), row=editingNote;
+  const editor=$("noteEditor"), field=$("noteText"), source=$("noteSource");
+  const picked=!!row?.text, written=!!row?.annotation.trim(), ready=noteReady(row);
+  editor.hidden=!row;
+  syncDesktop();
+  $("noteCard").hidden=!(picked || written);
+  $("notePrompt").hidden=picked || !row;
+  $("noteAll").hidden=!row?.key || !noteBody(row);
+  $("noteGuide").textContent=row?.mode==="exact" ? "选中原文，再点「注释所选」" : "点原文，可多选，再点取消";
+  $("noteHide").textContent=written ? "收起" : "取消";
+  $("noteRemove").textContent=written ? "移除" : "清除";
+  $("noteDone").hidden=!ready;
+  const units=row?.mode==="paragraph" ? " 段" : " 句";
+  const count=picked && row.marks.length && notePick?.count ? notePick.count+units :
+    picked ? [...row.text].length+" 字" : "";
+  const status=ready ? count+" · 待发" : written ? "补选原文" : count;
+  if ($("noteTip").textContent!==status) $("noteTip").textContent=status;
+  $("noteTip").dataset.ready=String(ready);
+  for (const btn of $("noteModes").children) {
+    btn.setAttribute("aria-pressed",String(btn.dataset.mode===row?.mode));
+    btn.disabled=locked || !noteBody(row) && btn!==$("noteExact");
+  }
+  field.readOnly=$("noteRemove").disabled=$("noteDone").disabled=$("noteAll").disabled=locked;
+  if (field.value!==(row?.annotation || "")) field.value=row?.annotation || "";
+  const quote=row?.text || (written ? "重新选取原文，评论会保留" : "");
+  if (source.textContent!==quote) {
+    source.textContent=quote;
+    source.ariaExpanded="false";
+    source.scrollTop=0;
+  }
+  $("noteUndo").hidden=!removedNote || locked;
+  if (picks.rows===rows && picks.editing===row && picks.locked===locked) return;
+  picks.rows=rows; picks.editing=row; picks.locked=locked;
   picks.replaceChildren();
-  const editor=$("noteEditor"), field=$("noteText");
-  const index=rows?.indexOf(editingNote) ?? -1;
-  editor.hidden=index<0;
-  field.readOnly=$("noteRemove").disabled=locked;
-  if (field.value!==(editingNote?.annotation || "")) field.value=editingNote?.annotation || "";
-  $("noteSource").textContent=editingNote?.text || "";
-  if (index>=0) $("noteLabel").textContent="注释 "+(index+1);
-  rows?.forEach((row,i)=>{
-    if (i===index) return;
+  rows?.forEach((item,i)=>{
+    if (item===row) return;
     const edit=node("button");
     edit.type="button"; edit.disabled=locked;
     edit.setAttribute("aria-controls","noteEditor");
-    edit.append(node("b","注释 "+(i+1)),node("span",row.annotation.trim() || "待填写"));
-    edit.onclick=()=>openNote(row);
+    edit.append(node("b",noteReady(item) ? "注释 "+(i+1) : item.text ? "待评论" : "待选原文"),
+      node("span",item.annotation.trim() || item.text));
+    edit.title="点按编辑注释 "+(i+1);
+    edit.insertAdjacentHTML("beforeend",'<svg aria-hidden="true"><use href="#i-pencil"/></svg>');
+    edit.onclick=()=>openNote(item);
     picks.append(edit);
   });
 }
+function closeNoteEditor() {
+  if (!editingNote) return;
+  $("noteText").blur();
+  stopNotePick();
+  editingNote=null;
+}
+function finishNote(cancel=false) {
+  if (!editingNote) return;
+  if (cancel && !editingNote.annotation.trim() && editingNote.text && mayAnnotate()) dropNote(editingNote);
+  closeNoteEditor();
+  watchBack();
+  updateComposer();
+  fitText();
+}
 function openNote(row) {
-  if (!sid || !loaded || readOnly || $("text").readOnly) return;
+  if (!mayAnnotate()) return;
   closeEditing();
   closeReply();
+  if (wideChat()) {
+    if ($("findDialog").open) closeFind();
+    minimizeReport();
+  }
+  clearNativeQuote();
   window.getSelection()?.removeAllRanges();
-  clearQuote();
-  if (!noteDrafts.get(sid)?.includes(row)) noteDrafts.set(sid,[...(noteDrafts.get(sid)||[]),row]);
+  if (editingNote && editingNote!==row) finishNote();
+  else stopNotePick();
   editingNote=row;
+  keepNote(row);
+  startNotePick(row);
   watchBack();
   sendHint();
   updateComposer();
-  $("noteSource").scrollTop=0;
-  $("noteText").focus({preventScroll:true});
-  $("noteText").scrollIntoView({block:"nearest"});
 }
-function addNote(source) {
+function addNote(source,body,range) {
   if (!source.trim()) return;
-  if (!sid || !loaded || readOnly || $("text").readOnly) {
+  if (!mayAnnotate()) {
     $("replyHint").textContent="输入框暂时不可用，请稍后重试。";
     return;
   }
@@ -4090,52 +5001,281 @@ function addNote(source) {
     if ($("replySheet").hidden) sendHint(msg,true); else $("replyHint").textContent=msg;
     return;
   }
-  openNote({text:source,annotation:""});
-}
-function finishNote(remove=false) {
-  if (!editingNote) return;
-  if (remove && !$("noteText").readOnly) {
-    const rows=noteDrafts.get(sid).filter(row=>row!==editingNote);
-    if (rows.length) noteDrafts.set(sid,rows); else noteDrafts.delete(sid);
-  }
-  editingNote=null;
-  watchBack();
-  updateComposer();
+  const row=editingNote && (!editingNote.text || !editingNote.annotation.trim()) ? editingNote : noteRow(body);
+  if (body) row.key=body.parentElement.dataset.messageKey;
+  Object.assign(row,{mode:"exact",marks:[],text:source});
+  openNote(row);
+  if (range && !range.collapsed && globalThis.Highlight && CSS.highlights)
+    CSS.highlights.set("note-range",new Highlight(range));
 }
 $("noteText").oninput=()=>{
   if (!editingNote || $("noteText").readOnly) return;
   editingNote.annotation=$("noteText").value;
+  keepNote(editingNote);
   updateComposer();
 };
-$("noteDone").onclick=()=>finishNote();
-$("noteRemove").onclick=()=>finishNote(true);
-function clearQuote() {
-  selectedQuote="";
-  $("noteSelection").hidden=true;
-  const preview=$("noteSelection").lastElementChild;
-  if (preview) preview.textContent="";
-}
+$("noteSource").onclick=()=>{
+  const source=$("noteSource");
+  source.ariaExpanded=String(source.ariaExpanded!=="true");
+  source.scrollTop=0;
+  revealNoteAnchor();
+};
+$("noteHide").onclick=()=>finishNote(true);
+$("noteDone").onclick=()=>{
+  if (!noteReady(editingNote) || !mayAnnotate()) return;
+  const body=noteBody(editingNote);
+  if (body) openNote({...noteRow(body),mode:editingNote.mode}); else finishNote();
+};
+$("noteRemove").onclick=()=>{
+  if (!editingNote || !mayAnnotate()) return;
+  const index=noteDrafts.get(sid)?.indexOf(editingNote) ?? -1;
+  if (index>=0) {
+    if (editingNote.annotation.trim()) removedNote={row:editingNote,index};
+    dropNote(editingNote);
+  }
+  closeNoteEditor();
+  watchBack();
+  updateComposer();
+  fitText();
+};
+$("noteUndo").onclick=()=>{
+  if (!removedNote || !mayAnnotate()) return;
+  const {row,index}=removedNote;
+  removedNote=null;
+  const rows=[...(noteDrafts.get(sid)||[])];
+  rows.splice(index,0,row);
+  noteDrafts.set(sid,rows);
+  updateComposer();
+};
+$("noteAll").onclick=()=>{
+  const entry=cards.get(editingNote?.key);
+  if (entry) addNote(messageText(entry.msg),noteBody(editingNote));
+};
+$("noteModes").onclick=event=>{
+  const mode=event.target.dataset.mode;
+  if (!mode || !editingNote || mode===editingNote.mode || !mayAnnotate()) return;
+  window.getSelection()?.removeAllRanges();
+  clearNativeQuote();
+  editingNote.mode=mode;
+  stopNotePick();
+  startNotePick(editingNote);
+  updateComposer();
+};
 function resetNoteView() {
-  editingNote=null;
-  clearQuote();
+  closeNoteEditor();
+  removedNote=null;
+  clearNativeQuote();
   showNotes(true);
   watchBack();
 }
+
+const noteControls="a,button,input,textarea,select,audio,video,.file,.attachments,.media-player,.computer-link,.choice-hint,.code-bar";
+function clearNativeQuote() {
+  nativeQuote=null;
+  $("noteSelection").hidden=true;
+}
+function mathSource(span) {
+  const tex=span.querySelector("annotation")?.textContent;
+  if (!tex) return span.textContent;
+  return span.classList.contains("math-block") ? "\\["+tex+"\\]" : "\\("+tex+"\\)";
+}
+// A native range is only a shortcut. Copy, moving the handles and collapsing
+// the range must not open an editor, hide the draft or change send eligibility.
 document.addEventListener("selectionchange",()=>{
   const selection=window.getSelection?.();
-  if (!sid || readOnly || !loaded || $("text").readOnly || taskPage || drawerOpen || selection?.type!=="Range") return clearQuote();
-  const root=selection.getRangeAt(0).commonAncestorContainer;
-  const el=root.nodeType===1 ? root : root.parentElement;
-  if (!el?.closest("#messages article.codex > .message") || el.closest("button,input,textarea,select,video")) return clearQuote();
-  selectedQuote=selection.toString().trim();
-  const button=$("noteSelection");
-  button.hidden=!selectedQuote;
-  button.lastElementChild.textContent=selectedQuote.slice(0,90);
+  clearNativeQuote();
+  if (!mayAnnotate() || taskPage || drawerOpen || selection?.type!=="Range" ||
+      selection.rangeCount!==1 || document.querySelector("dialog:modal")) return;
+  const range=selection.getRangeAt(0), root=range.commonAncestorContainer;
+  const parent=n=>n.nodeType===1 ? n : n.parentElement;
+  const el=parent(root), body=el?.closest("#messages article.codex > .message");
+  if (!body || !body.parentElement.querySelector(".note-start") || el.closest(noteControls) ||
+      [...el.querySelectorAll(noteControls)].some(control=>range.intersectsNode(control))) return;
+  let text=selection.toString().trim();
+  if (body.querySelector(".katex")) {
+    const exact=range.cloneRange();
+    const a=parent(range.startContainer).closest(".math-inline,.math-block");
+    const b=parent(range.endContainer).closest(".math-inline,.math-block");
+    if (a) exact.setStartBefore(a);
+    if (b) exact.setEndAfter(b);
+    const frag=exact.cloneContents(), math=frag.querySelectorAll(".math-inline,.math-block");
+    if (math.length) {
+      for (const span of math) span.replaceWith(mathSource(span));
+      for (const block of frag.querySelectorAll("p,li,h3,h4,blockquote,pre,th,td")) block.after("\n");
+      text=frag.textContent.trim();
+    }
+  }
+  if (text) {
+    nativeQuote={body,text,range:range.cloneRange()};
+    $("noteSelection").hidden=false;
+  }
 });
-$("noteSelection").onpointerdown=e=>e.preventDefault();
-$("noteSelection").onclick=()=>addNote(selectedQuote);
+$("noteSelection").onpointerdown=event=>event.preventDefault();
+$("noteSelection").onclick=()=>{
+  if (nativeQuote?.body.isConnected) addNote(nativeQuote.text,nativeQuote.body,nativeQuote.range);
+};
 
-function selectReply(value,own=false,annotating=false) {
+// Split the readable text, never the HTML. A sentence may span bold text,
+// inline code and a formula. Links and attachments retain their own actions.
+function noteUnits(body,mode) {
+  const parts=[];
+  const splitter=mode==="sentence" && Intl.Segmenter ? new Intl.Segmenter("zh-CN",{granularity:"sentence"}) : null;
+  for (const block of body.querySelectorAll("p,li,h3,h4,blockquote,pre,th,td")) {
+    if (block.closest(noteControls)) continue;
+    let run=[],plain="";
+    const flush=()=>{
+      if (!plain.trim()) { run=[]; plain=""; return; }
+      const code=block.matches("pre");
+      const segments=mode==="paragraph" || block.matches("th,td") ? [plain] :
+        code ? plain.split(/(?<=\n)/) : splitter ? Array.from(splitter.segment(plain),s=>s.segment) :
+        plain.split(/(?<=[。！？!?\n])|(?<=\.)\s+(?=\S)/);
+      let index=0, offset=0;
+      for (const segment of segments) {
+        const end=offset+segment.length, unit={block,spans:[],text:"",selected:false};
+        while (offset<end) {
+          const {item,start,raw,atom}=run[index];
+          const stop=Math.min(end,start+(atom ? 1 : raw.length));
+          const value=atom ? raw : raw.slice(offset-start,stop-start);
+          const wrapper=node("span");
+          item.before(wrapper);
+          if (atom) wrapper.append(item); else wrapper.textContent=value;
+          unit.spans.push(wrapper);
+          unit.text+=value;
+          offset=stop;
+          if (atom || stop===start+raw.length) {
+            if (!atom) item.remove();
+            index++;
+          }
+        }
+        if (!unit.text.trim()) {
+          for (const span of unit.spans) span.replaceWith(...span.childNodes);
+          continue;
+        }
+        unit.text=code ? unit.text.replace(/\r?\n$/,"") : unit.text.trim();
+        for (const span of unit.spans) span.dataset.notePart=parts.length;
+        const first=unit.spans[0];
+        first.setAttribute("role","button");
+        first.setAttribute("aria-label",unit.text);
+        first.tabIndex=0;
+        parts.push(unit);
+      }
+      run=[]; plain="";
+    };
+    const visit=item=>{
+      const atom=item.nodeType===1;
+      if (atom && item.matches(noteControls)) { flush(); return; }
+      const math=atom && item.matches(".math-inline,.math-block");
+      if (atom && !math && !item.matches("code")) {
+        for (const child of [...item.childNodes]) visit(child);
+        return;
+      }
+      const raw=math ? mathSource(item) : item.textContent;
+      if (!raw) return;
+      run.push({item,start:plain.length,raw,atom});
+      plain+=atom ? "\uFFFC" : raw;
+    };
+    for (const child of [...block.childNodes]) visit(child);
+    flush();
+  }
+  return parts;
+}
+function pickedText(parts) {
+  return parts.filter(part=>part.selected).map(part=>part.text).join("\n");
+}
+function showNoteMarks() {
+  const {parts}=notePick;
+  notePick.count=0;
+  for (const part of parts) {
+    if (part.selected) notePick.count++;
+    part.spans[0].setAttribute("aria-pressed",String(part.selected));
+    for (const span of part.spans) span.classList.toggle("marked",part.selected);
+  }
+}
+function toggleNotePart(event) {
+  if (!notePick || !mayAnnotate() || event.target.closest(noteControls)) return;
+  const range=window.getSelection?.();
+  if (range?.type==="Range" && notePick.body.contains(range.anchorNode) && range.toString().trim()) return;
+  const target=event.target.closest("[data-note-part]");
+  const {parts}=notePick;
+  let part=target && parts[Number(target.dataset.notePart)];
+  if (event.type==="keydown") {
+    if (!part || event.repeat || ![" ","Enter"].includes(event.key)) return;
+    event.preventDefault();
+  } else if (!part) {
+    // A tap in the empty space at the end of a line belongs to its nearest sentence.
+    const block=event.target.closest("p,li,h3,h4,blockquote,pre,th,td");
+    if (!block) return;
+    let nearest=Infinity;
+    for (const candidate of parts) {
+      if (candidate.block!==block) continue;
+      for (const span of candidate.spans) for (const rect of span.getClientRects()) {
+        const dy=Math.max(0,rect.top-event.clientY,event.clientY-rect.bottom);
+        const dx=Math.max(0,rect.left-event.clientX,event.clientX-rect.right);
+        if (dy<10 && dx+dy*50<nearest) { part=candidate; nearest=dx+dy*50; }
+      }
+    }
+    if (!part) return;
+  }
+  event.stopPropagation();
+  part.selected=!part.selected;
+  showNoteMarks();
+  editingNote.marks=parts.flatMap((p,i)=>p.selected ? [i] : []);
+  editingNote.text=pickedText(parts);
+  keepNote(editingNote);
+  updateComposer();
+  notePick.anchor=part.selected ? part.spans[0] : null;
+  revealNoteAnchor();
+}
+function revealNoteAnchor() {
+  const anchor=notePick?.anchor;
+  if (!anchor?.isConnected) return;
+  const history=$("history"), bounds=history.getBoundingClientRect(), rect=anchor.getBoundingClientRect();
+  if (rect.top>bounds.top && rect.bottom>bounds.bottom)
+    history.scrollTop+=Math.min(rect.top-bounds.top,rect.bottom-bounds.bottom+8);
+}
+function stopNotePick() {
+  if (!notePick) return;
+  globalThis.CSS?.highlights?.delete("note-range");
+  const {body,parts}=notePick;
+  notePick=null;
+  body.parentElement?.querySelector(".note-start")?.setAttribute("aria-pressed","false");
+  body.removeEventListener("click",toggleNotePart,true);
+  body.removeEventListener("keydown",toggleNotePart,true);
+  if (!body.isConnected || !parts.length) return;
+  for (const part of parts) for (const span of part.spans) span.replaceWith(...span.childNodes);
+  body.normalize();
+}
+function startNotePick(row) {
+  const body=noteBody(row);
+  if (!body?.isConnected) return;
+  const parts=row.mode==="exact" ? [] : noteUnits(body,row.mode);
+  notePick={body,parts,count:0};
+  body.parentElement.querySelector(".note-start")?.setAttribute("aria-pressed","true");
+  if (!parts.length) return;
+  for (const i of row.marks) if (parts[i]) parts[i].selected=true;
+  // Never silently extend a snapshot when a streaming response changes.
+  if (pickedText(parts)!==row.text) {
+    row.marks=[];
+    for (const part of parts) part.selected=false;
+  }
+  showNoteMarks();
+  body.addEventListener("click",toggleNotePart,true);
+  body.addEventListener("keydown",toggleNotePart,true);
+}
+function pickReply(body) {
+  if (!body?.isConnected || !mayAnnotate()) return;
+  if (notePick?.body===body) return finishNote(true);
+  openNote(noteRow(body));
+}
+function noteAction(body) {
+  const button=replyButton("注释",()=>pickReply(body));
+  button.className="plain note-start";
+  button.setAttribute("aria-pressed","false");
+  button.setAttribute("aria-controls","noteEditor");
+  return button;
+}
+
+function selectReply(value,own=false,body=null) {
   const text = node("textarea");
   text.id = "replyExcerpt";
   text.ariaLabel = "选择消息文字";
@@ -4143,34 +5283,35 @@ function selectReply(value,own=false,annotating=false) {
   text.readOnly = true;
   const selection = ()=>text.value.slice(text.selectionStart,text.selectionEnd) || text.value;
   const options = [text];
-  if (!annotating) options.push(replyButton("复制所选",async()=>{
+  options.push(replyButton("复制所选",async()=>{
     try { await navigator.clipboard.writeText(selection()); if (text.isConnected) closeReply(); }
     catch { if (text.isConnected) $("replyHint").textContent = "请长按选中文字，在系统菜单里复制。"; }
   }));
-  if (!readOnly && !annotating) {
+  if (!readOnly) {
     const quote = replyButton("引用所选",()=>appendDraft(quoted(selection())));
     quote.id = "quoteSelection";
     options.push(quote);
   }
   if (!own && !readOnly) {
-    const note=replyButton("注释所选",()=>addNote(selection()));
+    const note=replyButton("注释所选",()=>addNote(selection(),body));
     note.id="annotateSelection";
+    note.onpointerdown=e=>e.preventDefault();
     options.push(note);
   }
-  replySheet(annotating ? "选择要注释的原文" : "选择复制",options,"长按选择片段，未选择时使用整条消息。");
+  replySheet("选择复制",options,"长按选择片段，未选择时使用整条消息。");
 }
-function replyOptions(value,own=false) {
+function replyOptions(value,own=false,body=null) {
   const copy=replyButton(own ? "复制消息" : "复制回复",async()=>{
     try {
       await navigator.clipboard.writeText(value);
       if (copy.isConnected) closeReply();
     } catch {
-      if (copy.isConnected) selectReply(value,own);
+      if (copy.isConnected) selectReply(value,own,body);
     }
   });
-  const options = [copy,replyButton("选择复制",()=>selectReply(value,own))];
+  const options = [copy,replyButton("选择复制",()=>selectReply(value,own,body))];
   if (!readOnly) options.push(replyButton("引用到草稿",()=>appendDraft(quoted(value))));
-  if (!own && !readOnly) options.push(replyButton("添加注释",()=>selectReply(value,false,true)));
+  if (!own && !readOnly && body) options.push(replyButton("添加注释",()=>pickReply(body)));
   if (navigator.share) options.push(replyButton("分享文字",async()=>{
     try { await navigator.share({text:value}); closeReply(); }
     catch (err) { if (err.name!=="AbortError") $("replyHint").textContent = "系统分享暂不可用，可选择复制。"; }
@@ -4178,13 +5319,15 @@ function replyOptions(value,own=false) {
   if (!own && !readOnly) options.push(replyButton("反馈这条回复",()=>feedbackOptions(value)));
   replySheet(own ? "这条消息" : "这条回复",options);
 }
-function messageTarget(target) {
-  if (window.getSelection()?.type==="Range" || target.closest("a,button,input,textarea,select,video")) return;
+function messageTarget(target,event) {
+  // Let the phone select text instead of racing the browser's long press.
+  if (target.closest("article.codex") && (event?.pointerType==="touch" || event?.sourceCapabilities?.firesTouchEvents)) return;
+  if (window.getSelection()?.type==="Range" || target.closest("a,button,input,textarea,select,audio,video,.media-player")) return;
   return target.closest("article.user > .message,article.codex > .message");
 }
 function messageMenu(body) {
   const entry=cards.get(body.parentElement.dataset.messageKey);
-  if (entry) replyOptions(messageText(entry.msg),entry.msg.role==="user");
+  if (entry) replyOptions(messageText(entry.msg),entry.msg.role==="user",body);
 }
 bindHold($("messages"),messageTarget,messageMenu);
 $("messages").onkeydown=event=>{
@@ -4214,6 +5357,7 @@ function speakReply(button,value) {
   if (previous===button) return;
   const voice = speechSynthesis.getVoices().find(v=>v.localService && /^zh(-|_|$)/i.test(v.lang));
   if (!voice) return notice("未找到本机中文语音，请先安装系统中文语音包。");
+  playback?.player.pause();
   const session = speaking = {button};
   button.title = button.ariaLabel = "停止朗读";
   button.innerHTML = '<svg aria-hidden="true"><use href="#i-stop"/></svg>';
@@ -4235,19 +5379,20 @@ function speakReply(button,value) {
   }
   next();
 }
-function replyTools(actions,value) {
+function replyTools(actions,value,body) {
   if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
     const play = replyButton("朗读回复",()=>speakReply(play,value),"speak");
     actions.append(play);
   }
-  actions.append(replyButton("更多回复操作",()=>replyOptions(value),"more"));
+  if (!readOnly) actions.append(noteAction(body));
+  actions.append(replyButton("更多回复操作",()=>replyOptions(value,false,body),"more"));
 }
 
-function resultCard(link,label,format) {
+function resultCard(link,label,hint) {
   const box = node("div","","result-card");
   const open = mode=>{
     closeReply();
-    previewDocument(link,label,format,false,null,mode);
+    previewDocument(link,label,hint.format,false,hint.jump,mode);
   };
   const main = link.parentNode ? node("button","","result-main") : link;
   if (main===link) {
@@ -4540,7 +5685,7 @@ function revealCopyOnTap(body,copy,previous) {
   body.ariaKeyShortcuts="Enter Space Shift+F10";
   body.setAttribute("aria-description","点按或按回车键显示、隐藏复制按钮");
   const toggle=event=>{
-    if (event.defaultPrevented || event.target.closest("a,button,input,textarea,select,video,pre,table") ||
+  if (event.defaultPrevented || event.target.closest("a,button,input,textarea,select,audio,video,.media-player,pre,table") ||
         window.getSelection()?.type==="Range" || !$("replySheet").hidden) return;
     event.preventDefault();
     copy.hidden=!copy.hidden;
@@ -4580,18 +5725,24 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
     card.append(header);
   }
   const hasReport=msg.fileHints?.some(h=>h?.kind==="document" && /^HTML?$/i.test(h.format));
+  const chapters = final && hasReport ? new Map() : null;
+  const marked = msg.text && markFiles(msg,chapters);
+  const previews = chapters?.size ? new Set(chapters.values()) : null;
   const files = msg.files.map((label,index) => {
     const params = new URLSearchParams({turn:turn.id, item:msg.id, index:String(index)});
-    return attachmentLink("/api/threads/" + sid + "/file?" + params,label,msg.fileHints?.[index],false,hasReport);
+    const title = chapters?.has(index) ? msg.files[chapters.get(index)] : label;
+    const link = attachmentLink("/api/threads/" + sid + "/file?" + params,title,msg.fileHints?.[index],false,hasReport);
+    if (chapters?.has(index)) link.classList.add("chapter-link");
+    return link;
   });
+  let body;
   if (msg.text || msg.annotations?.length) {
-    const body = node("div","","message");
+    body = node("div","","message");
     if (!plan) {
       body.tabIndex=0;
       body.setAttribute("aria-controls","replySheet");
       body.ariaKeyShortcuts="Shift+F10";
     }
-    const marked = markFiles(msg);
     if (own && msg.questionReplies?.length) questionReply(body,msg.questionReplies);
     else if (own && msg.annotations?.length) {
       msg.annotations.forEach(({quote,comment},index) => {
@@ -4605,6 +5756,7 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
     } else if (own || plan) mathText(body,marked);
     else richText(body,marked);
     if (marked !== msg.text) insertFiles(body,files);
+    if (!own && !plan && !readOnly && msg.text?.includes("://")) linkReplyText(body);
     if (!own && !readOnly && /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/\s]|$)/i.test(msg.text)
         && !files.some(el=>el.classList.contains("computer-link")))
       body.append(node("p",hasReport ? "临时链接仅在电脑上可用，请打开下方 HTML 报告。" :
@@ -4615,18 +5767,18 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
   if (final && !readOnly) {
     files.forEach((link,i)=>{
       const hint = msg.fileHints?.[i];
-      if (hint?.kind==="document" && /^HTML?$/i.test(hint.format)) {
+      if (!chapters?.has(i) && hint?.kind==="document" && /^HTML?$/i.test(hint.format)) {
         const group = link.closest?.(".attachments");
         if (group) {
           link.remove();
           link.classList.remove("attachment");
           if (!group.children.length) group.remove();
         }
-        results.push(resultCard(link,msg.files[i],hint.format));
+        results.push(resultCard(link,msg.files[i],hint));
       }
     });
   }
-  appendAttachments(card,files.filter(file=>!file.parentNode));
+  appendAttachments(card,files.filter((file,i)=>!file.parentNode && !previews?.has(i)));
   card.append(...results);
   if (final && !readOnly && turn.changes?.length) card.append(changeCard(turn,canUndo));
   if (own) {
@@ -4639,8 +5791,11 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
     const copy = copyButton(messageText(msg),"复制");
     copy.ariaLabel = copy.title = copy.textContent;
     actions.append(copy);
-    if (final) replyTools(actions,messageText(msg));
-    else revealCopyOnTap(card.querySelector(".message"),copy,previous);
+    if (final) replyTools(actions,messageText(msg),body);
+    else {
+      revealCopyOnTap(body,copy,previous);
+      if (!readOnly && !plan) actions.append(noteAction(body));
+    }
   }
   if (actions.children.length) card.append(actions);
   return card;
@@ -4752,12 +5907,22 @@ function renderTurns(animate = false) {
     if (box.children[i] !== next[i]) box.insertBefore(next[i],box.children[i] || null);
   }
   while (box.children.length > next.length) box.lastElementChild.remove();
+  if (notePick && !notePick.body.isConnected) {
+    stopNotePick();
+    startNotePick(editingNote);
+    showNotes($("text").readOnly);
+  }
+  $("desktopNote").hidden=readOnly || !box.querySelector?.(".note-start");
+  $("desktopReport").hidden=!box.querySelector?.(".result-main") && $("reportRestore").hidden;
   restoreSelection?.();
+  refreshChatPictures(box);
   prunePhotos();
   $("earlier").hidden = !nextPage;
   $("empty").textContent = next.length ? "" : loaded ? (nextPage ? "最近没有需要显示的消息，可以加载更早记录。" : "还没有可显示的消息。") : "正在读取消息…";
   if (speaking && !speaking.button.isConnected) stopSpeaking();
+  if (playback && !playback.link.isConnected) closePlayback();
   if ($("findDialog").open || $("findDialog").hasAttribute?.("data-peek")) refreshFind();
+  checkReading();
   replyJump();
   return next.at(-1);
 }
@@ -4818,28 +5983,33 @@ function atBottom() {
   return !box.scrollHeight || box.scrollHeight - box.clientHeight - box.scrollTop < 2;
 }
 function canFollow() {
-  return !jumping && window.getSelection?.()?.type!=="Range";
+  return !jumping && !notePick && window.getSelection?.()?.type!=="Range";
 }
 function latestButton() {
+  checkReading();
+  if (playback) placePlayback();
   const box=$("history"), chat=$("chat"), button=$("latest");
   const scrolled=String(box.scrollTop>8);
   following=atBottom();
   if (following) unseen = false;
   if (chat.dataset.scrolled!==scrolled) chat.dataset.scrolled=scrolled;
-  if (button.hidden!==(following || !loaded)) button.hidden=following || !loaded;
-  const offset=(!button.hidden && latestReply && !$("replyStart").hidden) ?
-    latestReply.getBoundingClientRect().top-box.getBoundingClientRect().top : null;
-  const start=offset!==null && offset>readingInset+4;
-  const inside=offset!==null && offset < -4 && box.scrollHeight-box.clientHeight-box.scrollTop>68;
-  if ($("returnReply").hidden===inside) $("returnReply").hidden=!inside;
-  if (button.hidden) return;
-  const action=start ? "reply" : inside ? "inside" : "end";
+  const away=loaded && !following;
+  // Once the latest answer is in view, normal message navigation is enough.
+  const start=away && latestReply && !$("replyStart").hidden &&
+    (unseen ? latestReply.getBoundingClientRect().top>box.getBoundingClientRect().top+readingInset+4 :
+      (latestReply.querySelector(".message") || latestReply).getBoundingClientRect().top>=box.getBoundingClientRect().bottom);
+  // A new-message notice takes the place of the arrow if both go to the end.
+  const label=away && (start || unseen), down=away && (start || !unseen);
+  if (button.hidden===label) button.hidden=!label;
+  if ($("jumpBottom").hidden===down) $("jumpBottom").hidden=!down;
+  const action=start ? "reply" : "end";
   if (button.dataset.new!==String(unseen) || button.dataset.action!==action) {
     button.dataset.new=String(unseen);
     button.dataset.action=action;
-    $("latestText").textContent=unseen ? "有新消息" : start ? "最新回复" : inside ? "底部" : offset!==null ? "到底部" : "回到最新";
+    $("latestText").textContent=unseen ? "有新消息" : "最新回复";
     button.title=start ? "跳到最新回复开头" : "直达底部";
   }
+  if (!$("messageJumps").hidden) updateMessageJumps();
 }
 function toBottom() {
   const box = $("history");
@@ -4864,6 +6034,7 @@ function jumpHistory(top,latest=false) {
 function stopJump(event) {
   if (!jumping) return;
   jumping=null;
+  checkReading();
   if (!event || event.type==="scrollend") return;
   const box=$("history"), top=box.scrollTop, current=group;
   function stopAtTouch() {
@@ -4902,7 +6073,7 @@ $("latest").onclick = () => {
 function replyJump() {
   $("replyStart").hidden = !latestReply || latestReply.offsetHeight+36 <= $("history").clientHeight;
 }
-$("returnReply").onclick = $("replyStart").onclick = () => { if (latestReply) jumpToMessage(latestReply); };
+$("replyStart").onclick = () => { if (latestReply) jumpToMessage(latestReply); };
 
 let jumpTimer;
 function hideMessageJumps() {
@@ -4914,37 +6085,54 @@ function offerMessageJumps() {
   jumpTimer=setTimeout(()=>{
     const box=$("history"), rail=$("messageJumps");
     if (!sid || !loaded || quotaPage || document.hidden || !canFollow() || box.clientHeight<162 ||
-        !messageStops.length || box.scrollHeight<=box.clientHeight || $("findDialog").open || drawerOpen) return;
-    rail.dataset.small=String(box.clientHeight<252);
-    $("jumpFirst").disabled=$("jumpPrevious").disabled=box.scrollTop<2;
-    $("jumpNext").disabled=$("jumpBottom").disabled=atBottom();
+        !messageStops.length || box.scrollHeight<=box.clientHeight || (!wideChat() && $("findDialog").open) || drawerOpen) return;
+    updateMessageJumps();
     rail.hidden=false;
     jumpTimer=setTimeout(hideMessageJumps,2000);
   },120);
 }
 function adjacentMessage(previous) {
   const top=$("history").getBoundingClientRect().top+readingInset;
-  const row=previous ? messageStops.findLast(item=>item.getBoundingClientRect().top<top-2) :
+  return previous ? messageStops.findLast(item=>item.getBoundingClientRect().top<top-2) :
     messageStops.find(item=>item.getBoundingClientRect().top>top+2);
-  if (row) jumpToMessage(row);
-  else if (previous) jumpHistory(0);
-  else jumpToEnd();
+}
+function updateMessageJumps() {
+  const box=$("history"), bounds=box.getBoundingClientRect(), footer=$("replyStart");
+  const prev=adjacentMessage(true), next=adjacentMessage(false);
+  const target=row=>box.scrollTop+row.getBoundingClientRect().top-bounds.top-readingInset;
+  const compact=box.clientHeight<252;
+  const first=box.scrollTop>=2 && (!prev || target(prev)>2);
+  const footerVisible=prev===latestReply && !footer.hidden && footer.getBoundingClientRect().bottom<=bounds.bottom;
+  // Clamp the destinations as the scroller does. The last short message
+  // can only scroll to the end, and the first often starts at zero.
+  const forward=next && !atBottom() && target(next)<box.scrollHeight-box.clientHeight-2 &&
+    !(next===latestReply && $("latest").dataset.action==="reply");
+  $("messageJumps").dataset.small=String(compact);
+  $("jumpFirst").hidden=!first;
+  $("jumpPrevious").hidden=box.scrollTop<2 || (!prev && !compact) || footerVisible;
+  $("jumpNext").hidden=!forward;
 }
 $("jumpFirst").onclick=()=>jumpHistory(0);
-$("jumpPrevious").onclick=()=>adjacentMessage(true);
-$("jumpNext").onclick=()=>adjacentMessage(false);
+$("jumpPrevious").onclick=()=>{
+  const row=adjacentMessage(true);
+  if (row) jumpToMessage(row); else jumpHistory(0);
+};
+$("jumpNext").onclick=()=>{
+  const row=adjacentMessage(false);
+  if (row) jumpToMessage(row); else jumpToEnd();
+};
 $("jumpBottom").onclick=jumpToEnd;
-$("messageJumps").onpointerdown=event=>{
+$("jumpBar").onpointerdown=event=>{
   if (event.target.closest("button:enabled")) clearTimeout(jumpTimer);
 };
-$("messageJumps").onpointerup=()=>{
+$("jumpBar").onpointerup=()=>{
   clearTimeout(jumpTimer);
   jumpTimer=setTimeout(hideMessageJumps,2000);
 };
-$("messageJumps").onpointercancel=hideMessageJumps;
-$("messageJumps").onfocusin=()=>clearTimeout(jumpTimer);
-$("messageJumps").onfocusout=event=>{
-  if (!$("messageJumps").contains(event.relatedTarget)) offerMessageJumps();
+$("jumpBar").onpointercancel=hideMessageJumps;
+$("jumpBar").onfocusin=()=>clearTimeout(jumpTimer);
+$("jumpBar").onfocusout=event=>{
+  if (!$("jumpBar").contains(event.relatedTarget)) offerMessageJumps();
 };
 
 async function older() {
@@ -4991,6 +6179,7 @@ function closeFind() {
   dialog.inert=false;
   $("findResults").replaceChildren();
   $("findQuery").value = $("findStatus").textContent = "";
+  syncDesktop();
 }
 function searchCase(text) {
   // Keep UTF-16 offsets stable when a letter such as capital dotted I expands.
@@ -5030,7 +6219,7 @@ function messageMatch(body,query,map) {
 }
 function locateMessage(card, query) {
   const map=$("findDialog").dataset.mode==="map";
-  closeFind();
+  if (!wideChat() || !map) closeFind();
   const box = $("history"), body = card.querySelector(".message");
   let top = card.getBoundingClientRect().top;
   // Scroll to the matching line even when the reply spans several screens.
@@ -5237,10 +6426,15 @@ function refreshFind() {
 }
 function openFind(directory,peek=false) {
   if (!sid || !loaded || (!directory && menuThread?.id !== sid)) return;
+  minimizeReport();
   closeThreadMenu();
   closeDrawer();
   const dialog=$("findDialog");
-  if (dialog.open) return closeFind();
+  if (dialog.open) {
+    const same=directory===(dialog.dataset.mode==="map");
+    closeFind();
+    if (same) return;
+  }
   dialog.dataset.mode=directory?"map":"search";
   $("findHeading").textContent=directory?"会话地图":"在会话中查找";
   $("findQuery").placeholder=directory?"搜索会话":"搜索消息和计划";
@@ -5248,7 +6442,8 @@ function openFind(directory,peek=false) {
     dialog.inert=true;
     dialog.dataset.peek="";
   } else if (directory) {
-    placeMap(1);
+    if (wideChat() && editingNote) finishNote();
+    if (!wideChat()) placeMap(1);
     showMap();
   } else dialog.showModal();
   findMessages();
@@ -5259,7 +6454,7 @@ function openFind(directory,peek=false) {
 // to the same history position without swallowing the original tap.
 document.addEventListener("click",event=>{
   const dialog=$("findDialog");
-  if (dialog.open && dialog.dataset.mode==="map" && !dialog.contains(event.target) &&
+  if (!wideChat() && dialog.open && dialog.dataset.mode==="map" && !dialog.contains(event.target) &&
       !$("openIndex").contains(event.target)) closeFind();
 },true);
 $("openIndex").onclick = $("mapChat").onclick = () => openFind(true);
@@ -5517,6 +6712,7 @@ async function submitAction(panel,mode,button) {
     if (panel === actionPanel) closeAction();
     showActionRows(actionRows.filter(c => c.fingerprint !== row.fingerprint));
     const status = value.status;
+    if (!command && (status==="accepted" || status==="resolved")) sentMessage(thread);
     notice(status === "resolved" && mode === "phone" ? "电脑上的提问工具已收到回答。" :
       status === "resolved" ? "原请求已结束，请查看后续进度。" :
       status === "submitted" ? "已送出，尚未收到原请求结束回执。请核对进度，勿重复提交。" :
@@ -5651,14 +6847,13 @@ function updateComposer() {
   offerTextFile(sid,isLocked,tooLong);
   showFiles(sid,isLocked);
   showSkills(sid,isLocked);
-  if (isLocked) { closeSuggest(); clearQuote(); }
+  if (isLocked) { closeSuggest(); clearNativeQuote(); }
   showNotes(isLocked);
-  if (drawerOpen) {
+  if (railOpen || drawerOpen) {
     saveDraft();
     refreshDraftLabel(sid);
   }
   const incomplete=unfinishedNotes(sid);
-  $("noteDone").disabled=!!editingNote && !editingNote.annotation.trim();
   field.readOnly = isLocked;
   $("addContent").disabled = $("expandText").disabled = isLocked;
   $("tuneModel").disabled = $("modelButton").disabled = isLocked || !!activeTurn || !!headBase?.queued;
@@ -5667,7 +6862,7 @@ function updateComposer() {
   $("steer").disabled = $("send").disabled || !canSteer || hasSkills(sid);
   $("send").dataset.sending = String(busy);
   $("count").textContent = tooLong ? "超出 " + (size-messageLimit) + " 字" :
-    incomplete ? "请填写或移除空白注释" : size >= 15000 ? size + " / " + messageLimit : "";
+    incomplete && !editingNote ? "先补全或移除未完成的注释" : size >= 15000 ? size + " / " + messageLimit : "";
   if (storageBlocked) sendHint("浏览器存储不可用，已暂停发送。请允许此网站存储数据后重试。",true);
 }
 // One inline tool at a time, in the draft it edits. Keep it outside the
@@ -5733,13 +6928,18 @@ function collapseTop() {
     closeFind();
     return true;
   }
-  if (document.querySelector("dialog[open]:not(#drawer)")) return false;
+  if (wideChat() && !taskPage && !inlineAction && !draftTool && !suggestion && desktopTool()==="report" &&
+      !document.querySelector("dialog:modal")) {
+    minimizeReport();
+    return true;
+  }
+  if (document.querySelector(wideChat() ? "dialog:modal:not(#drawer)" : "dialog[open]:not(#drawer)")) return false;
   if (inlineAction) {
     if (!renaming?.busy) dismissActions(true);
   } else if (drawerOpen) return false;
   else if (suggestion) closeSuggest();
   else if (draftTool) closeEditing(true);
-  else if (editingNote && !taskPage && !queuePanel) finishNote(!editingNote.annotation.trim());
+  else if (editingNote && !taskPage && !queuePanel) finishNote(true);
   else if (taskPage) $(taskPage.id+"Close").click();
   else if (queuePanel) $(queuePanel.removing ? "queueKeep" : "queueClose").click();
   else return false;
@@ -6061,10 +7261,22 @@ function openModels(create=null,tune=false) {
   $("modelFields").hidden=true;
   loadModels();
 }
+function sentMessage(thread) {
+  const row=threads.get(thread);
+  // Make the drawer usable immediately. The next list supplies the durable
+  // receipt time from the computer, even for messages still in the queue.
+  if (row && listLoaded) {
+    row.sortAt=Math.max(row.sortAt || 0,Date.now()/1000);
+    if (drawerOrder()==="updatedAt") reorderList(drawerScroll().scrollTop);
+  }
+  scheduleList(0);
+}
 function accepted(thread, op, confirmation = "已交给原会话。", desktop = "") {
   const own = submitted.get(thread) === op;
   if (!clearPending(thread,op)) return;
   if (own) { noteDrafts.delete(thread); pickedSkills.delete(thread); pickedFiles.delete(thread); drafts.delete(thread); selections.delete(thread); }
+  if (own) sentMessage(thread);
+  else scheduleList(0);
   if (sid !== thread) {
     if (logged && !sid && listLoaded) renderList();
     else if (logged && listLoaded) refreshDraftLabel(thread);
@@ -6205,7 +7417,7 @@ function schedule(ms) {
 function progress(text, tone = "") {
   if ($("progress").textContent !== text) $("progress").textContent = text;
   $("progress").dataset.tone = tone;
-  if (drawerOpen) updateDrawerAlert();
+  if (drawerOpen || railOpen) updateDrawerAlert();
 }
 function pauseFor(err, retry = manualRefresh) {
   paused = true; stale = true; clearTimeout(timer);
@@ -6440,18 +7652,23 @@ function showHead(page) {
   const uncertain = latest?.status === "interrupted" && latest.ended !== true;
   const state = {id:sid,attention,silent:!!latest?.silent,workState:uncertain ? undefined : latest?.status,
     interruptedTurn:latest?.status === "interrupted" && latest.ended === true ? latest.id : undefined};
+  if (page.replyAt && page.replyTurn && page.replyAt>=(currentRow?.replyAt || 0)) {
+    Object.assign(state,{replyAt:page.replyAt,replyTurn:page.replyTurn});
+  }
+  if (page.sentAt) state.sentAt=Math.max(page.sentAt,currentRow?.sentAt || 0);
+  if (state.replyAt || state.sentAt) state.sortAt=Math.max(state.replyAt || currentRow?.replyAt || 0,
+    state.sentAt || currentRow?.sentAt || 0);
   if (trackedState) notifyChanges(new Map([[sid,trackedState]]),[state]);
   trackedState = state;
   if (currentRow) {
     Object.assign(currentRow,state,{continuous:!!page.continuous});
     if (listLoaded && oldKey!==JSON.stringify(drawerRowKey(currentRow))) {
-      const top=drawerScroll().scrollTop;
-      renderList();
-      drawerScroll().scrollTop=top;
+      reorderList(drawerScroll().scrollTop);
     }
   }
   // A direct thread loads independently. Warm its sidebar only after the first successful read.
-  if (first) scheduleList();
+  if (first && railOpen && !updates && !listLoaded) list(false);
+  else if (first) scheduleList();
   showComputerApproval(page);
   if (!hasApproval) $("approvalState").textContent = page.desktopApproval || pending.length || direct ? "" : desktopApproval;
   const running = !!activeTurn;
@@ -6576,12 +7793,14 @@ async function refresh() {
 
 function enterQuota() {
   if (quotaPage) return;
+  minimizeReport();
   saveDraft();
   quotaReturn = $("chat").hidden ? null : {
     sid, top:$("history").scrollTop, chatTop:$("chat").scrollTop
   };
   ++group; clearTimeout(timer); clearTimeout(listTimer);
   quotaPage = true;
+  syncDesktop();
   stopQuota();
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   networkChanged();
@@ -6616,6 +7835,7 @@ function leaveQuota() {
   $("earlier").disabled = $("refresh").disabled = false;
   $("moreThreads").disabled = $("refreshList").disabled = false;
   $("chat").hidden = false;
+  syncDesktop();
   $("chat").scrollTop = previous.chatTop;
   $("history").scrollTop = previous.top;
   networkChanged();
@@ -6689,7 +7909,7 @@ async function navigate({missing=false,fallback=null}={}) {
   if (!readOnly) { pendingState(); fitText(); }
   $("approvalLogin").hidden = readOnly || !hasApproval || approvalReady;
   $("approvalState").textContent = readOnly || !hasApproval ? desktopApproval : approvalReady ? "" : "登录原桥以处理审批，也可在电脑端处理。";
-  $("queue").hidden = $("awaken").hidden = $("returnReply").hidden = $("latest").hidden = true;
+  $("queue").hidden = $("awaken").hidden = $("jumpBottom").hidden = $("latest").hidden = true;
   $("earlier").disabled = $("awaken").disabled = $("refresh").disabled = false;
   $("earlier").textContent = "加载更早消息";
   $("syncTime").textContent = "";
@@ -6718,6 +7938,7 @@ function resizeView() {
     }
     latestButton();
   }
+  if (document.activeElement===$("noteText")) revealNoteAnchor();
   if (modelPanel) fitModels();
 }
 window.visualViewport?.addEventListener("resize", resizeView);
@@ -6725,6 +7946,7 @@ resizeView();
 window.addEventListener("hashchange", navigate);
 window.addEventListener("offline", () => {
   offline = true; clearTimeout(timer); clearTimeout(listTimer);
+  updateDrawerAlert();
   networkChanged();
   if (quotaAllowed) stopQuota("额度暂时不可用，等待网络恢复。");
   if (quotaPage) return;

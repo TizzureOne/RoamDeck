@@ -73,7 +73,7 @@ async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, ac
         "startup_configure"|
         "status"|"setup"|"configure"|"start"|"stop"|"publish"|"disconnect"|"dashboard"|"shared_start"|
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
-        "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_approval"|
+        "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_renew"|"direct_approval"|
         "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry"|
         "update_check"|"update_download"|"update_configure"|"update_install") {
         return Err("操作不可用".into());
@@ -132,7 +132,8 @@ fn autostart() -> bool {
 // can initiate recovery. A respawned backend receives ticks but no new begin.
 fn resume_at_launch(app: &tauri::App) {
     let host = app.state::<Host>().inner().clone();
-    if !matches!(request(&host, "startup_begin", json!({})), Ok(Value::Bool(true))) {
+    let action = if autostart() { "startup_logon" } else { "startup_begin" };
+    if !matches!(request(&host, action, json!({})), Ok(Value::Bool(true))) {
         return;
     }
     let handle = app.handle().clone();

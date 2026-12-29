@@ -240,7 +240,7 @@ for (const width of [320,390]) test("desktop approval notice and queue at "+widt
   await page.locator("#refresh").tap();
   await page.getByText("等待电脑审批",{exact:true}).waitFor();
   assert.doesNotMatch(await card.innerText(),/NAS 主档/);
-  assert.match(await card.innerText(),/管理直连.*开启审批/);
+  assert.match(await card.innerText(),/已授权浏览器 → 开启审批/);
   delete history.desktopApproval;
   delete history.approvalNotice;
   history.turns[0].status="completed";
@@ -266,6 +266,55 @@ test("direct phone settings check command approval without granting it",async t=
     await page.locator("#watchClose").tap();
   }
   assert.ok(!calls.some(req=>req.startsWith("POST")));
+});
+
+test("direct browser renewal on a 304 refreshes the deadline without losing a draft",async t=>{
+  const old=Math.floor(Date.now()/1000)+120;
+  const auth={csrf:"direct",readOnly:false,trusted:true,deviceUntil:old};
+  let changed=false;
+  const {page,calls}=await mobile(t,{direct:true,thread:one,width:390,height:770,api(path){
+    if(path==="/api/auth")return {json:auth};
+    if(path.endsWith(one) && changed)
+      return {status:304,headers:{"X-RoamDeck-Until":String(auth.deviceUntil)}};
+  }});
+  await page.locator("#text").fill("保留这份草稿");
+  const previous=await page.locator("#pairExpiry").textContent();
+  changed=true;
+  auth.deviceUntil=old+29*86400;
+  await page.locator("#refresh").tap();
+  await page.waitForFunction(old=>document.querySelector("#pairExpiry").textContent!==old,previous);
+  assert.equal(await page.locator("#quotaPair").textContent(),await page.locator("#pairExpiry").textContent());
+  await page.evaluate(old=>{Date.now=()=>(old+1)*1000;return checkPairExpiry();},old);
+  assert.ok(await page.locator("#login").isHidden());
+  assert.equal(await page.locator("#text").inputValue(),"保留这份草稿");
+  assert.equal(calls.filter(s=>s==="GET /api/auth").length,2);
+  assert.ok(!calls.some(s=>s.startsWith("POST")));
+});
+
+test("direct browser renewal rechecks a sleeping read-only tab and honors final expiry",async t=>{
+  const old=Math.floor(Date.now()/1000)+120;
+  const auth={csrf:"read",readOnly:true,trusted:false,deviceUntil:old};
+  let expired=false;
+  const {page,calls}=await mobile(t,{direct:true,width:320,height:660,api(path){
+    if(path==="/api/auth")return expired ? {status:401,json:{}} : {json:auth};
+  }});
+  await showSidebar(page);
+  const initial=await page.locator("#watchDeviceState").textContent();
+  auth.deviceUntil=old+5*3600;
+  await page.evaluate(old=>{Date.now=()=>(old+1)*1000;return checkPairExpiry();},old);
+  await page.locator("#watchSettings").tap();
+  const device=page.locator("#watchDeviceState");
+  await device.waitFor();
+  assert.notEqual(await device.textContent(),initial);
+  assert.match(await device.innerText(),/仅查看 · 临时授权至/);
+  assert.ok(await page.locator("#watchApproval").isHidden());
+  assert.ok(await page.locator("#watchDialog").evaluate(d=>d.scrollWidth<=d.clientWidth+1));
+  await shot(page,"renew-readonly");
+  expired=true;
+  await page.evaluate(end=>{Date.now=()=>end*1000;return checkPairExpiry();},auth.deviceUntil);
+  await page.locator("#login").waitFor();
+  assert.equal(await device.textContent(),"");
+  assert.ok(!calls.some(s=>s.startsWith("POST")));
 });
 
 test("command approvals show full scope, require explicit second tap and never execute as text",async t=>{
@@ -352,8 +401,8 @@ test("a long chat fits a compact viewport with its send button reachable",async 
   const offset=await page.evaluate(()=>document.querySelector("#messages .codex").getBoundingClientRect().top-
     document.getElementById("history").getBoundingClientRect().top);
   assert.ok(offset>=16 && offset<=20,"answer should clear the fade at the top of the visible region");
-  await page.getByRole("button",{name:"到底部",exact:true}).click();
-  await page.locator("#latest").waitFor({state:"hidden"});
+  await page.getByRole("button",{name:"直达底部",exact:true}).click();
+  await page.locator("#jumpBottom").waitFor({state:"hidden"});
   assert.ok(await page.locator("#history").evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2));
 });
 
@@ -388,7 +437,7 @@ test("idle composer has a single model menu with its own chevron and room for se
   assert.equal(await page.locator("#liveMode").count(),0);
   await page.evaluate(()=>document.fonts.ready);
   assert.equal(await model.innerText(),"gpt-6.3-astra");
-  assert.equal(await page.locator("#tuneModel").innerText(),"持续");
+  assert.equal(await page.locator("#tuneModel").innerText(),"Persistent");
   const text=await model.textContent();
   for(const width of [320,360,375,390,404,430]) {
     await page.setViewportSize({width,height:760});
@@ -523,6 +572,45 @@ test("conversation map groups follow-ups, highlights the current round, searches
   assert.equal(await page.locator("#text").inputValue(),"未发送的行程");
   assert.ok(!calls.some(c=>c.includes("/file?") || c.startsWith("POST ")));
   assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("地铁")),false);
+});
+
+test("conversation map exits never refocus the draft, even briefly when jumping to a message",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:393,height:676,api:path=>
+    path.endsWith(one)?{json:head("周末沿湖走。\n\n".repeat(30))}:undefined});
+  const field=page.locator("#text"), dialog=page.locator("#findDialog"), toggle=page.locator("#openIndex");
+  await page.locator("#messages article").last().waitFor();
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await field.fill("先留着这段草稿");
+  // Closing a dialog can briefly focus the textarea before the jump focuses history.
+  // Even that transient focus is enough to summon a phone keyboard.
+  await field.evaluate(el=>{
+    window.draftFocuses=0;
+    el.addEventListener("focus",()=>window.draftFocuses++);
+  });
+  for (const exit of ["close","round","search","escape","swipe","toggle","draft"]) {
+    await field.focus();
+    if (exit==="swipe") await touchScroll(page,[313,268],[-210,0]);
+    else await toggle.tap();
+    await dialog.waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"findHeading");
+    await page.evaluate(()=>window.draftFocuses=0);
+    if (exit==="close") await page.locator("#findClose").tap();
+    if (exit==="round") await dialog.locator(".round").first().tap();
+    if (exit==="search") {
+      await page.locator("#findQuery").fill("沿湖");
+      await page.locator("#findQuery").press("Enter");
+    }
+    if (exit==="escape") await page.keyboard.press("Escape");
+    if (exit==="swipe") await touchScroll(page,[66,254],[220,0]);
+    if (exit==="toggle") await toggle.tap();
+    if (exit==="draft") await field.tap();
+    await dialog.waitFor({state:"hidden"});
+    const [hits,active]=await page.evaluate(()=>[window.draftFocuses,document.activeElement.id]);
+    assert.equal(hits,exit==="draft"?1:0,exit);
+    assert.equal(active==="text",exit==="draft",exit);
+    assert.equal(await field.inputValue(),"先留着这段草稿");
+  }
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
 });
 
 test("conversation map separates turns from steering and retains the prompt across checkpoints",async t=>{
@@ -943,6 +1031,246 @@ test("switching from the drawer restores the first visible message even when the
   assert.equal(new URL(page.url()).hash,"#"+one);
 });
 
+test("paired phone switches in the drawer, cancels safely and only polls after a lost reply",async t=>{
+  let desktopMode="independent", checks=0;
+  const posts=[];
+  const {page}=await mobile(t,{thread:one,width:390,height:800,direct:true,api(path,req){
+    if (path==="/api/auth") return {json:{csrf:"phone",readOnly:false,desktopMode,desktopSwitch:true}};
+    if (path==="/api/threads") return {json:{desktopMode,threads:rows,next:null}};
+    if (path==="/api/desktop/share") {
+      if (req.method()==="POST") {
+        assert.equal(req.headers()["x-csrf-token"],"phone");
+        const body=req.postDataJSON();
+        posts.push(body);
+        if (body.prepare) return {json:{switchConfirm:"one-use",desktopMode}};
+        return "abort";
+      }
+      if (++checks===1) return {json:{desktopMode,running:true,phase:"closing",message:"正在等待 Codex 正常退出…"}};
+      desktopMode="shared";
+      return {json:{desktopMode,phase:"shared"}};
+    }
+  }});
+  const action=page.locator("#shareAction"), status=page.locator("#shareHint");
+  await page.locator("#openDrawer").tap();
+  await action.filter({hasText:"切换到共享后台"}).tap();
+  await status.filter({hasText:"ChatGPT"}).waitFor();
+  assert.equal(await page.locator("dialog[open]").count(),1);
+  await shot(page,"phone-switch");
+  await page.locator("#shareCancel").tap();
+  assert.equal(posts.length,1);
+  await action.tap();
+  await status.filter({hasText:"保存草稿"}).waitFor();
+  await page.locator("#drawerClose").tap();
+  await page.locator("#openDrawer").tap();
+  await action.filter({hasText:"切换到共享后台"}).tap();
+  await action.filter({hasText:"确认关闭并切换"}).tap();
+  await status.filter({hasText:"正常退出"}).waitFor();
+  await page.locator("#desktopMode").filter({hasText:"共享后台"}).waitFor();
+  assert.ok(await page.locator("#shareControl").isHidden());
+  assert.deepEqual(posts,[{prepare:"independent"},{prepare:"independent"},{prepare:"independent"},{confirm:"one-use"}]);
+  assert.equal(checks,2);
+});
+
+test("phone switch resumes progress on reload without another submission",async t=>{
+  let desktopMode="independent", polls=0;
+  const {page,calls}=await mobile(t,{thread:one,api(path,req){
+    if (path==="/api/auth") return {json:{csrf:"phone",readOnly:false,desktopMode,desktopSwitch:true,switching:true}};
+    if (path==="/api/threads") return {json:{desktopMode,threads:rows,next:null}};
+    if (path==="/api/desktop/share") {
+      assert.equal(req.method(),"GET");
+      if (++polls===1) return {json:{desktopMode,running:true,message:"等待应用退出"}};
+      desktopMode="shared";
+      return {json:{desktopMode,phase:"shared"}};
+    }
+  }});
+  await page.locator("#openDrawer").tap();
+  await page.locator("#shareHint").filter({hasText:"等待应用退出"}).waitFor();
+  await page.locator("#desktopMode").filter({hasText:"共享后台"}).waitFor();
+  assert.equal(calls.filter(c=>c.startsWith("POST ")).length,0);
+});
+
+test("phone switch shows blockers inline and hides the action for read-only and shared devices",async t=>{
+  let readOnly=false,desktopMode="independent";
+  const {page}=await mobile(t,{thread:one,width:320,height:568,colorScheme:"dark",api(path,req){
+    if(path==="/api/auth") return {json:{csrf:"phone",readOnly,desktopMode,desktopSwitch:true}};
+    if(path==="/api/threads") return {json:{desktopMode,threads:rows,next:null}};
+    if(path==="/api/desktop/share") {
+      if (req.postDataJSON().prepare) return {json:{switchConfirm:"ok",desktopMode}};
+      return {json:{desktopMode,phase:"failed",message:"检测到进行中的任务。请等回复完成再切换。"}};
+    }
+  }});
+  await page.locator("#openDrawer").tap();
+  await page.locator("#shareAction").tap();
+  await page.locator("#shareCancel").waitFor();
+  assert.ok(await page.locator("#shareControl").evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await shot(page,"switch-dark");
+  await page.locator("#shareAction").tap();
+  await page.locator("#shareHint").filter({hasText:"进行中的任务"}).waitFor();
+  for (const mode of ["independent","shared"]) {
+    readOnly=mode==="independent"; desktopMode=mode;
+    await page.reload();
+    await page.locator("#openDrawer").tap();
+    await page.locator("#desktopMode").filter({hasText:readOnly?"独立后台":"共享后台"}).waitFor();
+    assert.ok(await page.locator("#shareControl").isHidden());
+  }
+});
+
+test("drawer shows the actual desktop backend, hides stale state and separates sends from unread",async t=>{
+  let desktopMode="shared", sentAt=0;
+  const now=Math.floor(Date.now()/1000);
+  const {page}=await mobile(t,{thread:one,width:320,height:660,api(path){
+    if (path==="/api/auth") return {json:{updates:true,readOnly:false,desktopMode}};
+    if (path==="/api/threads") return {json:{desktopMode,next:null,threads:[
+      {...rows[0],createdAt:now-800,updatedAt:now-250,replyAt:now-299,replyTurn:"turn-1"},
+      {...rows[1],createdAt:now-799,updatedAt:now,replyAt:now-320,replyTurn:"old",sentAt}
+    ]}};
+  }});
+  const drawer=page.locator("#drawer"), label=page.locator("#desktopMode");
+  const order=()=>drawer.locator(".thread").evaluateAll(a=>a.map(b=>b.dataset.thread));
+  await page.locator("#openDrawer").tap();
+  await drawer.locator(".thread").first().waitFor();
+  assert.equal(await label.innerText(),"共享后台");
+  assert.deepEqual(await order(),[one,two]);
+  await shot(page,"drawer-shared");
+  sentAt=now-20;
+  for (const [mode,name] of [["independent","独立后台"],["starting","启动中"],["stopped","未运行"],
+                             ["missing","未安装"],["unknown","状态未知"],["shared","共享后台"]]) {
+    desktopMode=mode;
+    await page.locator("#refreshList").click();
+    await label.filter({hasText:name}).waitFor();
+    assert.equal(await label.innerText(),name);
+    assert.ok(await label.evaluate(el=>el.getBoundingClientRect().right<=document.getElementById("refreshList").getBoundingClientRect().left));
+    if (mode==="independent") await shot(page,"drawer-independent");
+  }
+  assert.deepEqual(await order(),[two,one]);
+  assert.equal(await drawer.locator("[data-unread]").count(),0);
+  await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
+  assert.equal(await label.innerText(),"状态未知");
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await label.filter({hasText:"共享后台"}).waitFor();
+  await page.reload();
+  await page.locator("#openDrawer").tap();
+  await drawer.locator(".thread").first().waitFor();
+  assert.deepEqual(await order(),[two,one]);
+  assert.equal(await drawer.locator("[data-unread]").count(),0);
+});
+
+test("an accepted phone send moves above newer replies, including after a stale head poll",async t=>{
+  let sentAt=0, reject=true;
+  const now=Math.floor(Date.now()/1000);
+  const {page}=await mobile(t,{thread:one,width:390,height:760,api(path,req){
+    if(path==="/api/auth") return {json:{updates:true,readOnly:false,csrf:"test"}};
+    if(path==="/api/threads") return {json:{desktopMode:"shared",threads:[
+      {...rows[0],createdAt:now-900,replyAt:now-800,replyTurn:"turn-1",sentAt},
+      {...rows[1],createdAt:now-700,replyAt:now-600,replyTurn:"turn-2"}
+    ]}};
+    if(path.endsWith("/send") && req.method()==="POST") {
+      if(reject) return {status:400,json:{error:"这次没有发出"}};
+      sentAt=now;
+      return {json:{status:"accepted"}};
+    }
+    if(path.endsWith(one)) return {json:{...head(),replyAt:now-800,replyTurn:"turn-1"}};
+  }});
+  const first=async id=>{
+    await page.locator("#openDrawer").tap();
+    await page.locator("#drawer .thread").first().waitFor();
+    assert.equal(await page.locator("#drawer .thread").first().getAttribute("data-thread"),id);
+    assert.equal(await page.locator("#drawer [data-unread]").count(),0);
+    await page.locator("#drawerClose").tap();
+    await page.locator("#drawer[open]").waitFor({state:"detached"});
+  };
+  await first(two);
+  await page.locator("#text").fill("请再检查一下时间");
+  await page.locator("#send").tap();
+  await page.getByText("这次没有发出",{exact:false}).first().waitFor();
+  await first(two);
+  reject=false;
+  const refreshed=page.waitForResponse(r=>new URL(r.url()).pathname==="/api/threads" && sentAt>0);
+  await page.locator("#send").tap();
+  await refreshed;
+  await first(one);
+  await page.reload();
+  await first(one);
+});
+
+test("drawer promotes final replies, animates visible moves and remembers unread dots",async t=>{
+  let stage=0;
+  const list=()=>[
+    {...rows[0],createdAt:100,updatedAt:201,replyAt:201,replyTurn:"turn-1"},
+    {...rows[1],createdAt:101,updatedAt:stage?401:180,replyAt:stage>1?301:180,replyTurn:stage>1?"new":"old",
+      workState:stage===1?"inProgress":"completed"}
+  ];
+  const {page}=await mobile(t,{thread:one,width:390,height:760,api(path){
+    if(path==="/api/auth") return {json:{updates:true,readOnly:false}};
+    if(path==="/api/threads") return {json:{threads:list()}};
+    if(path.endsWith(two)){
+      const data=head("这里是最新的正式回复。");
+      data.turns[0].id="new";data.title=rows[1].title;
+      return {json:{...data,replyAt:301,replyTurn:"new"}};
+    }
+  }});
+  const menu=page.locator("#openDrawer"), other=page.locator('.thread[data-thread="'+two+'"]');
+  const order=()=>page.locator("#drawer .thread").evaluateAll(a=>a.map(b=>b.dataset.thread));
+  await menu.tap();await other.waitFor();
+  assert.deepEqual(await order(),[one,two]);
+  assert.equal(await other.getAttribute("data-unread"),null);
+  stage=1;
+  await page.locator("#refreshList").click();
+  await other.locator(".running").waitFor();
+  assert.deepEqual(await order(),[one,two],"progress changed order");
+  assert.equal(await menu.getAttribute("data-unread"),null);
+  const clock=await page.context().newCDPSession(page);
+  await clock.send("Animation.setPlaybackRate",{playbackRate:0});
+  stage=2;
+  await page.locator("#refreshList").evaluate(button=>button.click());
+  await other.locator(".running").waitFor({state:"detached"});
+  assert.deepEqual(await order(),[two,one]);
+  assert.ok(await other.evaluate(el=>el.parentElement.getAnimations().some(a=>a.effect.getKeyframes().some(f=>f.transform))));
+  assert.ok(await other.evaluate(el=>el.hasAttribute("data-unread")));
+  assert.ok(await menu.evaluate(el=>el.hasAttribute("data-unread")));
+  await clock.send("Animation.setPlaybackRate",{playbackRate:1});
+  await shot(page,"unread");
+  await page.reload();
+  await menu.tap();await other.waitFor();
+  assert.ok(await other.evaluate(el=>el.hasAttribute("data-unread")));
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.locator("#drawerManage").tap();
+  await page.getByRole("menuitemradio",{name:"按创建时间"}).tap();
+  assert.equal(await other.evaluate(el=>el.parentElement.getAnimations().filter(a=>a.effect.getKeyframes().some(f=>f.transform)).length),0);
+  await other.tap();
+  await page.getByText("这里是最新的正式回复。").waitFor();
+  await page.waitForFunction(()=>!document.getElementById("openDrawer").hasAttribute("data-unread"));
+  await menu.tap();await other.waitFor();
+  assert.equal(await other.getAttribute("data-unread"),null);
+  assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes("最新的正式回复")));
+});
+
+test("a reply below the reading position stays unread until the reader reaches it",async t=>{
+  let done=false;
+  const data=head("沿途的安排。\n\n".repeat(70));
+  data.turns[0].status="inProgress";
+  const {page}=await mobile(t,{thread:one,width:390,height:780,api(path){
+    const stamp=done?{replyAt:221,replyTurn:"turn-1"}:{};
+    if(path==="/api/auth")return {json:{updates:true,readOnly:false}};
+    if(path==="/api/threads")return {json:{threads:[{...rows[0],...stamp}]}};
+    if(path.endsWith(one))return {json:{...data,...stamp}};
+  }});
+  await page.locator(".codex").first().waitFor();
+  await page.locator("#threads .thread").first().waitFor({state:"attached"});
+  await page.locator("#history").evaluate(el=>el.scrollTop=0);
+  await page.locator("#jumpBottom").waitFor();
+  data.turns[0].status="completed";
+  data.turns[0].messages.push({id:"final",role:"codex",text:"最新的正式结论。",files:[],at:221});
+  done=true;
+  await page.locator("#refresh").evaluate(b=>b.click());
+  const badge=page.locator("#openDrawer[data-unread]");
+  await badge.waitFor();
+  await page.waitForTimeout(420);
+  assert.ok(await badge.isVisible());
+  await page.locator("#latest").tap();
+  await badge.waitFor({state:"detached"});
+});
+
 test("a closed drawer receives conditional status changes before the next open and pauses offscreen",async t=>{
   let version=0;
   const headers=[];
@@ -1068,6 +1396,29 @@ test("conversation drawer peeks at other work without leaving the transcript or 
   await drawer.waitFor({state:"hidden"});
   assert.equal(await history.evaluate(el=>el.scrollTop),180);
   assert(!calls.some(v=>v.startsWith("POST ")));
+});
+
+test("drawer focus rings follow keyboard input and stay off after switching to a tap or swipe",async t=>{
+ const {page:p}=await mobile(t,{thread:one,width:390,height:844,direct:true});
+ await p.locator("#messages .codex .note-start").waitFor();
+ const report=async name=>{
+   const [id,ring]=await p.evaluate(()=>[document.activeElement.id,getComputedStyle(document.activeElement).outlineStyle]);
+   assert.equal(id,name.startsWith("open") ? "drawerClose" : "openDrawer");
+   assert.equal(ring,name.includes("keyboard") ? "solid" : "none",name);
+   await shot(p,name);
+ };
+ for(const mode of ['tap','keyboard','tap2','swipe','keyboard2']){
+  if(mode.startsWith('tap'))await p.tap("#openDrawer");
+  else if(mode==='swipe'){
+   const session=await p.context().newCDPSession(p);
+   for(const [i,x] of [12,38,85,160,235,296,331,0].entries())await session.send("Input.dispatchTouchEvent",{type:i===0?"touchStart":x?"touchMove":"touchEnd",touchPoints:x?[{x,y:291}]:[]});
+  }else{await p.locator("#openDrawer").focus();await p.keyboard.press("Enter")}
+  await p.locator('#drawer[data-state=open]').waitFor();
+  await report('open-'+mode);
+  if(mode.startsWith('keyboard'))await p.keyboard.press("Escape");
+  else await p.tap(mode==='tap2'?'#drawerClose':'#drawerShade',{position:mode==='tap2'?{x:12,y:18}:{x:378,y:400}});
+  await p.locator('#drawer').waitFor({state:'hidden'});await report("closed-"+mode);
+ }
 });
 
 test("swipe right for the drawer, left for the conversation map, and return without crossing panels",async t=>{
@@ -1425,7 +1776,7 @@ test("phase 1 attachment, growing input and keyboard leave a reading paragraph i
   assert.ok(Object.values(delta).every(px=>px<=4),JSON.stringify(delta));
   assert.equal(await page.locator("#chat").getAttribute("data-scrolled"),"true");
   await history.evaluate(e=>e.scrollTop=e.scrollHeight);
-  await page.waitForFunction(()=>document.querySelector("#latest").hidden);
+  await page.waitForFunction(()=>document.querySelector("#jumpBottom").hidden);
   // Measure before ResizeObserver can hide a one-frame gap at the bottom.
   await history.evaluate(h=>document.querySelector("#chatFiles").addEventListener("change",()=>{
     window.pickedGap=h.scrollHeight-h.clientHeight-h.scrollTop;
@@ -1492,23 +1843,29 @@ test("one tap opens the newest reply, adjacent jumps skip progress and the last 
   await box.evaluate(el=>el.scrollTop=0);
   await page.getByRole("button",{name:"最新回复",exact:true}).waitFor();
   await bar.waitFor();
-  await checkTouchTargets(bar.locator("button"));
-  assert.ok(await page.locator("#jumpFirst").isDisabled());
+  await checkTouchTargets(page.locator("#jumpBar button:visible"));
+  assert.ok(await page.locator("#jumpFirst").isHidden());
   await jump.tap();
   await atHead(last);
   assert.ok(!await atTail());
   await page.locator("#jumpPrevious").tap();
   await atHead(page.locator('[data-message-key="next/q"]'));
+  assert.ok(await jump.isHidden(),"the reply already starts on screen");
   await page.locator("#jumpNext").tap();
   await atHead(last);
   await box.evaluate(el=>el.scrollTop+=250);
-  await page.locator("#returnReply").tap();
+  await page.locator("#jumpPrevious").waitFor();
+  const visibleJumps=()=>page.locator("#jumpBar button:visible").evaluateAll(rows=>rows.map(b=>b.id));
+  assert.deepEqual(await visibleJumps(),["jumpFirst","jumpPrevious","jumpBottom"]);
+  await page.locator("#jumpPrevious").tap();
   await atHead(last);
   await box.evaluate(el=>el.scrollTop+=250);
   await page.locator("#jumpFirst").tap();
   assert.equal(await box.evaluate(el=>el.scrollTop),0);
   await page.locator("#jumpBottom").tap();
   assert.ok(await atTail());
+  await page.locator("#jumpFirst").waitFor();
+  assert.deepEqual(await visibleJumps(),["jumpFirst"],"the visible footer already returns to the reply");
   await page.locator("#replyStart").tap();
   await atHead(last);
   await box.evaluate(el=>el.scrollTop+=70);
@@ -1518,6 +1875,49 @@ test("one tap opens the newest reply, adjacent jumps skip progress and the last 
   await page.locator("#findClose").tap();
   await bar.waitFor({state:"hidden",timeout:3200});
   assert.ok(!calls.some(c=>c.startsWith("POST ") || c.includes("cursor=")));
+});
+
+test("short replies have a single jump to the end even when the next message is already in view",async t=>{
+  const data=head("沿着湖边散步。\n\n".repeat(42));
+  data.turns.unshift({id:"short",status:"completed",messages:[
+    {id:"q",role:"user",text:"几点出发？",files:[]},
+    {id:"a",role:"codex",text:"早上八点。",files:[]}
+  ]});
+  const {page}=await mobile(t,{thread:one,width:360,height:760,api:p=>p.endsWith(one)?{json:data}:undefined});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  const box=page.locator("#history"),bottom=page.locator("#jumpBottom");
+  await page.getByText("早上八点。",{exact:true}).waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  await box.evaluate(el=>el.scrollTop=el.scrollHeight-el.clientHeight-100);
+  await page.locator("#jumpPrevious").waitFor();
+  assert.ok(await page.locator('[data-message-key="short/q"]').evaluate(el=>
+    el.getBoundingClientRect().top>document.querySelector("#history").getBoundingClientRect().top+18));
+  assert.ok(await page.locator("#jumpNext").isHidden());
+  assert.ok(await page.locator("#latest").isHidden());
+  assert.ok(await bottom.isVisible());
+  await page.locator("#messageJumps").waitFor({state:"hidden",timeout:3500});
+  assert.equal(await page.locator("#jumpBar button:visible").count(),1);
+  await bottom.tap();
+  assert.ok(await box.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<2));
+  assert.ok(await bottom.isHidden());
+});
+
+test("the newest reply shortcut replaces a duplicate next arrow beyond long progress text",async t=>{
+  const data=head("最终行程。\n\n".repeat(40));
+  data.turns[0].messages.splice(1,0,{id:"progress",role:"codex",text:"正在检查交通安排。\n\n".repeat(35),files:[]});
+  const {page}=await mobile(t,{thread:one,width:360,height:680,api:p=>p.endsWith(one)?{json:data}:undefined});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  const box=page.locator("#history");
+  await page.locator("#replyStart").waitFor();
+  await page.evaluate(()=>document.fonts.ready);
+  await box.evaluate(el=>el.scrollTop=250);
+  await page.locator("#jumpPrevious").waitFor();
+  assert.ok(await page.locator("#jumpNext").isHidden());
+  assert.ok(await page.locator("#jumpBottom").isVisible());
+  await page.getByRole("button",{name:"最新回复",exact:true}).tap();
+  assert.ok(await box.evaluate(el=>Math.abs(el.querySelector(".codex:last-child").getBoundingClientRect().top-
+    el.getBoundingClientRect().top-18)<2));
+  assert.ok(await page.locator("#latest").isHidden());
 });
 
 test("new work opens at its first line and streaming does not pull the reader to the last line",async t=>{
@@ -1543,10 +1943,11 @@ test("new work opens at its first line and streaming does not pull the reader to
   await page.getByText("有新消息",{exact:true}).tap();
   const gap=()=>reply.evaluate(el=>el.getBoundingClientRect().top-document.querySelector("#history").getBoundingClientRect().top);
   assert.ok(Math.abs(await gap()-18)<2);
-  assert.equal(await page.locator("#latestText").innerText(),"到底部");
+  assert.ok(await page.locator("#jumpBottom").isVisible());
+  assert.ok(await page.locator("#latest").isHidden());
   await update();
   assert.ok(Math.abs(await gap()-18)<2);
-  await page.locator("#latest").tap();
+  await page.getByRole("button",{name:/^(有新消息|直达底部)$/}).tap();
   await update();
   assert.ok(await box.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<2));
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
@@ -1564,7 +1965,7 @@ test("phase 1 touching a moving jump stops it; an update follows only after the 
   await page.getByText("末行 0",{exact:true}).waitFor();
   await page.evaluate(()=>document.fonts.ready);
   await history.evaluate(e=>e.scrollTop=120);
-  await page.locator("#latest").tap();
+  await page.locator("#jumpBottom").tap();
   await page.waitForFunction(()=>document.querySelector("#history").scrollTop>190);
   const [pos,after,max]=await history.evaluate(async e=>{
     e.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,pointerType:"touch",isPrimary:true}));
@@ -1584,8 +1985,8 @@ test("phase 1 touching a moving jump stops it; an update follows only after the 
   const near=await history.evaluate(e=>e.scrollTop);
   await next();
   assert.ok(Math.abs(await history.evaluate(e=>e.scrollTop)-near)<=2);
-  await page.locator("#latest").tap();
-  await page.locator("#latest").waitFor({state:"hidden"});
+  await page.getByRole("button",{name:/^(有新消息|直达底部)$/}).tap();
+  await page.waitForFunction(()=>document.querySelector("#jumpBottom").hidden && document.querySelector("#latest").hidden);
   await next();
   assert.ok(await history.evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
@@ -1612,16 +2013,16 @@ test("phase 1 manual navigation is smooth, reduced motion is instant and refresh
   });
   await page.locator("#replyStart").tap();
   await page.waitForFunction(()=>document.querySelector("#history").scrollTop<180);
-  await page.locator("#latest").tap();
+  await page.locator("#jumpBottom").tap();
   await page.waitForFunction(()=>{const h=document.querySelector("#history");return h.scrollHeight-h.scrollTop-h.clientHeight<=2});
   await page.locator("#openIndex").tap();
   await page.locator("#findResults .round").first().tap();
   await page.waitForFunction(()=>document.querySelector("#history").scrollTop<26);
   assert.deepEqual(await page.evaluate(()=>window.modes),["smooth","smooth","smooth"]);
   await page.emulateMedia({reducedMotion:"reduce"});
-  await page.getByRole("button",{name:"最新回复",exact:true}).tap();
+  await page.locator("#jumpNext").tap();
   assert.ok(await h.evaluate(e=>Math.abs(e.querySelector(".codex").getBoundingClientRect().top-e.getBoundingClientRect().top-18)<2));
-  await page.locator("#latest").tap();
+  await page.locator("#jumpBottom").tap();
   assert.ok(await h.evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
   await h.evaluate(e=>e.scrollTop=0);
   await page.locator('#chat[data-scrolled="false"]').waitFor();
@@ -1650,7 +2051,14 @@ test("phase 1 message long press and desktop menu copy, select and quote without
   await sheet.getByText("复制消息",{exact:true}).tap();
   await sheet.waitFor({state:"hidden"});
   assert.equal(await page.evaluate(()=>window.copied),head().turns[0].messages[0].text);
-  await longTouch(page,reply,()=>sheet.waitFor());
+  // Holding a reply belongs to native text selection. The toolbar and right
+  // click still provide the same actions without intercepting touch handles.
+  await longTouch(page,reply,()=>page.waitForTimeout(650));
+  assert.ok(await sheet.isHidden());
+  await reply.evaluate(el=>el.dispatchEvent(new PointerEvent("contextmenu",{pointerType:"touch",bubbles:true,cancelable:true})));
+  assert.ok(await sheet.isHidden());
+  await page.evaluate(()=>getSelection().removeAllRanges());
+  await page.getByRole("button",{name:"更多回复操作"}).tap();
   await sheet.getByText("选择复制").tap();
   await page.locator("#replyExcerpt").evaluate(e=>e.setSelectionRange(0,2));
   await page.locator("#quoteSelection").tap();
@@ -2106,9 +2514,10 @@ test("manual refresh keeps the reading position until the new message is request
   await page.locator("#messages article").first().waitFor();
   const box=page.locator("#history");
   await box.evaluate(el=>el.scrollTop=240);
-  await page.locator("#returnReply").waitFor();
+  await page.locator("#jumpBottom").waitFor();
   await page.locator("#refresh").click();
   await page.getByText("有新消息").waitFor();
+  assert.ok(await page.locator("#jumpBottom").isHidden(),"the notice already takes the reader to the end");
   assert.ok(Math.abs(await box.evaluate(el=>el.scrollTop)-240)<3);
   await page.locator("#latest").click();
   await page.locator("#latest").waitFor({state:"hidden"});
@@ -2208,6 +2617,8 @@ async function desktop(t,overrides={},width=740,height=680) {
         if (fields.version!==state.update.version || state.update.blocker) throw Error("未确认版本");
         state.update.state="installing";
       }
+      if (action==="shared_start" && fields.prepare==="independent") return {...state,switchConfirm:"single-use"};
+      if (action==="shared_start" && state.desktop==="running" && fields.confirm!=="single-use") throw Error("请确认");
       if (action==="shared_start") Object.assign(state,state.pauseLaunch?{sharingStarted:true}:{desktop:"running",shared:true});
       if (action==="direct_configure") {
         if (!fields.token || fields.terms!==state.direct.terms) throw Error("需要同意条款并提供令牌");
@@ -2233,6 +2644,13 @@ async function desktop(t,overrides={},width=740,height=680) {
       }
       if (action==="lan_stop" || action==="stop") state.lan=null;
       if (action==="direct_approval") state.direct.devices.find(d=>d.id===fields.id).commandApproval=fields.enabled;
+      if (action==="direct_renew") {
+        const d=state.direct.devices.find(d=>d.id===fields.id);
+        if (!d || state.renewFailed) throw Error("浏览器已过期或已撤销，请重新配对。");
+        const now=Math.floor(Date.now()/1000);
+        if (d.remember) d.renewUntil=now+30*86400;
+        else d.expires=now+6*3600;
+      }
       if (action==="direct_revoke") state.direct.devices=state.direct.devices.filter(d=>d.id!==fields.id);
       if (action==="direct_pair") Object.assign(state.direct,{code:"0123456789",seconds:180,readOnly:fields.readOnly});
       if (action==="direct_cancel") state.direct.code="";
@@ -2252,6 +2670,25 @@ async function desktop(t,overrides={},width=740,height=680) {
   await page.waitForFunction(()=>window.actions.includes("status"));
   return page;
 }
+
+test("independent Desktop switches with inline confirmation and no close on cancel",async t=>{
+  const page=await desktop(t,{desktopSwitch:{phase:"idle"}},545,625);
+  const start=page.locator("#quickSharedStart"), prompt=page.locator("#switchPrompt");
+  await start.filter({hasText:"切换到共享后台"}).click();
+  await prompt.waitFor();
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  assert.match(await prompt.innerText(),/ChatGPT/);
+  await shot(page,"desktop-switch");
+  await page.locator("#switchCancel").click();
+  assert.equal(await page.evaluate(()=>window.fixture.shared),false);
+  await page.locator("#desktopSharedBtn").click();
+  await page.locator("#switchConfirm").click();
+  await page.locator("#desktopDetailTitle").filter({hasText:"已共享"}).waitFor();
+  assert.ok(await prompt.isHidden());
+  await page.locator("#backBtn").click();
+  assert.ok(await start.isHidden());
+});
 
 test("shared startup only from a stopped Desktop, with explicit connection status",async t=>{
   const page=await desktop(t,{desktop:"stopped"},510,555);
@@ -2282,8 +2719,12 @@ test("startup options are independent, explicit and reversible at minimum window
   const page=await desktop(t,{startup:startupDefaults,direct:activeDirect,bridge:"write",update:{...idleUpdate,current:"0.26.0"}},510,555);
   await page.evaluate(()=>window.trayListeners["roamdeck-navigate"]({payload:"settings"}));
   const login=page.locator("#autoStart"), restore=page.locator("#restoreDirect");
+  const shared=page.locator("#loginShared");
+  assert.ok(await shared.isDisabled());
   assert.ok(await page.locator("#restoreOptions").isHidden());
   await login.check();
+  await shared.check();
+  assert.ok(await shared.isChecked());
   assert.ok(!await restore.isChecked());
   await restore.check();
   await page.locator("#startShared").selectOption("shared");
@@ -2294,11 +2735,13 @@ test("startup options are independent, explicit and reversible at minimum window
   await page.setViewportSize({width:740,height:680});
   await shot(page,"settings-startup");
   await login.uncheck();
+  assert.ok(await shared.isDisabled());
   assert.ok(await restore.isChecked());
   await restore.uncheck();
+  assert.ok(await shared.isChecked());
   assert.ok(await page.locator("#restoreOptions").isHidden());
   assert.equal(await page.evaluate(()=>window.fixture.direct.online),true);
-  assert.deepEqual(await actions(page),Array(5).fill("startup_configure"));
+  assert.deepEqual(await actions(page),Array(6).fill("startup_configure"));
   await changeDesktop(page,{startupFailure:true});
   await login.click();
   await page.locator("#startupError").filter({hasText:"保存失败"}).waitFor();
@@ -2442,6 +2885,42 @@ test("direct HTTPS device approvals are opt-in, revocable, and unavailable to re
   await first.getByRole("button",{name:"确认撤销",exact:true}).click();
   assert.equal(await page.locator("#devicesList .device-card").count(),1);
   assert.ok(await page.locator("#devicesList").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+});
+
+test("desktop browser renewal targets one device, preserves access and shows pending sync",async t=>{
+  const now=Math.floor(Date.now()/1000);
+  const trusted={id:"a2b341",name:"Android 浏览器",last:now-3600,expires:now+86400,remember:true,readOnly:false,commandApproval:true};
+  const temp={id:"91cd732",name:"网页浏览器",last:now-600,expires:now+3600,remember:false,readOnly:true};
+  const page=await desktop(t,{direct:{...activeDirect,devices:[trusted,temp]},bridge:"write"},690,550);
+  await page.locator("#rowDevices").click();
+  const cards=page.locator(".device-card"), first=cards.first(), second=cards.last();
+  await first.getByRole("button",{name:"续期 30 天"}).click();
+  assert.match(await first.innerText(),/命令审批会一并延长/);
+  assert.deepEqual(await actions(page),[]);
+  await shot(page,"renew-confirm");
+  await first.getByRole("button",{name:"确认续期"}).click();
+  await first.getByRole("button",{name:"待同步",disabled:true}).waitFor();
+  assert.match(await first.innerText(),/原浏览器打开直连/);
+  assert.match(await first.innerText(),/命令审批已开启/);
+  assert.equal(await page.evaluate(()=>window.fixture.direct.devices[1].expires),temp.expires);
+  await shot(page,"renew-pending");
+  await page.evaluate(()=>{const d=window.fixture.direct.devices[0];d.expires=d.renewUntil;d.renewUntil=0;return poll();});
+  await first.getByRole("button",{name:"续期 30 天"}).waitFor();
+  assert.doesNotMatch(await first.innerText(),/待同步/);
+  await page.setViewportSize({width:510,height:555});
+  await second.getByRole("button",{name:"续期 6 小时"}).click();
+  assert.match(await second.innerText(),/关闭直连后失效/);
+  await second.getByRole("button",{name:"确认续期"}).click();
+  assert.ok(await page.evaluate(t=>window.fixture.direct.devices[1].expires>=t+21600,now));
+  assert.equal(await second.getByRole("button",{name:/审批/}).count(),0);
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  assert.deepEqual(await actions(page),["direct_renew","direct_renew"]);
+  await shot(page,"renew-small");
+  await changeDesktop(page,{direct:{...configuredDirect,devices:[trusted]},renewFailed:true});
+  await first.getByRole("button",{name:"续期 30 天"}).click();
+  await first.getByRole("button",{name:"确认续期"}).click();
+  await page.locator("#feedback.warn").filter({hasText:"请重新配对"}).waitFor();
+  assert.doesNotMatch(await first.innerText(),/待同步/);
 });
 
 test("desktop LAN is opt-in, uses the actual fallback port and keeps pairing out of the QR URL",async t=>{
@@ -2812,6 +3291,14 @@ test("accessibility checks on login, list, chat and desktop", {skip:!process.env
   await extra.page.locator("#suggestClose").tap();
   await extra.page.locator("#text").fill("");
   await extra.page.locator("#chatSkills button").tap();
+  const marking=await mobile(t,{thread:one,width:320,height:640,api:p=>p.endsWith(one) ?
+    {json:head("## 备选行程\n\n先在湖边散步。\n\n- 老街\n- 码头")} : undefined});
+  await marking.page.locator(".note-start").tap();
+  await scan(marking.page,"tap-annotation");
+  await marking.page.locator(".codex li").first().tap();
+  await scan(marking.page,"tap-annotation-selected");
+  await marking.page.emulateMedia({colorScheme:"dark"});
+  await scan(marking.page,"tap-annotation-dark");
   await selectForNote(extra.page,"article.codex .message p");
   await extra.page.locator("#noteSelection").tap();
   await extra.page.locator("#noteText").fill("请展开。");
@@ -2850,10 +3337,32 @@ test("accessibility checks on login, list, chat and desktop", {skip:!process.env
   await extra.page.locator("#drawerClose").tap();
   await extra.page.locator(".queue-preview").click();
   await scan(extra.page,"queue-editor");
+  const wide=(await floatingReport(t,{width:1440,height:900,direct:true,touch:false})).page;
+  await wide.locator("#threads .thread").first().waitFor();
+  await scan(wide,"web-two-columns");
+  await wide.locator("#desktopNote").click();
+  await wide.locator(".message [data-note-part]").first().click();
+  await wide.locator("#noteText").fill("再核对一下。");
+  await scan(wide,"web-note-panel");
+  await wide.locator("#openIndex").click();
+  await scan(wide,"web-map-panel");
+  await wide.emulateMedia({colorScheme:"dark"});
+  await wide.setViewportSize({width:1024,height:768});
+  await wide.locator("body:not([data-rail])").waitFor();
+  await scan(wide,"web-map-dark");
   const desk=await desktop(t,{startup:{...startupDefaults,autoStart:true,restoreDirect:true,armed:true}});
   await scan(desk,"desktop");
   await desk.locator("#openSettings").click();
   await scan(desk,"desktop-settings");
+  await desk.locator("#backBtn").click();
+  const now=Math.floor(Date.now()/1000);
+  await changeDesktop(desk,{direct:{...activeDirect,devices:[
+    {id:"abcd1234",name:"Android 浏览器",last:now,expires:now+3600,remember:true,readOnly:false},
+    {id:"efab1234",name:"网页浏览器",last:now,expires:now+86400,remember:true,readOnly:true,renewUntil:now+30*86400}
+  ]}});
+  await desk.locator("#rowDevices").click();
+  await desk.getByRole("button",{name:"续期 30 天"}).click();
+  await scan(desk,"desktop-browser-renewal");
   assert.equal(violations.length,0,JSON.stringify(violations));
   console.log("axe",screens,"views",violations.length,"violations",contrasts.length,"contrast samples, minimum",Math.min(...contrasts));
   assert.ok(Math.min(...contrasts)>=4.5);
@@ -3630,7 +4139,7 @@ test("direct model list retries in place, keeps the toolbar in place and restore
   const after=await model.boundingBox();
   assert.ok(Math.abs(before.y-after.y)<2,JSON.stringify({before,after}));
   assert.equal(await model.innerText(),"Model 8");
-  assert.equal(await page.locator("#tuneValue").innerText(),"低");
+  assert.equal(await page.locator("#tuneValue").innerText(),"Low");
   await model.tap();
   await page.locator('#modelChoice [value="model-8"]:checked').waitFor({state:"attached"});
   assert.equal(await page.locator("#modelDialog").evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
@@ -3639,7 +4148,7 @@ test("direct model list retries in place, keeps the toolbar in place and restore
   assert.equal(await page.locator("#effortChoice input:checked").inputValue(),"high");
   await page.keyboard.press("Escape");
   assert.equal(await model.innerText(),"model-7");
-  assert.equal(await page.locator("#tuneValue").innerText(),"高");
+  assert.equal(await page.locator("#tuneValue").innerText(),"High");
   await page.setViewportSize({width:667,height:320});
   await model.tap();
   await page.locator("#modelChoice input:checked").waitFor({state:"attached"});
@@ -3709,6 +4218,37 @@ test("the rotated add button collapses the skill picker in a single tap",async t
   assert.equal(await page.locator("#chatSkills button").count(),1);
   assert.equal(await page.locator("#text").inputValue(),"已有草稿");
   assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
+test("English effort names fit the phone and keep the original selection IDs",async t=>{
+  const efforts=["none","minimal","low","medium","high","xhigh","max","ultra","persistent"], sends=[];
+  const {page}=await mobile(t,{thread:one,width:360,height:720,api(path,req){
+    if(path.endsWith(one))return {json:{...head(),model:"gpt-6.3-astra",effort:"persistent",continuous:true}};
+    if(path==="/api/models")return {json:{models:[{id:"gpt-6.3-astra",name:"GPT-6.3-Astra",efforts,
+      default:"high",tiers:[{id:"priority",name:"Fast"}]}]}};
+    if(path.endsWith("/send")){sends.push(req.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  await page.locator("#tuneModel").tap();
+  await page.locator("#effortChoice label").first().waitFor();
+  assert.deepEqual(await page.locator("#effortChoice label span").allTextContents(),
+    ["None","Minimal","Low","Medium","High","Extra High","Max","Ultra","Persistent"]);
+  await page.locator("#tierChoice input[value=priority]").check();
+  assert.equal(await page.locator("#continuous").innerText(),"Persistent");
+  await page.evaluate(()=>document.fonts.ready);
+  for(const width of [320,350,360,375,390,430]){
+    await page.setViewportSize({width,height:720});
+    await shot(page,"effort-"+width);
+    const clipped=await page.locator("#tuneValue, #refresh, #effortChoice, #effortChoice label span, .send-modes:visible")
+      .evaluateAll(items=>items.filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>[e.id||e.textContent,e.clientWidth,e.scrollWidth]));
+    assert.deepEqual(clipped,[],String(width)+"px: "+JSON.stringify(clipped));
+  }
+  await page.locator("#effortChoice input[value=xhigh]").check();
+  await page.locator("#tuneModel").tap();
+  assert.equal(await page.locator("#tuneValue").innerText(),"Extra High · 快速");
+  await page.locator("#text").fill("核对计划");
+  await page.locator("#send").tap();
+  await page.waitForFunction(()=>!document.getElementById("text").value);
+  assert.deepEqual(sends[0].selection,{model:"gpt-6.3-astra",effort:"xhigh",tier:"priority"});
 });
 
 test("phone model chooser scopes speed and effort to the model and retains drafts on busy rejection",async t=>{
@@ -3989,7 +4529,7 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
   await page.locator("#tierChoice input[value=priority]").check();
   await page.locator("#firstTune").tap();
   assert.equal(await page.locator("#createModelValue").innerText(),"Model A");
-  assert.equal(await page.locator("#firstTuneValue").innerText(),"高 · 快速");
+  assert.equal(await page.locator("#firstTuneValue").innerText(),"High · 快速");
   assert.equal(await page.locator("#createLiveLabel").count(),0);
   assert.ok(await page.locator("#createDialog").evaluate(el=>el.scrollWidth<=el.clientWidth));
   await shot(page,"new-model");
@@ -4729,6 +5269,48 @@ test("linked document previews hide download and distinguish scope, missing file
   assert.equal(await page.locator("#documentNote").innerText(),"");
 });
 
+test("plain web and thread URLs are blue in replies without linkifying code, local addresses or punctuation",async t=>{
+  const source=[
+    "# 参考 https://example.org/a_(b)。",
+    "网址见 **https://example.org/中文?q=ok#abc**，或 <https://example.org/t>。",
+    "单独链接",
+    "| 上一页 | 对话 |\n| --- | --- |\n| https://example.org/3 | 回到会话 |",
+    "继续看 codex://threads/"+two+"这个会话。",
+    "https://127.0.0.1:5000/abc http://localhost:8090/secret https://me:pw@example.org/a",
+    "javascript:alert(1) file:///tmp/demo.html codex://threads/bad",
+    "`https://example.org/code`\n\n```txt\nhttps://example.org/block\n```"
+  ].join("\n\n");
+  const {page,calls}=await mobile(t,{thread:one,width:360,api(path){
+    if (path.endsWith(one)) {
+      const data=head(source),msg=data.turns[0].messages[1];
+      msg.files=["单独链接","回到会话"];
+      msg.fileHints=[{kind:"link",host:"example.org"},{kind:"thread",id:two}];
+      msg.fileSpans=msg.files.map((s,i)=>[source.indexOf(s),source.indexOf(s)+s.length,i]);
+      return {json:data};
+    }
+    if (path.endsWith(two)) return {json:head("切换成功")};
+  }});
+  const body=page.locator("#messages .codex .message");
+  await body.locator("h3 .reply-link").waitFor();
+  assert.equal(await body.locator("a").count(),7);
+  assert.equal(await body.locator("code a,pre a").count(),0);
+  assert.equal(await body.locator("h3 a").getAttribute("href"),"https://example.org/a_(b)");
+  assert.equal(await body.locator("strong a").textContent(),"https://example.org/中文?q=ok#abc");
+  assert.equal(await body.locator("table a").count(),2);
+  assert.equal(await body.locator("a[href^='#']").count(),2);
+  assert.equal(await body.locator("a[href^='https:'][target='_blank'][rel~='noreferrer']").count(),4);
+  assert.equal(await body.locator("a[data-kind=link]").count(),1);
+  assert.ok(await body.locator("a").evaluateAll(links=>links.every(a=>{
+    const color=getComputedStyle(a).color.match(/\d+/g).map(Number);
+    return color[2]>color[0] && color[2]>color[1];
+  })));
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,0);
+  await body.getByText("回到会话",{exact:true}).tap();
+  await page.getByText("切换成功",{exact:true}).waitFor();
+  assert.ok(page.url().endsWith("#"+two));
+  assert.equal(calls.filter(c=>c.endsWith("/open")).length,0);
+});
+
 test("consecutive Markdown photo paragraphs form a strip and a standalone HTML link has one launch card",async t=>{
   const {page,calls}=await mobile(t,{thread:one,width:390,height:800,api(path){
     if(path.endsWith(one)){
@@ -4842,6 +5424,108 @@ test("completed replies group changes, read one diff at a time and require a fre
   assert.ok(!calls.some(c=>c.endsWith("/send")));
 });
 
+test("audio and video open inline on tap, never download by default and stop on thread changes",async t=>{
+  const wav=Buffer.alloc(44+48000);
+  wav.write("RIFF"); wav.writeUInt32LE(wav.length-8,4); wav.write("WAVEfmt ",8);
+  wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+  wav.writeUInt32LE(8000,24); wav.writeUInt32LE(16000,28); wav.writeUInt16LE(2,32);
+  wav.writeUInt16LE(16,34); wav.write("data",36); wav.writeUInt32LE(wav.length-44,40);
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:680,api(path,req,url){
+    if(path.endsWith("/file")){
+      if(url.searchParams.get("index")==="1")return {status:415,json:{error:"不可播放"}};
+      return {contentType:"audio/wav",body:wav};
+    }
+    if(path.endsWith(one)){
+      const data=head("音频试听 · 视频片段"),msg=data.turns[0].messages[1];
+      msg.files=["音频试听","视频片段"]; msg.fileSpans=[[0,4,0],[7,11,1]];
+      msg.fileHints=[{kind:"audio",format:"WAV"},{kind:"video",format:"MP4"}];
+      return {json:data};
+    }
+  }});
+  const downloads=[];
+  page.on("download",d=>downloads.push(d.suggestedFilename()));
+  const audio=page.locator(".play-link[data-kind=audio]"),video=page.locator(".play-link[data-kind=video]");
+  const files=()=>calls.filter(c=>c.includes("/file?"));
+  await audio.waitFor();
+  await page.locator("#text").fill("草稿保留");
+  assert.deepEqual(files(),[]);
+  await audio.tap();
+  await page.waitForFunction(()=>document.querySelector(".media-player audio")?.currentTime>0);
+  const player=await page.locator(".media-player audio").elementHandle();
+  assert.ok(await player.evaluate(el=>el.controls && el.duration===3 && el.getBoundingClientRect().right<=innerWidth));
+  await video.tap();
+  assert.ok(await player.evaluate(el=>el.paused && !el.hasAttribute("src") && !el.isConnected));
+  assert.equal(await page.locator(".media-player").count(),1);
+  assert.ok(await page.locator(".media-player video").evaluate(el=>el.controls && el.playsInline));
+  await page.locator(".media-player").getByRole("button",{name:"重试"}).waitFor();
+  assert.ok(await page.locator("#messageJumps").isHidden());
+  await page.locator(".media-player").getByRole("button",{name:"关闭播放器"}).tap();
+  assert.equal(await page.locator(".media-player").count(),0);
+  assert.equal(await page.locator("#text").inputValue(),"草稿保留");
+  await audio.tap();
+  const again=await page.locator(".media-player audio").elementHandle();
+  await page.evaluate(id=>location.hash=id,two);
+  await page.locator(".media-player").waitFor({state:"detached"});
+  assert.ok(await again.evaluate(el=>el.paused && !el.hasAttribute("src")));
+  assert.ok(files().length>=2 && files().every(url=>url.includes("&play=1")));
+  assert.deepEqual(downloads,[]);
+});
+
+test("paired HTML chapter links use the preview title and open only the local chapter",async t=>{
+  const {page,calls}=await mobile(t,{report:true,thread:one,api(path,req,url){
+    if(path.endsWith("/file"))return {json:{kind:"html",pages:1,resources:[],children:["正文"],
+      display:{html:'<div style="height:1400px"></div><details><summary>目录</summary>'+
+        '<h2 id="part-2">第二章</h2></details><div style="height:1200px"></div>',assets:[],sources:[],prefix:"rd-aaa-"}}};
+    if(path.endsWith(one)){
+      const data=head("📚 **查看试算**　·　离线原件\n\n另见第一章。"),msg=data.turns[0].messages[1];
+      msg.files=["查看试算","离线原件","第一章"];
+      msg.fileSpans=[[4,8,0],[13,17,1],[21,24,2]];
+      msg.fileHints=[{kind:"computer"},{kind:"document",format:"HTML",jump:"part-2",previewIndex:0},
+        {kind:"document",format:"HTML",jump:"part-1"}];
+      return {json:data};
+    }
+  }});
+  const chapter=page.locator(".message strong .chapter-link");
+  await chapter.waitFor();
+  assert.equal(await chapter.getAttribute("title"),"查看试算");
+  assert.equal(await page.locator(".computer-link").count(),0);
+  assert.equal(await page.locator(".result-card").count(),1);
+  assert.equal(await page.locator(".result-name").textContent(),"第一章");
+  assert.doesNotMatch(await page.locator(".codex").innerText(),/离线原件|·|电脑临时链接/);
+  assert.ok(!calls.some(c=>c.includes("/file?")));
+  await chapter.tap();
+  const target=page.frameLocator("#reportFrame").locator("#part-2");
+  assert.equal(await target.evaluate(()=>location.hash),"#part-2");
+  await page.locator("#reportStage:not([data-loading])").waitFor();
+  const offset=await target.evaluate(el=>el.getBoundingClientRect().top);
+  assert.ok(Math.abs(offset)<2,"chapter offset "+offset);
+  const files=calls.filter(c=>c.includes("/file?"));
+  assert.equal(files.length,1);
+  assert.match(files[0],/[?&]index=1&/);
+});
+
+test("HTML chapter card, mode menu and reader reveal the linked section",async t=>{
+  const {page}=await mobile(t,{report:true,thread:one,api(path,req,url){
+    if(path.endsWith("/file"))return {json:{kind:"html",pages:1,resources:[],
+      children:[{tag:"details",children:[{tag:"summary",children:["目录"]},{tag:"h2",anchor:"章-2",children:["第二章"]}]}],
+      display:url.searchParams.has("layout") ? {html:'<details><summary>目录</summary><p id="章-2">第二章</p></details>',
+        assets:[],sources:[],prefix:"rd-aaa-"} : null}};
+    if(path.endsWith(one)){
+      const data=head("详见章节。"),msg=data.turns[0].messages[1];
+      msg.files=["章节"]; msg.fileSpans=[[2,4,0]]; msg.fileHints=[{kind:"document",format:"HTM",jump:"章-2"}];
+      return {json:data};
+    }
+  }});
+  const card=page.locator(".result-card");
+  await card.locator(".result-main").tap();
+  await page.frameLocator("#reportFrame").getByText("第二章").waitFor();
+  await page.locator("#documentClose").tap();
+  await card.getByRole("button",{name:"选择打开方式"}).tap();
+  await page.locator("#replySheet").getByText("阅读",{exact:true}).tap();
+  await page.locator("#documentBody").getByText("第二章").waitFor();
+  assert.ok(await page.locator("#documentBody details").evaluate(el=>el.open));
+});
+
 test("final HTML launch card and reply actions support reading, local speech and quoting a selection",async t=>{
   const {page,calls}=await mobile(t,{thread:one,width:360,height:740,init:()=>{
     Object.defineProperty(window,"speechSynthesis",{value:{getVoices:()=>[{name:"中文",lang:"zh-CN",localService:true}],
@@ -4914,6 +5598,321 @@ test("compact HTML displays its layout on cellular without fetching the original
   assert.equal(files().length,3);
   assert.ok(files().slice(1).every(url=>url.includes("image=1") && !url.includes("abc.2")));
   await page.locator("#documentClose").tap();
+});
+
+function floatingReport(t,options={}) {
+  const {delay,...viewport}=options;
+  const html='<style>body{margin:12px}#intro{height:1300px}input:not(:checked)+article{display:none}</style>'+
+    '<input type="radio" name="tab" id="day" checked><article>路线</article>'+
+    '<input type="radio" name="tab" id="cost"><article>预算</article>'+
+    '<details><summary>查看明细</summary><p>船票 35 元</p></details><div id="intro">步行路线</div><b>终点</b>';
+  const display={html,assets:[],sources:[],prefix:"rd-0123456789abcdef-"};
+  return mobile(t,{report:true,thread:one,width:390,height:780,...viewport,async api(path,req,url){
+    if(path.endsWith("/file")){
+      if(delay) await delay;
+      if(url.searchParams.get("index")==="1") return {json:{kind:"text",text:"说明文件",pages:1}};
+      return {json:{kind:"html",display,pages:1,resources:[],children:[{tag:"p",children:["路线详情"]},
+        ...Array.from({length:50},(_,i)=>({tag:"p",children:["第 "+(i+1)+" 站"]}))]}};
+    }
+    if(path.endsWith(one)){
+      const data=head("点开行程报告，查看明细。"),msg=data.turns[0].messages[1];
+      msg.files=["周末旅行安排 · 湖边行程和费用明细.html","说明.txt"];
+      msg.fileHints=[{kind:"document",format:"HTML"},{kind:"document",format:"TXT"}];
+      return {json:data};
+    }
+  }});
+}
+
+test("desktop docks the existing list, annotation editor, map and live HTML without hiding the conversation",async t=>{
+  const {page,calls}=await floatingReport(t,{width:1440,height:900,touch:false,direct:true});
+  const loc=id=>page.locator("#"+id), drawer=loc("drawer"),text=loc("text"),note=loc("noteText");
+  const visible=async id=>assert.ok(await loc(id).isVisible(),id+" should be visible");
+  const desktopState=async (side,rail)=>{
+    await page.waitForFunction(([side,rail])=>document.body.dataset.side===side && document.body.hasAttribute("data-rail")===rail,[side,rail]);
+    const geometry=await page.evaluate(()=>{
+      const rect=id=>document.getElementById(id).getBoundingClientRect();
+      const side=({notes:"noteEditor",map:"findDialog",report:"documentViewer"})[document.body.dataset.side];
+      return {left:document.body.hasAttribute("data-rail") ? rect("drawerPanel").right : 0,
+        right:side ? rect(side).left : innerWidth,
+        chat:[rect("history").left,rect("history").right],dock:rect("compose").width,
+        overflow:document.documentElement.scrollWidth-innerWidth,blocked:document.querySelector("dialog:modal")!==null,
+        inert:document.getElementById("history").inert};
+    });
+    assert.ok(geometry.left<=geometry.chat[0]+1 && geometry.right>=geometry.chat[1]-1,JSON.stringify(geometry));
+    assert.ok(geometry.overflow<=1 && geometry.dock<=761 && geometry.dock>470,JSON.stringify(geometry));
+    assert.ok(!geometry.blocked && !geometry.inert);
+    await visible("history");await visible("text");
+  };
+  await page.locator("#threads .thread").first().waitFor();
+  await desktopState("",true);
+  assert.ok(!await drawer.evaluate(el=>el.matches(":modal")));
+  await text.fill("请把船票和交通费分开。");
+  await shot(page,"pc-home");
+  await loc("desktopNote").click();
+  await desktopState("notes",true);
+  await page.locator(".message [data-note-part]").first().click();
+  await note.fill("请列一下每站的时间。");
+  await shot(page,"pc-notes");
+  await loc("desktopReport").click();
+  await page.locator('#reportLayout[aria-busy="false"]').waitFor();
+  await desktopState("report",true);
+  const frame=page.frameLocator("#reportFrame");
+  await frame.locator("#cost").check();
+  await frame.locator("summary").click();
+  await text.fill("请把船票和交通费分开。另列住宿费。");
+  await shot(page,"pc-report");
+  assert.equal(await loc("notePicks").locator("button span").innerText(),"请列一下每站的时间。");
+  await loc("openIndex").click();
+  await desktopState("map",true);
+  await text.click();
+  await desktopState("map",true);
+  await shot(page,"pc-map");
+  await page.setViewportSize({width:1024,height:768});
+  await desktopState("map",false);
+  await shot(page,"pc-map-narrow");
+  await loc("findClose").click();
+  await desktopState("",true);
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"text");
+  await loc("desktopReport").click();
+  await desktopState("report",false);
+  assert.ok(await frame.locator("#cost").isChecked());
+  assert.ok(await frame.getByText("船票 35 元",{exact:true}).isVisible());
+  assert.equal(calls.filter(c=>c.includes("/file?")&&c.includes("preview=1")).length,1);
+  await page.keyboard.press("Escape");
+  await desktopState("",true);
+  await loc("drawerClose").click();await desktopState("",false);
+  await loc("notePicks").locator("button").click();
+  await desktopState("notes",false);
+  assert.equal(await note.inputValue(),"请列一下每站的时间。");
+  await page.setViewportSize({width:1380,height:860});
+  await desktopState("notes",false);
+  await loc("openDrawer").click();
+  await desktopState("notes",true);
+  await page.setViewportSize({width:390,height:800});
+  await page.locator("body:not([data-workspace])").waitFor();
+  await visible("noteText");assert.ok(await drawer.isHidden());
+  assert.equal(await text.inputValue(),"请把船票和交通费分开。另列住宿费。");
+  await page.setViewportSize({width:1180,height:800});
+  await desktopState("notes",true);
+  await loc("noteHide").click();await desktopState("",true);
+  await loc("search").fill("整理");
+  await page.locator("#threads [data-thread='"+two+"']").click();
+  await page.waitForFunction(id=>location.hash==="#"+id,two);
+  assert.ok(await note.isHidden());assert.equal(await text.inputValue(),"");
+  await desktopState("",true);
+  await loc("search").fill("");
+  await page.locator("#threads [data-thread='"+one+"']").click();
+  await loc("notePicks").locator("button").waitFor();
+  assert.equal(await text.inputValue(),"请把船票和交通费分开。另列住宿费。");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("desktop mouse drag, list actions and resizing preserve each draft without stealing focus",async t=>{
+  const data=head("去湖边要 40 分钟。吃过饭，再去书店。");
+  data.model="gpt-6.3-astra";data.effort="persistent";
+  const {page,calls}=await mobile(t,{thread:one,width:1280,height:820,touch:false,colorScheme:"dark",direct:true,api:path=>{
+    if (path.endsWith(one))return {json:data};
+    if (path==="/api/auth")return {json:{csrf:"fixture",updates:true,readOnly:false}};
+    if (path==="/api/threads")return {json:{threads:rows,next:null,desktopMode:"shared"}};
+  }});
+  const loc=id=>page.locator("#"+id);
+  await page.locator("#threads .thread").first().waitFor();
+  await loc("text").fill("正文草稿");
+  const paragraph=page.locator("article.codex .message p").first();
+  const {x,y,right}=await paragraph.evaluate(el=>{
+    const node=el.firstChild,range=document.createRange(),start=node.data.indexOf("40");
+    range.setStart(node,start);range.setEnd(node,start+5);
+    const rect=range.getBoundingClientRect();
+    return {x:rect.x+.8,y:rect.top+rect.height/2,right:rect.right-.8};
+  });
+  await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(right,y,{steps:12});await page.mouse.up();
+  await loc("noteSelection").waitFor();
+  assert.equal(await page.evaluate(()=>getSelection().toString()),"40 分钟");
+  assert.ok(await loc("noteEditor").isHidden() && await loc("send").isEnabled());
+  await loc("noteSelection").click();
+  assert.equal(await loc("noteSource").textContent(),"40 分钟");
+  assert.equal(await page.evaluate(()=>[...CSS.highlights.get("note-range")][0].toString()),"40 分钟");
+  await loc("noteText").fill("缩到 25 分钟吧。");
+  await loc("text").click();
+  assert.equal(await loc("noteText").inputValue(),"缩到 25 分钟吧。");
+  await shot(page,"desktop-exact");
+  await loc("openIndex").click();
+  await loc("findDialog").waitFor();
+  assert.ok(!await page.evaluate(()=>CSS.highlights.has("note-range")));
+  await page.locator("#findResults button").first().click();
+  assert.ok(await loc("findDialog").isVisible());
+  await page.keyboard.press("Escape");
+  assert.ok(await loc("findDialog").isHidden());
+  await loc("drawerManage").click();
+  await page.locator("#drawerActions #sortMenu").waitFor();
+  await page.keyboard.press("Escape");
+  await loc("watchSettings").click();
+  await loc("watchDialog").waitFor();
+  assert.ok(await loc("drawer").isHidden());
+  await loc("watchClose").click();
+  await page.locator("#drawer[data-state=docked]").waitFor();
+  await loc("openIndex").click();
+  await page.setViewportSize({width:390,height:780});
+  await page.locator("body:not([data-workspace])").waitFor();
+  assert.ok(await loc("history").evaluate(el=>el.inert));
+  await loc("findClose").click();
+  assert.ok(!await loc("history").evaluate(el=>el.inert));
+  await loc("openDrawer").click();
+  await page.locator("#drawer[data-state=open]").waitFor();
+  await page.setViewportSize({width:960,height:720});
+  await page.locator("#drawer[data-state=docked]").waitFor();
+  assert.ok(!await loc("drawer").evaluate(el=>el.matches(":modal")));
+  await loc("desktopNote").click();
+  await loc("noteText").waitFor();
+  assert.equal(await loc("noteText").inputValue(),"缩到 25 分钟吧。");
+  assert.equal(await loc("text").inputValue(),"正文草稿");
+  assert.ok(await loc("drawer").isHidden());
+  await loc("openDrawer").click();
+  assert.ok(await loc("drawer").isVisible() && await loc("noteEditor").isHidden());
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("HTML floating report keeps the live frame, scroll and tabs while writing and restoring from the card",async t=>{
+  const {page,calls}=await floatingReport(t);
+  const card=page.locator("#messages .result-main"),viewer=page.locator("#documentViewer");
+  const shrink=page.locator("#reportMinimize"),dock=page.locator("#reportRestore"),draft=page.locator("#text");
+  const previews=()=>calls.filter(c=>c.includes("/file?")&&c.includes("preview=1"));
+  const aboveDraft=el=>el.getBoundingClientRect().bottom<=document.getElementById("text").getBoundingClientRect().top;
+  await card.tap();
+  await page.locator('#reportLayout[aria-busy="false"]').waitFor();
+  assert.ok(await shrink.isVisible());
+  const frame=page.frameLocator("#reportFrame");
+  await frame.locator("#cost").check();
+  await frame.locator("summary").tap();
+  const top=await frame.locator("body").evaluate(()=>{scrollTo(0,422);return scrollY});
+  assert.ok(top>300);
+  const original=await page.locator("#reportFrame").elementHandle();
+  await checkTouchTargets(viewer.locator(".doc-head button:visible"));
+  assert.ok(!await viewer.evaluate(el=>el.matches(":modal")));
+  assert.ok(await viewer.evaluate(aboveDraft));
+  await shrink.tap();
+  await dock.waitFor();
+  assert.ok(await viewer.isHidden());
+  assert.ok(!await draft.evaluate(el=>el===document.activeElement));
+  await draft.fill("保留我的草稿，核对船票价格");
+  await page.setViewportSize({width:390,height:384});
+  await page.locator("body.short").waitFor();
+  await checkTouchTargets(dock);
+  assert.ok(await dock.evaluate(aboveDraft));
+  await dock.tap();
+  await page.setViewportSize({width:390,height:780});
+  await page.locator("body:not(.short)").waitFor();
+  await viewer.waitFor();
+  assert.equal(await draft.inputValue(),"保留我的草稿，核对船票价格");
+  assert.ok(!await draft.evaluate(el=>el===document.activeElement));
+  assert.ok(await original.evaluate(el=>el===document.getElementById("reportFrame")));
+  assert.equal(await frame.locator("body").evaluate(()=>scrollY),top);
+  assert.ok(await frame.locator("#cost").isChecked());
+  assert.ok(await frame.locator("details").evaluate(el=>el.open));
+  await shrink.tap();
+  await card.tap();
+  await viewer.waitFor();
+  assert.ok(await dock.isHidden());
+  assert.equal(await frame.locator("body").evaluate(()=>scrollY),top);
+  assert.equal(previews().length,1);
+  await page.locator("#documentClose").tap();
+  assert.equal(await page.locator("#reportFrame").count(),0);
+  assert.ok(await dock.isHidden());
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("HTML floating report restores full screen and reading position, back minimizes and close releases",async t=>{
+  const {page,calls}=await floatingReport(t,{width:320,height:642,colorScheme:"dark"});
+  const viewer=page.locator("#documentViewer"), dock=page.locator("#reportRestore"), reader=page.locator("#documentScroll");
+  await page.locator("#messages .result-main").tap();
+  await page.locator('#reportLayout[aria-busy="false"]').waitFor();
+  await page.locator("#reportExpand").tap();
+  assert.ok(await viewer.evaluate(el=>el.matches(":modal")));
+  await page.locator("#reportRead").tap();
+  await page.locator("#documentBody p").last().waitFor();
+  const top=await reader.evaluate(el=>el.scrollTop=415);
+  await page.locator("#reportMinimize").tap();
+  await dock.waitFor();
+  await page.locator("#text").fill("先写到一半");
+  await dock.tap();
+  await reader.waitFor();
+  assert.ok(await viewer.evaluate(el=>el.matches(":modal")));
+  assert.equal(await reader.evaluate(el=>el.scrollTop),top);
+  await page.locator("#reportExpand").tap();
+  assert.ok(!await viewer.evaluate(el=>el.matches(":modal")));
+  assert.equal(await reader.evaluate(el=>el.scrollTop),top);
+  await page.keyboard.press("Escape");
+  await dock.waitFor();
+  assert.ok(await viewer.isHidden());
+  await dock.tap();
+  assert.equal(await reader.evaluate(el=>el.scrollTop),top);
+  await page.locator("#documentClose").tap();
+  await viewer.waitFor({state:"hidden"});
+  assert.ok(await dock.isHidden());
+  assert.equal(await page.locator("#reportFrame").count(),0);
+  assert.equal(await page.locator("#text").inputValue(),"先写到一半");
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,1);
+  await page.locator("#messages a[data-kind=document]:not(.result-main)").tap();
+  await page.locator("#documentBody").getByText("说明文件").waitFor();
+  assert.ok(await page.locator("#reportMinimize").isHidden());
+  assert.ok(await page.locator("#reportExpand").isHidden());
+  assert.ok(await viewer.evaluate(el=>el.matches(":modal")));
+});
+
+test("HTML floating report can finish loading while minimized and stays local to one conversation",async t=>{
+  let done;
+  const delay=new Promise(resolve=>done=resolve);
+  const {page,calls}=await floatingReport(t,{delay});
+  const dock=page.locator("#reportRestore"), viewer=page.locator("#documentViewer");
+  await page.locator("#messages .result-main").tap();
+  await page.locator("#reportMinimize").tap();
+  await dock.waitFor();
+  done();
+  await page.locator('#reportLayout[aria-busy="false"][aria-pressed="true"]').waitFor({state:"attached"});
+  assert.ok(await viewer.isHidden());
+  await dock.tap();
+  await page.frameLocator("#reportFrame").getByText("路线",{exact:true}).waitFor();
+  await page.locator("#openIndex").tap();
+  await page.locator("#findDialog").waitFor();
+  assert.ok(await viewer.isHidden());
+  assert.ok(await dock.isHidden());
+  await page.locator("#findClose").tap();
+  await dock.waitFor();
+  await page.evaluate(id=>location.hash=id,two);
+  await page.locator("#reportFrame").waitFor({state:"detached"});
+  assert.ok(await viewer.isHidden());
+  assert.ok(await dock.isHidden());
+  assert.equal(await page.locator("#documentName").textContent(),"");
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,1);
+});
+
+test("HTML floating report leaves narrow-screen shortcuts tappable and survives sending in the same chat",async t=>{
+  const {page,calls}=await floatingReport(t,{width:320,height:640});
+  const dock=page.locator("#reportRestore");
+  await page.locator("#messages .result-main").tap();
+  const frame=page.frameLocator("#reportFrame");
+  await frame.locator("#cost").check();
+  await page.locator("#reportMinimize").tap();
+  await dock.waitFor();
+  await page.locator("#text").fill("麻烦核算往返船票。");
+  await page.setViewportSize({width:320,height:340});
+  await page.locator("#replyStart").waitFor();
+  const disjoint=async selector=>page.evaluate(s=>{
+    const a=document.querySelector("#reportRestore").getBoundingClientRect(), b=document.querySelector(s).getBoundingClientRect();
+    return a.right<=b.left || a.left>=b.right || a.bottom<=b.top || a.top>=b.bottom;
+  },selector);
+  assert.ok(await disjoint("#replyStart"));
+  assert.ok(await disjoint("#text"));
+  await page.setViewportSize({width:320,height:640});
+  await page.locator("#replyStart").waitFor({state:"hidden"});
+  assert.ok(await disjoint("#messages .msg-tools .copy"));
+  await page.locator("#send").tap();
+  await page.getByText("已交给原会话。",{exact:true}).waitFor();
+  await dock.tap();
+  await frame.getByText("预算",{exact:true}).waitFor();
+  assert.ok(await frame.locator("#cost").isChecked());
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,1);
+  assert.equal(calls.filter(c=>c.endsWith("/send")).length,1);
 });
 
 test("isolated HTML opens directly with working tabs, scoped styles and no raw attachment fallback",async t=>{
@@ -5138,7 +6137,7 @@ test("the model picker keeps a draft caret and the latest message without openin
   await page.locator("#effortChoice input[value=high]").check();
   await checkTouchTargets(page.locator("#modelFields label:visible"));
   assert.ok(await page.locator("#modelChoice").isHidden());
-  assert.equal(await page.locator("#tuneValue").innerText(),"高 · 快速");
+  assert.equal(await page.locator("#tuneValue").innerText(),"High · 快速");
   await tune.tap();
   assert.equal(await page.locator("dialog[open]").count(),0);
   assert.ok(await page.locator("#compose").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
@@ -5197,10 +6196,10 @@ test("image previews wait for a tap, close in place and fail without breaking th
   assert.equal(await page.locator("#previewImage").getAttribute("src"),null);
   missing=true;
   await preview.click();
-  await page.waitForFunction(()=>document.querySelector("#previewState").textContent.startsWith("图片暂时")
+  await page.waitForFunction(()=>!document.querySelector("#retryImage").hidden
     || !document.getElementById("previewImage").hidden);
   assert.equal(calls.filter(s=>s.includes("/file?")).length,2);
-  assert.match(await page.locator("#previewState").innerText(),/图片暂时无法显示/);
+  assert.match(await page.locator("#previewState").innerText(),/找不到/);
   await page.locator("#closeViewer").click();
   assert.ok(await page.locator("#chat").isVisible());
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
@@ -5336,6 +6335,324 @@ function photoGrid(count) {
 }
 const photoFixture=()=>({path:join(home,"web/icon.png"),headers:{"Content-Type":"image/png"}});
 
+async function pictureGesture(page) {
+  const session=await page.context().newCDPSession(page);
+  return async (type,...points)=>{
+    await session.send("Input.dispatchTouchEvent",{type:"touch"+type,touchPoints:points.map(([x,y],id)=>({x,y,id}))});
+    // Chromium coalesces touch moves until a display frame.
+    if (type==="Move") await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  };
+}
+
+test("picture motion follows the finger, settles a cached pair, and resists an empty edge",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:760,init:photoWifi,api(path){
+    if(path.endsWith(one)) return photoGrid(3);
+    if(path.endsWith("/file")) return photoFixture();
+  }});
+  const tiles=page.locator("#messages a.photo"),img=page.locator("#previewImage"),count=page.locator("#pictureCount");
+  await tiles.nth(2).waitFor();
+  await tiles.nth(1).tap();
+  await img.waitFor();
+  const point=await pictureGesture(page);
+  const x=()=>img.evaluate(el=>el.getBoundingClientRect().left);
+  const origin=await x();
+  await point("Start",[290,330]);
+  await point("Move",[220,332]);
+  await point("Move",[132,334]);
+  const travel=origin-await x();
+  assert.ok(Math.abs(travel-158)<3,"photo travelled "+travel+"px during a 158px drag");
+  assert.equal(await count.innerText(),"2 / 3");
+  await page.waitForFunction(()=>[...document.querySelectorAll("#pictureStage img")].some(el=>
+    el.id!=="previewImage" && el.complete && el.naturalWidth>0 && el.getBoundingClientRect().left<innerWidth));
+  await point("End");
+  assert.equal(await count.innerText(),"3 / 3");
+  const settle=()=>page.waitForFunction(()=>document.querySelectorAll("#pictureStage img").length===1 &&
+    !document.querySelector("#pictureStage").getAnimations({subtree:true}).length);
+  assert.ok(await page.locator("#pictureStage").evaluate(el=>el.getAnimations({subtree:true}).some(a=>a.playState==="running")));
+  await settle();
+  assert.ok(Math.abs(await x()-origin)<1);
+  assert.equal(await page.locator("#pictureStage img").count(),1);
+  await point("Start",[250,310]);
+  await point("Move",[142,311]);
+  const edge=origin-await x();
+  assert.ok(edge>0 && edge<55);
+  await point("End");
+  await settle();
+  assert.equal(await count.innerText(),"3 / 3");
+  assert.ok(Math.abs(await x()-origin)<1);
+  await page.locator("#prevImage").tap();
+  await count.getByText("2 / 3",{exact:true}).waitFor();
+  assert.ok(await page.locator("#pictureStage").evaluate(el=>el.getAnimations({subtree:true}).length>0));
+  await page.locator("#closeViewer").tap();
+  await page.locator("#viewer").waitFor({state:"hidden"});
+  assert.equal(await page.locator("#pictureStage img").count(),1);
+  assert.equal(await img.getAttribute("src"),null);
+  assert.equal(calls.filter(c=>c.includes("/file?")).length,3);
+});
+
+test("picture motion reverses midway without jumping back to a page boundary",async t=>{
+  const {page}=await mobile(t,{thread:one,width:390,height:760,init:photoWifi,api(path){
+    if(path.endsWith(one)) return photoGrid(3);
+    if(path.endsWith("/file")) return photoFixture();
+  }});
+  await page.locator("#messages a.photo").nth(1).tap();
+  await page.locator("#previewImage").waitFor();
+  // Hold the transition so a busy test runner cannot miss its intermediate frames.
+  const clock=await page.context().newCDPSession(page);
+  await clock.send("Animation.setPlaybackRate",{playbackRate:0});
+  await page.locator("#nextImage").press("ArrowRight");
+  await page.locator("#pictureCount").getByText("3 / 3",{exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector("#pictureTrack").getAnimations().length);
+  const [before,after]=await page.locator("#pictureTrack").evaluate(track=>{
+    const moving=track.getAnimations()[0];
+    moving.pause();
+    moving.currentTime=moving.effect.getTiming().duration*.35;
+    const returning=track.querySelector("img:not(#previewImage)");
+    const x=returning.getBoundingClientRect().left;
+    document.getElementById("prevImage").click();
+    return [x,returning.getBoundingClientRect().left];
+  });
+  assert.ok(Math.abs(before-after)<1,"reversal jumped from "+before+" to "+after);
+  await clock.send("Animation.setPlaybackRate",{playbackRate:1});
+  await page.waitForFunction(()=>document.querySelectorAll("#pictureTrack img").length===1);
+  assert.equal(await page.locator("#pictureCount").textContent(),"2 / 3");
+  await page.locator("#nextImage").press("ArrowRight");
+  await page.locator("#nextImage:disabled").waitFor();
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await page.locator("#pictureCount").textContent(),"2 / 3");
+});
+
+test("picture motion holds the outgoing image on slow reads, cancels drags and ignores late results",async t=>{
+  let resume;
+  const delay=new Promise(resolve=>resume=resolve);
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:760,async api(path,req,url){
+    if(path.endsWith(one)) return photoGrid(3);
+    if(path.endsWith("/file")){
+      if(url.searchParams.get("index")==="1") await delay;
+      if(url.searchParams.get("index")==="2") return {...photoFixture(),path:join(home,"web/icon-512.png")};
+      return photoFixture();
+    }
+  }});
+  const img=page.locator("#previewImage"),count=page.locator("#pictureCount");
+  const reads=()=>calls.filter(c=>c.includes("/file?")).length;
+  await page.locator("#messages a[data-kind=image]").first().tap();
+  await img.waitFor();
+  const point=await pictureGesture(page);
+  await point("Start",[280,340]);
+  await point("Move",[148,346]);
+  assert.equal(reads(),1);
+  await point("Cancel");
+  await page.waitForFunction(()=>document.querySelectorAll("#pictureStage img").length===1);
+  assert.equal(await count.innerText(),"1 / 3");
+  assert.equal(reads(),1);
+  await touchScroll(page,[292,330],[-124,-8]);
+  await count.getByText("2 / 3",{exact:true}).waitFor();
+  await page.locator("#pictureStage img:not(#previewImage)").waitFor();
+  assert.ok(await img.isHidden());
+  await touchScroll(page,[289,330],[-139,-4]);
+  await img.waitFor();
+  assert.equal(await count.innerText(),"3 / 3");
+  resume();
+  await page.waitForFunction(()=>document.querySelectorAll("#pictureStage img").length===1);
+  // Only the third picture is 512 px. Check the decoded image even when the viewer uses a blob URL.
+  assert.equal(await img.evaluate(el=>el.naturalWidth),512);
+  assert.equal(new URL(await page.locator("#openImage").getAttribute("href"),origin).searchParams.get("index"),"2");
+  assert.equal(await page.locator("#previewState").textContent(),"");
+  assert.equal(reads(),3);
+});
+
+test("picture motion yields to pinch zoom and respects reduced motion",async t=>{
+  const {page}=await mobile(t,{thread:one,width:390,height:760,init:photoWifi,api(path){
+    if(path.endsWith(one)) return photoGrid(3);
+    if(path.endsWith("/file")) return photoFixture();
+  }});
+  const count=page.locator("#pictureCount"), img=page.locator("#previewImage");
+  await page.locator("#messages a.photo").nth(1).tap();
+  await img.waitFor();
+  const point=await pictureGesture(page);
+  await point("Start",[235,360]);
+  await point("Move",[166,356]);
+  await point("Start",[166,356],[263,356]);
+  await point("Move",[98,356],[322,356]);
+  await point("End");
+  await page.locator('#zoomImage[aria-pressed="true"]').waitFor();
+  assert.equal(await page.locator("#pictureStage img").count(),1);
+  assert.equal(await count.innerText(),"2 / 3");
+  await page.locator("#zoomImage").tap();
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await touchScroll(page,[68,320],[155,7]);
+  await img.waitFor();
+  assert.equal(await count.innerText(),"1 / 3");
+  assert.equal(await page.locator("#pictureStage").evaluate(el=>el.getAnimations({subtree:true}).length),0);
+  assert.equal(await page.locator("#pictureStage img").count(),1);
+});
+
+test("gallery swipes between separate work screenshots in chat order, across messages and loaded turns",async t=>{
+  const picture=(id,role="codex")=>({id,role,text:"",files:["查看图片"],fileHints:[{kind:"image"}]});
+  const {page,calls}=await mobile(t,{thread:one,width:393,height:760,direct:true,api(path){
+    if(path.endsWith("/file")) return photoFixture();
+    if(!path.endsWith(one)) return;
+    const data=head();
+    data.turns[0].messages=[picture("a"),{id:"doc",role:"codex",text:"附件",files:["说明.pdf"],fileHints:[{kind:"document",format:"PDF"}]},
+      picture("b"),{id:"note",role:"codex",text:"再看下一张。",files:[]},picture("c")];
+    data.turns.push({id:"earlier",status:"completed",messages:[picture("u","user")]});
+    return {json:data};
+  }});
+  const tiles=page.locator("#messages a[data-kind=image]"), count=page.locator("#pictureCount");
+  const reads=()=>calls.filter(c=>c.includes("/file?")).map(c=>new URLSearchParams(c.split("?")[1]).get("item"));
+  await tiles.nth(3).waitFor({state:"attached"});
+  await page.locator("#text").fill("保留草稿");
+  await tiles.nth(2).tap();
+  await page.locator("#previewImage").waitFor();
+  const top=await page.locator("#history").evaluate(el=>el.scrollTop);
+  assert.deepEqual(reads(),["b"]);
+  await touchScroll(page,[320,330],[-193,16]);
+  await page.locator("#previewImage").waitFor();
+  assert.deepEqual(reads(),["b","c"]);
+  assert.equal(await count.innerText(),"4 / 4");
+  assert.ok(await page.locator("#nextImage").isDisabled());
+  for (const [i,id] of [[3,"b"],[2,"a"],[1,"u"]]) {
+    await touchScroll(page,[63,320],[175,-14]);
+    await page.locator("#previewImage").waitFor();
+    assert.equal(await count.innerText(),i+" / 4");
+    assert.equal(new URL(await page.locator("#openImage").getAttribute("href"),origin).searchParams.get("item"),id);
+  }
+  assert.ok(await page.locator("#prevImage").isDisabled());
+  await page.locator("#nextImage").tap();
+  await count.getByText("2 / 4",{exact:true}).waitFor();
+  await page.locator("#previewImage").waitFor();
+  await page.locator("#closeViewer").tap();
+  await page.locator("#viewer").waitFor({state:"hidden"});
+  assert.ok(await page.locator("#drawer").isHidden());
+  assert.ok(await page.locator("#findDialog").isHidden());
+  assert.equal(await page.locator("#text").inputValue(),"保留草稿");
+  assert.equal(await page.locator("#history").evaluate(el=>el.scrollTop),top);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")||c.includes("item=doc")));
+});
+
+test("gallery adds incoming screenshots in place without resetting zoom or fetching ahead",async t=>{
+  let arrived=false;
+  const {page,calls}=await mobile(t,{thread:one,api(path){
+    if(path.endsWith("/file")) return photoFixture();
+    if(!path.endsWith(one)) return;
+    const data=head(), turn=data.turns[0];
+    const picture=id=>({id,role:"codex",text:"",files:["查看图片"],fileHints:[{kind:"image"}]});
+    turn.status=arrived?"completed":"inProgress";
+    turn.messages=[{...picture("a"),text:arrived?"检查完成":"正在检查"}];
+    if(arrived) turn.messages.push(picture("b"));
+    return {json:data};
+  }});
+  const count=page.locator("#pictureCount"), img=page.locator("#previewImage");
+  await page.locator("#messages a[data-kind=image]").tap();
+  await img.waitFor();
+  assert.equal(await count.textContent(),"");
+  await page.locator("#zoomImage").tap();
+  await page.locator('#zoomImage[aria-pressed="true"]').waitFor();
+  arrived=true;
+  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await page.locator("#messages a[data-kind=image]").nth(1).waitFor({state:"attached"});
+  assert.equal(await count.textContent(),"1 / 2");
+  assert.equal(await page.locator("#zoomImage").getAttribute("aria-pressed"),"true");
+  assert.equal(calls.filter(s=>s.includes("/file?")).length,1);
+  await page.locator("#zoomImage").tap();
+  await page.locator('#zoomImage[aria-pressed="false"]').waitFor();
+  await touchScroll(page,[290,350],[-169,10]);
+  await img.waitFor();
+  assert.equal(await count.textContent(),"2 / 2");
+  assert.equal(new URL(await page.locator("#openImage").getAttribute("href"),origin).searchParams.get("item"),"b");
+});
+
+test("image errors explain the cause, copy only safe identifiers and clear after retry or swiping",async t=>{
+  let fixed=false;
+  const attempts=[0,0,0];
+  const {page,calls}=await mobile(t,{width:390,height:780,thread:one,init:photoWifi,api(path,req,url){
+    if (path.endsWith(one)) return photoGrid(3);
+    if (!path.endsWith("/file")) return;
+    const i=Number(url.searchParams.get("index"));
+    attempts[i]++;
+    if (i===0 && !fixed) return {status:404,json:{code:"outside_project",error:"C:/private/user.png?token=secret"}};
+    if (i===1) return {status:404,json:{code:"snapshot_missing"}};
+    return photoFixture();
+  }});
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async v=>{window.copied=v}}}));
+  const tiles=page.locator(".media-grid a");
+  await tiles.nth(2).locator("img").waitFor();
+  assert.match(await tiles.nth(0).innerText(),/项目.*范围|范围.*受限/);
+  assert.match(await tiles.nth(1).innerText(),/副本/);
+  await shot(page,"image-reasons");
+  await tiles.first().tap();
+  await page.locator("#copyImageError").waitFor();
+  assert.match(await page.locator("#imageHelp").innerText(),/复制到.*项目/);
+  assert.match(await page.locator("#imageCode").innerText(),/404.*outside_project/i);
+  await page.locator("#copyImageError").tap();
+  const copied=await page.evaluate(()=>window.copied);
+  assert.match(copied,/404.*outside_project/i);
+  assert.match(copied,/会话.*00000001/);
+  assert.match(copied,/附件.*1/);
+  assert.doesNotMatch(copied,/token|secret|private|user\.png|照片|http:|127\.0|\/api\/|00000000-0000/);
+  assert.doesNotMatch(await page.locator("#viewer").innerText(),/token|secret|private/);
+  await page.locator("#nextImage").tap();
+  await page.locator("#imageCode").filter({hasText:"snapshot_missing"}).waitFor();
+  await shot(page,"image-snapshot");
+  await page.locator("#nextImage").tap();
+  await page.locator("#previewImage").waitFor();
+  assert.ok(await page.locator("#copyImageError").isHidden());
+  assert.equal(await page.locator("#imageCode").textContent(),"");
+  await page.locator("#closeViewer").tap();
+  await tiles.first().tap();
+  await page.locator("#retryImage").waitFor();
+  await shot(page,"image-outside");
+  fixed=true;
+  await page.locator("#retryImage").tap();
+  await page.locator("#previewImage").waitFor();
+  await page.locator("#closeViewer").tap();
+  await tiles.first().locator("img").waitFor();
+  assert.equal(await tiles.first().locator("small").textContent(),"点按放大");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("tap-only image errors handle missing files, sign-in, access, wrong format, decode and clipboard denial",async t=>{
+  let answer;
+  const {page,calls}=await mobile(t,{width:320,height:610,thread:one,api(path){
+    if (path.endsWith(one)) return photoGrid(1);
+    if (path.endsWith("/file")) return answer;
+  }});
+  const tile=page.locator(".media-grid a");
+  await tile.waitFor();
+  assert.equal(calls.filter(s=>s.includes("/file?")).length,0);
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:undefined}));
+  for(const [reply,code,text] of [
+    [{status:404,json:{code:"missing_file"}},"missing_file",/原图|原文件/],
+    [{status:401,json:{}},"login",/登录/],
+    [{status:403,json:{code:"read_denied"}},"read_denied",/权限/],
+    [{status:404,json:{code:"not_a_public_code",error:"secret-response"}},"not_found",/找不到/],
+    [{contentType:"text/html",body:"<p>secret-response</p>"},"unexpected_response",/图片|登录/],
+    [{contentType:"image/png",body:"not a PNG"},"decode",/解码|格式/],
+  ]){
+    answer=reply;
+    await tile.tap();
+    await page.locator("#retryImage").waitFor();
+    assert.match(await page.locator("#imageCode").innerText(),new RegExp(code,"i"));
+    assert.match(await page.locator(".picture-state").innerText(),text);
+    assert.doesNotMatch(await page.locator(".picture-state").innerText(),/secret-response|not_a_public_code/);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    if (code==="missing_file"){
+      await shot(page,"missing-phone");
+      await page.locator("#copyImageError").tap();
+      await page.locator("#imageDetails").waitFor();
+      assert.match(await page.locator("#imageDetails").textContent(),/missing_file/i);
+      await shot(page,"copy-manual");
+    }
+    await page.locator("#closeViewer").tap();
+  }
+  answer=photoFixture();
+  await tile.tap();
+  await page.locator("#previewImage").waitFor();
+  await page.locator("#closeViewer").tap();
+  assert.equal(await tile.locator("img").count(),0);
+  assert.equal(calls.filter(s=>s.includes("/file?")).length,7);
+});
+
 test("photo batch bounds simultaneous reads and recovers only transient failures",async t=>{
   const attempts=Array(6).fill(0);
   let busy=0, peak=0;
@@ -5358,7 +6675,7 @@ test("photo batch bounds simultaneous reads and recovers only transient failures
   assert.ok(peak<=2,"peak "+peak);
   assert.deepEqual(attempts,[2,3,1,1,1,1]);
   const info=page.locator(".media-grid a small");
-  assert.match(await info.nth(2).textContent(),/附件不可用/);
+  assert.match(await info.nth(2).textContent(),/找不到/);
   assert.match(await info.nth(3).textContent(),/访问受限/);
   assert.ok(!calls.some(s=>s.startsWith("POST ")));
 });
@@ -5570,6 +6887,92 @@ test("data saver uses connection type, not speed, and never downloads link previ
   assert.equal(requests(),4);
 });
 
+test("the whole blank input including the desktop hint accepts taps without covering the toolbar",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:393,height:676,api:path=>path.endsWith(one)?
+    {json:{...head(),canStartLive:true,continuous:true,model:"gpt-6.3-astra",effort:"persistent"}}:undefined});
+  const field=page.locator("#text"), hint=page.locator("#desktopHint"), bar=page.locator("#compose .send-modes");
+  await hint.waitFor();
+  await hint.tap({force:true});
+  assert.ok(await field.evaluate(el=>el===document.activeElement),"tapping through the desktop hint must start editing");
+  for (const width of [320,393,430]) {
+    await page.setViewportSize({width,height:676});
+    const frame=await page.locator("#compose .input-row").boundingBox(), box=await field.boundingBox();
+    const toolbar=await bar.boundingBox();
+    assert.ok(box.height>=60 && box.width>=frame.width-2,JSON.stringify({frame,box}));
+    assert.ok(box.y+box.height<=toolbar.y+1 && frame.y+frame.height-toolbar.y-toolbar.height<=5);
+    await checkTouchTargets(bar.locator("button:visible"));
+    for (const [x,y] of [[.5,.08],[.03,.5],[.97,.5],[.5,.94]]) {
+      await field.blur();
+      await page.touchscreen.tap(box.x+x*box.width,box.y+y*box.height);
+      assert.ok(await field.evaluate(el=>el===document.activeElement));
+    }
+  }
+  await field.fill("保留草稿");
+  await field.blur();
+  await page.locator("#addContent").tap();
+  await page.locator("#addDialog").waitFor();
+  assert.ok(!await field.evaluate(el=>el===document.activeElement));
+  await page.locator("#addContent").tap();
+  await page.locator("#expandText").tap();
+  await page.locator("#editDialog").waitFor();
+  await page.locator("#editDone").tap();
+  assert.equal(await field.inputValue(),"保留草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("input height changes immediately, follows the browser and keeps a long draft readable",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:720,api:p=>p.endsWith(one)?
+    {json:head("湖边散步。\n\n".repeat(55))}:p.endsWith("/new")?{json:{projects:[]}}:undefined,
+    init:()=>{
+      if(!localStorage.getItem("roamdeck.appearance"))
+        localStorage.setItem("roamdeck.appearance",JSON.stringify({reading:"18",outline:"firm"}));
+    }});
+  await page.locator("#messages article").last().waitFor();
+  const field=page.locator("#text"), size=page.getByLabel("输入区高度");
+  const change=async value=>{
+    await page.locator("#openDrawer").tap();
+    await page.locator("#watchSettings").tap();
+    if(!await size.isVisible()) await page.locator("#appearance summary").tap();
+    await size.selectOption(value);
+    await page.locator("#watchClose").tap();
+    await page.locator("#drawerClose").tap();
+    await page.locator("#drawer").waitFor({state:"hidden"});
+  };
+  assert.equal(await size.inputValue(),"standard");
+  await field.fill("保留草稿");
+  const normal=(await field.boundingBox()).height;
+  await change("roomy");
+  const roomy=(await field.boundingBox()).height;
+  await change("compact");
+  const compact=(await field.boundingBox()).height;
+  assert.ok(compact>=44 && compact<normal && normal<roomy);
+  assert.equal(await field.inputValue(),"保留草稿");
+  await change("roomy");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem("roamdeck.appearance")).inputHeight),"roomy");
+  assert.ok(await page.locator("#history").evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2));
+  assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes("保留草稿")));
+  await page.reload();
+  await page.locator("#messages article").last().waitFor();
+  assert.equal((await field.boundingBox()).height,roomy);
+  assert.equal(await size.inputValue(),"roomy");
+  assert.equal(await page.locator("#reading").inputValue(),"18");
+  assert.equal(await page.locator("#outline").inputValue(),"firm");
+  await page.locator("#openDrawer").tap();
+  await page.locator("#newChat").tap();
+  const first=page.locator("#createText");
+  assert.ok((await first.boundingBox()).height>roomy);
+  await first.tap({position:{x:5,y:26}});
+  assert.ok(await first.evaluate(el=>el===document.activeElement));
+  await page.locator("#createClose").tap();
+  await page.locator("#drawerClose").tap();
+  await page.locator("#drawer").waitFor({state:"hidden"});
+  await page.setViewportSize({width:320,height:350});
+  await field.fill("长草稿。\n".repeat(20));
+  assert.ok(await field.evaluate(el=>el.scrollHeight>el.clientHeight));
+  assert.ok(await page.locator("#send").evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight));
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
 test("phone display preferences follow the system until changed and store no draft",async t=>{
   const {page}=await mobile(t,{thread:one,width:390,height:844});
   const article=page.locator("#messages article.codex .message").first();
@@ -5720,6 +7123,51 @@ test("dollar filters leave prices, fenced code and formulas alone, ignore stale 
   assert.ok(!calls.some(c=>c.startsWith("POST")));
 });
 
+for (const first of [true,false]) test((first?"new":"existing")+" chat keeps native editing keys before, during and after Skill selection",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api(path){
+    if(path==="/api/skills")return {json:{skills:skillRows}};
+    if(path.endsWith("/new"))return {json:{projects:[]}};
+  }});
+  if(first) {
+    await showSidebar(page);
+    await page.locator("#newChat").tap();
+    await page.locator("#createProject:enabled").waitFor();
+  }
+  const field=page.locator(first?"#createText":"#text"), skills=page.locator(first?"#firstSkills button":"#chatSkills button");
+  await field.fill("草稿");
+  await field.press("Backspace");
+  assert.equal(await field.inputValue(),"草");
+  await field.fill("请整理草稿 $pdf");
+  await page.locator("#suggestRows button").first().tap();
+  await field.press("Backspace");
+  assert.equal(await field.inputValue(),"请整理草稿");
+  await field.press("ArrowLeft");
+  await field.press("Delete");
+  assert.equal(await field.inputValue(),"请整理草");
+  await field.press("Control+a");
+  await field.press("Backspace");
+  assert.equal(await field.inputValue(),"");
+  assert.equal(await skills.count(),1);
+  await page.keyboard.insertText("请检查 $");
+  await page.locator("#suggestRows button").first().waitFor();
+  await field.press("p");
+  assert.equal(await field.inputValue(),"请检查 $p");
+  await field.press("Backspace");
+  assert.equal(await field.inputValue(),"请检查 $");
+  assert.ok(await field.evaluate(el=>el.dispatchEvent(new KeyboardEvent("keydown",{
+    key:"Enter",isComposing:true,bubbles:true,cancelable:true
+  }))));
+  await field.press("Enter");
+  assert.equal(await skills.count(),2);
+  assert.equal(await field.inputValue(),"请检查 ");
+  await field.press("Enter");
+  assert.equal(await field.inputValue(),"请检查 \n");
+  await page.keyboard.insertText("和整理附件");
+  await field.press("Backspace");
+  assert.equal(await field.inputValue(),"请检查 \n和整理附");
+  assert.ok(!calls.some(c=>c.startsWith("POST")));
+});
+
 test("first draft dollar picker respects the selected project and never submits a stale binding",async t=>{
   const ref="2".repeat(64),read=[],posts=[];
   const {page}=await mobile(t,{width:320,height:635,api(path,req,url){
@@ -5756,6 +7204,241 @@ async function selectForNote(page,selector) {
     selection.removeAllRanges(); selection.addRange(range);
   });
 }
+test("native copy leaves the draft usable until the exact quote is explicitly pinned",async t=>{
+  const data=head("上午走沿湖步道，下午回酒店。");
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:720,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const field=page.locator("#text"), note=page.locator("#noteText"), source=page.locator("#noteSource");
+  const pick=page.locator("#noteSelection"), send=page.locator("#send");
+  await page.locator("article.codex p").first().waitFor();
+  await field.fill("保留我的普通草稿");
+  await field.blur();
+  const select=async start=>page.locator("article.codex p").first().evaluate((el,start)=>{
+    const n=el.firstChild;
+    getSelection().setBaseAndExtent(n,7,n,start);
+  },start);
+  await select(3);
+  await pick.waitFor();
+  assert.equal(await page.evaluate(()=>getSelection().toString()),"沿湖步道");
+  assert.ok(await note.isHidden() && await field.isVisible() && await send.isEnabled());
+  await page.evaluate(()=>getSelection().removeAllRanges());
+  await pick.waitFor({state:"hidden"});
+  assert.equal(await page.locator("#notePicks button").count(),0);
+  await select(3);await pick.waitFor();await select(0);await pick.tap();
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"noteText");
+  await page.locator("#refresh").tap();
+  assert.ok(await note.isVisible());
+  assert.equal(await source.textContent(),"上午走沿湖步道");
+  assert.ok(await send.isDisabled());
+  await page.locator("#compose").evaluate(e=>e.requestSubmit());
+  await shot(page,"native-quote");
+  await note.tap();
+  await page.setViewportSize({width:360,height:422});
+  await page.keyboard.insertText("这里有遮阴吗？");
+  await field.tap();
+  assert.equal(await note.inputValue(),"这里有遮阴吗？");
+  assert.equal(await source.textContent(),"上午走沿湖步道");
+  assert.ok(await send.isEnabled());
+  await page.locator("#noteHide").tap();
+  assert.equal(await field.inputValue(),"保留我的普通草稿");
+  assert.equal(await page.locator("#notePicks button").count(),1);
+  await page.setViewportSize({width:360,height:720});
+  await select(3);await pick.tap();
+  await page.locator("#noteRemove").tap();
+  assert.equal(await field.inputValue(),"保留我的普通草稿");
+  assert.equal(await page.locator("#notePicks button").count(),1);
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("tap annotation picks sentences in reading order, toggles, undoes and switches to paragraphs",async t=>{
+  const data=head("上午在湖边散步。全程约 **40 分钟**，沿途有长椅。\n\n中午回酒店休息。\n\n晚饭后去**老街**。");
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:640,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const start=page.locator(".codex .note-start"), parts=page.locator("article.codex .message p");
+  const field=page.locator("#text"), note=page.locator("#noteText"), source=page.locator("#noteSource");
+  const send=page.locator("#send"),first=parts.first().locator("[data-note-part]").first();
+  await start.waitFor();
+  await field.fill("别动这段草稿");
+  const before=await parts.evaluateAll(ps=>ps.map(p=>p.offsetHeight));
+  await start.tap();
+  assert.deepEqual(await parts.evaluateAll(ps=>ps.map(p=>p.offsetHeight)),before);
+  assert.ok(await page.locator("#replySheet").isHidden());
+  assert.equal(await page.locator("#noteSentence").getAttribute("aria-pressed"),"true");
+  assert.ok(await page.locator("#noteSelection").isHidden());
+  assert.ok(await field.isVisible() && await send.isVisible());
+  assert.equal(await page.locator("[data-note-part][role=button]").count(),4);
+  await checkTouchTargets(page.locator("#noteEditor button:visible"));
+  await shot(page,"tap-start");
+  await parts.last().locator("strong").tap();
+  await parts.first().locator("strong").tap();
+  assert.equal(await source.textContent(),"全程约 40 分钟，沿途有长椅。\n晚饭后去老街。");
+  assert.equal(await page.locator("#noteTip").innerText(),"2 句");
+  assert.equal(await first.getAttribute("aria-pressed"),"false");
+  assert.ok(await page.locator("#jumpBar").isHidden());
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"noteText");
+  assert.ok(await page.locator("#compose").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await shot(page,"tap-chosen");
+  await parts.first().locator("strong").tap();
+  assert.equal(await source.textContent(),"晚饭后去老街。");
+  await parts.last().locator("strong").tap();
+  assert.ok(await note.isHidden());
+  await parts.nth(1).tap();
+  await note.fill("改成午睡一小时。");
+  assert.ok(await send.isEnabled());
+  await parts.nth(1).tap();
+  assert.ok(await send.isDisabled());
+  assert.equal(await note.inputValue(),"改成午睡一小时。");
+  await page.locator("#noteParagraph").tap();
+  await parts.first().locator("strong").tap();
+  assert.equal(await source.textContent(),"上午在湖边散步。全程约 40 分钟，沿途有长椅。");
+  assert.equal(await page.locator("#noteTip").innerText(),"1 段 · 待发");
+  await page.locator("#noteRemove").tap();
+  assert.equal(await field.inputValue(),"别动这段草稿");
+  assert.equal(await page.locator("#notePicks button").count(),0);
+  await page.locator("#noteUndo").tap();
+  await page.locator("#notePicks button").tap();
+  assert.equal(await note.inputValue(),"改成午睡一小时。");
+  await page.locator("#noteDone").tap();
+  await first.press("Enter");
+  assert.equal(await source.textContent(),"上午在湖边散步。全程约 40 分钟，沿途有长椅。");
+  await page.keyboard.press("Escape");
+  assert.ok(await note.isHidden());
+  assert.equal(await page.locator("[data-note-part]").count(),0);
+  assert.equal(await field.inputValue(),"别动这段草稿");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+});
+
+test("phone can annotate a sentence in the middle of a long response from the chat menu",async t=>{
+  const data=head(Array.from({length:40},(_,i)=>"第 "+(i+1)+" 站。步行约十分钟。").join("\n\n"));
+  const {page}=await mobile(t,{thread:one,width:390,height:844,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const row=page.locator(".codex .message p").nth(16);
+  await row.evaluate(p=>p.scrollIntoView({block:"center"}));
+  const top=await row.evaluate(p=>p.getBoundingClientRect().top);
+  await page.locator("#chatMenu").tap();
+  await page.locator("#noteHere").tap();
+  await page.locator("#noteEditor").waitFor();
+  assert.ok(Math.abs(await row.evaluate(p=>p.getBoundingClientRect().top)-top)<3);
+  await row.locator("[data-note-part]").last().tap();
+  assert.equal(await page.locator("#noteSource").textContent(),"步行约十分钟。");
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"noteText");
+});
+
+test("tap annotation quotes just the chosen text and isolates a new thread",async t=>{
+  const data=head("途经 \\(n+1\\) 个站点。\n\n- 带**水**\n- 带伞\n\n~~~txt\n例子\n~~~"),posts=[];
+  const {page}=await mobile(t,{thread:one,width:360,height:720,api:(p,req)=>{
+    if(p.endsWith(one))return {json:data};
+    if(p.endsWith("/send")){posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  const start=page.locator(".codex .note-start"), field=page.locator("#text");
+  await start.waitFor();
+  await field.fill("原来的问题");
+  await start.tap();
+  assert.equal(await page.locator(".code-bar [data-note-part],.msg-tools [data-note-part]").count(),0);
+  await page.locator(".codex pre").tap();
+  await page.locator(".codex li").first().tap();
+  await page.locator(".codex .message p").first().tap();
+  const raw="途经 \\(n+1\\) 个站点。\n带水\n例子";
+  assert.equal(await page.locator("#noteSource").textContent(),raw);
+  await page.locator("#noteText").tap();
+  assert.equal(await page.locator(".codex li strong").innerText(),"水");
+  await page.keyboard.insertText("请核对这三处。");
+  await page.locator("#noteDone").tap();
+  assert.equal(await field.inputValue(),"原来的问题");
+  assert.equal(posts.length,0);
+  await page.locator("#send").tap();
+  await page.locator("#notePicks button").waitFor({state:"detached"});
+  assert.equal(posts.length,1);
+  assert.deepEqual(JSON.parse(posts[0].text.split("<response-annotations>")[1].split("</response-annotations>")[0]),
+    [{text:raw,annotation:"请核对这三处。"}]);
+  assert.ok(posts[0].text.endsWith("原来的问题"));
+  await start.tap();
+  await page.locator(".codex li").last().tap();
+  await page.evaluate(id=>location.hash=id,two);
+  await page.locator("article.codex p").getByText("行程已更新。").waitFor();
+  assert.equal(await page.locator("#noteSource").textContent(),"");
+  assert.ok(await page.locator("#noteEditor").isHidden());
+  assert.equal(posts.length,1);
+});
+
+test("phone annotation only accepts reply content, keeps controls visible and needs no second confirmation",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:360,height:720});
+  const reply=page.locator("article.codex .message"), pick=page.locator("#noteSelection"), done=page.locator("#noteDone");
+  await reply.waitFor();
+  for (const selector of ["#title",".codex .msg-head",".msg-tools button","#modelButton"]) {
+    assert.equal(await page.locator(selector).first().evaluate(el=>getComputedStyle(el).userSelect),"none",selector);
+  }
+  await selectForNote(page,"article.codex .msg-head");
+  assert.ok(await pick.isHidden());
+  await selectForNote(page,"article.codex .message p");
+  await pick.waitFor();
+  assert.equal(await pick.innerText(),"注释所选");
+  await shot(page,"note-range");
+  await pick.tap();
+  await page.locator("#noteText").waitFor();
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"noteText");
+  assert.ok(await done.isHidden());
+  assert.ok(await page.locator("#text").isVisible());
+  assert.ok(await page.locator("#send").isVisible());
+  await page.setViewportSize({width:360,height:432});
+  await page.locator("#noteText").fill("换成上午出发。");
+  assert.equal(await done.innerText(),"再批一处");
+  assert.equal(await page.locator("#noteHide").innerText(),"收起");
+  assert.equal(await page.locator("#noteRemove").innerText(),"移除");
+  await checkTouchTargets(page.locator("#noteEditor button:visible"));
+  assert.ok(await done.evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight+1));
+  await shot(page,"note-comment");
+  await page.keyboard.press("Escape");
+  await page.locator("#notePicks button").waitFor();
+  assert.match(await page.locator("#notePicks button").innerText(),/注释 1/);
+  assert.ok(await page.locator("#send").isEnabled());
+  await page.locator("#notePicks button").tap();
+  assert.equal(await page.locator("#noteText").inputValue(),"换成上午出发。");
+  await page.locator("#noteHide").tap();
+  await page.setViewportSize({width:360,height:720});
+  await shot(page,"note-ready");
+  assert.ok(!calls.some(s=>s.startsWith("POST ")));
+  await page.locator("#notePicks button").tap();
+  await page.locator("#noteRemove").tap();
+  assert.equal(await page.locator("#notePicks button").count(),0);
+  await reply.dispatchEvent("contextmenu");
+  await page.getByRole("button",{name:"添加注释",exact:true}).tap();
+  await page.locator("#noteAll").tap();
+  assert.equal(await page.locator("#noteSource").textContent(),"行程已更新。");
+  assert.notEqual(await page.evaluate(()=>document.activeElement.id),"noteText");
+});
+
+test("sentence annotation snapshots mixed formatting, code lines, formulae and table cells in a changing reply",async t=>{
+  const text="先出发。步行约 **3.5** 公里。再算 \\(x_1+2\\) 步。\n\n去 https://example.org 看看。\n\n~~~txt\n第一行\n  第二行\n~~~\n\n|地点|用时|\n|---|---|\n|湖边|四十分钟|";
+  let data=head(text);
+  const writes=[];
+  const {page}=await mobile(t,{thread:one,width:390,height:844,api:(p,r)=>{
+    if(p.endsWith(one))return {json:data};
+    if(p.endsWith("/send")){writes.push(r.postDataJSON());return {json:{status:"accepted"}};}
+  }});
+  await page.locator("#text").fill("还想看路线图。");
+  await page.locator(".note-start").tap();
+  const msg=page.locator(".codex .message");
+  assert.equal(await msg.locator("a [data-note-part], .code-bar [data-note-part], .katex [data-note-part]").count(),0);
+  await msg.locator(".math-inline").tap();
+  await msg.locator("strong").tap();
+  await msg.locator("pre [data-note-part]").last().tap();
+  await msg.locator("td").last().tap();
+  const quoted="步行约 3.5 公里。\n再算 \\(x_1+2\\) 步。\n  第二行\n四十分钟";
+  assert.equal(await page.locator("#noteSource").textContent(),quoted);
+  await page.locator("#noteText").fill("请分别复核。");
+  await page.locator("#noteSource").tap();
+  assert.equal(await page.locator("#noteSource").getAttribute("aria-expanded"),"true");
+  await shot(page,"mixed-note");
+  data=head(text.replace("3.5","4.5"));
+  await page.locator("#refresh").tap();
+  await msg.locator("strong").filter({hasText:"4.5"}).waitFor();
+  assert.equal(await page.locator("#noteSource").textContent(),quoted);
+  assert.equal(await msg.locator("[data-note-part].marked").count(),0);
+  await page.locator("#send").tap();
+  await page.locator("#noteEditor").waitFor({state:"hidden"});
+  assert.equal(writes.length,1);
+  assert.deepEqual(JSON.parse(writes[0].text.split("<response-annotations>")[1].split("</response-annotations>")[0]),
+    [{text:quoted,annotation:"请分别复核。"}]);
+});
+
 test("response annotations allow multiple excerpts, revision, removal and rejection without changing the draft",async t=>{
   const posts=[],data=head("上午走沿湖步道，大约 40 分钟。\n\n午饭后去老街，傍晚再回酒店。");
   const {page}=await mobile(t,{thread:one,width:390,height:760,api(path,req){
@@ -5822,7 +7505,7 @@ test("response annotations from the excerpt menu stay with the thread and can be
     if(path.endsWith("/send")){posts.push(req.postDataJSON());return {json:{status:"accepted"}};}
   }});
   await page.locator("article.codex .message").dispatchEvent("contextmenu");
-  await page.getByRole("button",{name:"添加注释",exact:true}).tap();
+  await page.getByRole("button",{name:"选择复制",exact:true}).tap();
   await page.locator("#replyExcerpt").evaluate(el=>el.setSelectionRange(0,4));
   await page.locator("#annotateSelection").tap();
   assert.equal(await page.locator("#noteSource").textContent(),"保留原文");
@@ -6450,7 +8133,8 @@ test("oversized first message converts only on request, keeps the project and ne
   });
   assert.ok(tooLarge.same);
   assert.match(tooLarge.notice,/10 MB/);
-  await field.fill(text);
+  // Edge may still be processing the 10 MiB textarea reset after the input handler returns.
+  await field.fill(text,{timeout:8000});
   await page.locator("#firstFiles").setInputFiles(Array.from({length:4},(_,i)=>({
     name:"材料"+i+".txt",mimeType:"text/plain",buffer:Buffer.from("file")
   })));

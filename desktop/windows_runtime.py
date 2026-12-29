@@ -99,8 +99,8 @@ class ProcessEntry(c.Structure):
                 ('flags', w.DWORD), ('name', w.WCHAR * 260)]
 
 
-def process_handle(exe, *, parent=None, access=0x1000):
-    """Return a handle to the matching executable. Caller closes the handle."""
+def _matching_processes(exe, *, parent=None, access=0x1000):
+    """Yield (pid, parent, handle). The caller owns each returned handle."""
     snapshot = function(kernel, 'CreateToolhelp32Snapshot', w.HANDLE, w.DWORD, w.DWORD)(2, 0)
     if snapshot == c.c_void_p(-1).value:
         return None
@@ -119,12 +119,18 @@ def process_handle(exe, *, parent=None, access=0x1000):
                 if handle:
                     buf, size = c.create_unicode_buffer(2048), w.DWORD(2048)
                     if image(handle, 0, buf, c.byref(size)) and Path(buf.value) == exe:
-                        return handle
-                    close(handle)
+                        yield row.pid, row.parent, handle
+                    else:
+                        close(handle)
             more = following(snapshot, c.byref(row))
-        return None
     finally:
         close(snapshot)
+
+
+def process_handle(exe, *, parent=None, access=0x1000):
+    for _, _, handle in _matching_processes(exe, parent=parent, access=access):
+        return handle
+    return None
 
 
 def desktop_running(exe):
@@ -133,3 +139,76 @@ def desktop_running(exe):
         return False
     function(kernel, 'CloseHandle', w.BOOL, w.HANDLE)(handle)
     return True
+
+
+def _logon_id(handle):
+    # TOKEN_STATISTICS starts with TokenId and AuthenticationId (two LUIDs).
+    adv = c.WinDLL('advapi32', use_last_error=True)
+    token = w.HANDLE()
+    if not function(adv, 'OpenProcessToken', w.BOOL, w.HANDLE, w.DWORD, c.POINTER(w.HANDLE))(
+            handle, 8, c.byref(token)):
+        raise c.WinError(c.get_last_error())
+    try:
+        data, length = c.create_string_buffer(128), w.DWORD()
+        if not function(adv, 'GetTokenInformation', w.BOOL, w.HANDLE, w.DWORD, c.c_void_p, w.DWORD,
+                        c.POINTER(w.DWORD))(token, 10, data, c.sizeof(data), c.byref(length)):
+            raise c.WinError(c.get_last_error())
+        return data.raw[8:16]
+    finally:
+        function(kernel, 'CloseHandle', w.BOOL, w.HANDLE)(token)
+
+
+def desktop_identity(exe):
+    """Identify the single application root for this Windows logon, never a renderer."""
+    account = _logon_id(function(kernel, 'GetCurrentProcess', w.HANDLE)())
+    get_times = function(kernel, 'GetProcessTimes', w.BOOL, w.HANDLE, *([c.POINTER(w.FILETIME)] * 4))
+    found = {}
+    for pid, parent, handle in _matching_processes(exe):
+        try:
+            if _logon_id(handle) != account:
+                continue
+            times = [w.FILETIME() for _ in range(4)]
+            if not get_times(handle, *(c.byref(t) for t in times)):
+                raise c.WinError(c.get_last_error())
+            found[pid] = (parent, times[0].dwLowDateTime, times[0].dwHighDateTime)
+        finally:
+            function(kernel, 'CloseHandle', w.BOOL, w.HANDLE)(handle)
+    roots = [(pid, low, high) for pid, (parent, low, high) in found.items() if parent not in found]
+    if len(roots) != 1:
+        raise OSError('无法唯一确认 Codex 主进程')
+    return roots[0]
+
+
+class _UniqueProcess(c.Structure):
+    _fields_ = [('pid', w.DWORD), ('started', w.FILETIME)]
+
+
+class _ProcessInfo(c.Structure):
+    _fields_ = [('process', _UniqueProcess), ('name', w.WCHAR * 256), ('service', w.WCHAR * 64),
+                ('kind', w.DWORD), ('status', w.DWORD), ('session', w.DWORD), ('restartable', w.BOOL)]
+
+
+def request_desktop_exit(identity):
+    """Ask exactly one application to quit. No force, no file resources, no automatic restart."""
+    rm = c.WinDLL('rstrtmgr', use_last_error=True)
+    session, key = w.DWORD(), c.create_unicode_buffer(33)
+    ptr = c.POINTER(w.DWORD)
+    target = _UniqueProcess(identity[0], w.FILETIME(*identity[1:]))
+
+    def check(status):
+        if status:
+            raise c.WinError(status)
+
+    check(function(rm, 'RmStartSession', w.DWORD, ptr, w.DWORD, w.LPWSTR)(c.byref(session), 0, key))
+    try:
+        register = function(rm, 'RmRegisterResources', w.DWORD, w.DWORD, w.UINT, c.c_void_p,
+                            w.UINT, c.POINTER(_UniqueProcess), w.UINT, c.c_void_p)
+        check(register(session, 0, None, 1, c.byref(target), 0, None))
+        affected = function(rm, 'RmGetList', w.DWORD, w.DWORD, ptr, ptr, c.POINTER(_ProcessInfo), ptr)
+        needed, count, reboot, info = w.DWORD(), w.DWORD(1), w.DWORD(), _ProcessInfo()
+        check(affected(session, c.byref(needed), c.byref(count), c.byref(info), c.byref(reboot)))
+        if reboot.value or count.value != 1 or bytes(info.process) != bytes(target):
+            raise OSError('无法确认退出范围')
+        check(function(rm, 'RmShutdown', w.DWORD, w.DWORD, w.DWORD, c.c_void_p)(session, 0, None))
+    finally:
+        function(rm, 'RmEndSession', w.DWORD, w.DWORD)(session)

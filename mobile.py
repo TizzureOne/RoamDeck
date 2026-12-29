@@ -21,8 +21,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from approvals import ApprovalBridge, ApprovalOffline
-from chat import Conflict, MissingAttachment, OutsideProject, Receipts, annotated_request, attachment, attachment_root, compaction_message, file_change, page_view, public_summary
-from preview import RestrictedDocument, Unavailable, preview
+from chat import Conflict, MissingAttachment, MissingSnapshot, OutsideProject, Receipts, annotated_request, attachment, attachment_root, compaction_message, file_change, mobile_preview_path, page_view, public_summary
+from preview import PLAYABLE, RestrictedDocument, Unavailable, asset_signature, preview
 from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
 from native import Native, NativeError, NativeReader, NotSent, input_parts
@@ -60,6 +60,17 @@ class ReadOnlyAuth(Auth):
     def key(token):
         # Outside the hash: no browser-supplied token can produce this key in writable mode.
         return 'read-only:' + Auth.key(token)
+
+
+def playback_range(value, size):
+    """Single inclusive byte range used by native audio and video controls."""
+    match = re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})', value.strip(), re.I)
+    if not match or not any(match.groups()):
+        return None
+    left, right = match.groups()
+    start = int(left) if left else max(0, size-int(right))
+    end = min(size-1,int(right)) if left and right else size-1
+    return (start,end) if start<=end else None
 
 
 def read_only_allows(method, path, query):
@@ -361,6 +372,21 @@ class Gateway(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         pass  # Neither request paths nor native errors belong in logs.
 
+    def add_desktop_mode(self, result):
+        # Only expose a label on authenticated views. A probe failure must
+        # never prevent the phone from opening a conversation.
+        probe = getattr(self.native, 'desktop_mode', None)
+        if probe is not None:
+            try:
+                mode = probe()
+            except (OSError, ValueError, RuntimeError):
+                mode = None
+            result['desktopMode'] = mode if mode in ('shared', 'independent', 'starting', 'stopped', 'missing') else 'unknown'
+
+    def desktop_control(self):
+        if not self.read_only and (getattr(self, 'lan', False) or getattr(self, 'direct', False)):
+            return getattr(self.native, 'desktop_switch', None)
+
     def session_view(self, session, upstream=None):
         result = {'csrf': session['csrf'], 'scope': self.scope, 'readOnly': self.read_only, 'updates': True,
                   'approval': bool(self.approval), 'approvalLogin': bool(upstream)}
@@ -374,7 +400,26 @@ class Gateway(ThreadingHTTPServer):
                           commandApproval=self.auth.can_approve(session))
         if result.get('quota') and hasattr(self.native, 'quota_overview'):
             result['quotaOverview'] = True
+        switch = self.desktop_control()
+        if not result['readOnly'] and switch is not None:
+            result['desktopSwitch'] = True
+            if switch.view().get('running') is True:
+                result['switching'] = True
+        self.add_desktop_mode(result)
         return result
+
+
+# Only fixed, path-free hints may be shown in a standalone file error page.
+FILE_ERRORS = {
+    'missing_file': (404, '电脑上找不到原文件，可能已移动或删除。请恢复原文件，或重新发送图片。'),
+    'snapshot_missing': (404, '没有可核对的会话图片副本，原图也无法读取。请让 Codex 在电脑上重新生成或附图。'),
+    'outside_project': (404, '文件不在当前项目的可读范围内。请把文件复制到项目里，再让 Codex 重新附上。'),
+    'report_scope': (404, '此文件不在可预览范围内，请在电脑上重新导出包含图片的报告。'),
+    'attachment_changed': (404, '原消息或附件已变化，请在电脑上确认消息仍在，再刷新会话。'),
+    'not_image': (404, '这份附件无法作为图片显示。请在电脑上检查文件类型。'),
+    'read_denied': (403, '电脑无法读取该文件，请检查文件权限或占用。'),
+    'read_failed': (503, '电脑读取附件失败，请确认文件所在磁盘或共享目录可用，再重试。'),
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -395,6 +440,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def file_problem(self, code):
+        status, hint = FILE_ERRORS[code]
+        return self.reply(status, {'error':hint,'code':code})
+
     def reply(self, status, data, content_type='application/json; charset=utf-8', *,
               cache='no-store', cookie=None, etag=False, base=None, pages=None, preview_only=False,
               report_frame=False, frame_origin=None, asset_type=None):
@@ -404,6 +453,9 @@ class Handler(BaseHTTPRequestHandler):
                 # Browser navigation opens a new tab. Never echo a path, response or filename.
                 hint = ('登录已过期，请回到会话重新登录。' if status == 401 else
                         '请回到会话刷新后重试。如果文件已移动或不在工程内，请在电脑上查看。')
+                code = data.get('code') if isinstance(data,dict) else None
+                if code in FILE_ERRORS and FILE_ERRORS[code][0] == status:
+                    hint = f'{FILE_ERRORS[code][1]} （HTTP {status} · {code}）'
                 template = (ROOT / 'web' / 'unavailable.html').read_text(encoding='utf-8')
                 data = template.replace('{hint}', hint).replace('{thread}', match[1]).encode()
                 content_type = 'text/html; charset=utf-8'
@@ -435,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             # Constrain navigations of the child itself, including same-site API URLs.
             # Use the validated origin, never the incoming Host header.
             frame = frame_origin+'/report-frame.html' if frame_origin else "'none'"
-            policy = ("default-src 'self'; img-src 'self' blob:; media-src blob:; connect-src 'self'; "
+            policy = ("default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; "
                       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
                       "manifest-src 'self'; frame-src "+frame)
         self.send_header('Content-Security-Policy',policy)
@@ -475,9 +527,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('请求格式无效')
         return obj
 
-    def cookie(self, token, secure, clear=False):
+    def cookie(self, token, secure, clear=False, *, expires=None):
         value = f'{self.server.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict'
-        return value + ('; Secure' if secure else '') + ('; Max-Age=0' if clear else '')
+        if secure:
+            value += '; Secure'
+        if clear or expires is not None:
+            value += '; Max-Age=' + str(0 if clear else max(0, int(expires-time.time())))
+        return value
 
     def upload(self, root, owner, authorize):
         lengths = self.headers.get_all('Content-Length', [])
@@ -538,9 +594,7 @@ class Handler(BaseHTTPRequestHandler):
             if token:
                 app.auth.logout(token)
                 app.approval_sessions.pop(app.auth.key(token), None)
-            cookie = self.cookie(fresh, secure)
-            if extra.get('remember') is True:
-                cookie += '; Max-Age=' + str(max(0, int(logged['expires']-time.time())))
+            cookie = self.cookie(fresh, secure, expires=logged['expires'] if extra.get('remember') is True else None)
             return self.reply(200, app.session_view(logged), cookie=cookie)
         if not session:
             return self.reply(401, {'error': '请登录'})
@@ -555,7 +609,20 @@ class Handler(BaseHTTPRequestHandler):
         local_key = app.auth.key(token)
         upstream = app.approval_sessions.get(local_key)
         if not write and path == '/api/auth':
-            return self.reply(200, app.session_view(session, upstream))
+            cookie = None
+            if getattr(app, 'direct', False) and session['remember']:
+                if 'renewUntil' in session:
+                    try:
+                        app.auth.sync_renewal(session)
+                    except ValueError:
+                        return self.reply(503, {'error': '续期未同步，请刷新重试。'})
+                # Re-send on subsequent auth checks in case the first response was lost.
+                # The expiry is fixed by the desktop, never advanced by visiting.
+                if session['expires'] > session['created'] + app.auth.TRUSTED_TTL:
+                    cookie = self.cookie(token, secure, expires=session['expires'])
+            return self.reply(200, app.session_view(session, upstream), cookie=cookie)
+        if not write and getattr(app, 'direct', False):
+            self.device_until = session.get('renewUntil', session['expires'])
         if write and path == '/api/logout':
             app.auth.logout(token)
             app.approval_sessions.pop(local_key, None)
@@ -569,11 +636,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {})
         query = parse_qs(url.query, max_num_fields=8)
         param = lambda key: query.get(key, [None])[0]
+        switch = getattr(app.native, 'desktop_switch', None)
         def authorize(command=False):
             fresh = app.auth.get(token, client)
             if (not fresh or fresh.get('readOnly') or app.stopping.is_set()
                     or (command and not app.auth.can_approve(fresh))):
                 raise NotSent('授权已失效，请重新连接。')
+            if (write and path.startswith('/api/threads') and switch is not None
+                    and switch.view().get('running') is True):
+                raise NotSent('正在切换 Codex，请完成后再发送。')
+
+        if path == '/api/desktop/share' and not url.query:
+            if read_only or app.desktop_control() is None:
+                return self.reply(403, {'error':'请使用已配对的收发设备。'})
+            if write:
+                value = switch.request(self.body(), (app.scope, local_key), authorize)
+            else:
+                value = switch.view()
+            return self.reply(200, {**value, 'desktopMode':app.native.desktop_mode()})
 
         def upload_root():
             return app.receipts.path.parent / phone_files.FOLDER
@@ -704,12 +784,17 @@ class Handler(BaseHTTPRequestHandler):
         if not write and path == '/api/threads':
             rows, cursor = getattr(app.native, 'picker', app.native.list)(param('cursor'))
             assignments, layout = sidebar(app.codex_home, rows)
+            sent = app.receipts.sent_times([row['id'] for row in rows]) if app.receipts else {}
             listing = []
             for row in rows:
                 item = thread_row(row)
                 if row['id'] in assignments:
                     item['project'] = assignments[row['id']]
                 item.update(work_status(app.codex_home, row))
+                if row['id'] in sent:
+                    item['sentAt'] = max(item.get('sentAt', 0), sent[row['id']])
+                if row.get('path') and row.get('createdAt'):
+                    item.setdefault('replyAt',0)
                 if not read_only:
                     kind = attention(app, row, item.get('workState'), approvals)
                     if kind:
@@ -719,6 +804,7 @@ class Handler(BaseHTTPRequestHandler):
             if layout:
                 payload['sidebar'] = layout
             if not param('cursor'):
+                app.add_desktop_mode(payload)
                 return self.sync_reply(payload, local_key, 'list')
             return self.reply(200, payload)
         match = THREAD.fullmatch(path)
@@ -754,7 +840,12 @@ class Handler(BaseHTTPRequestHandler):
             if not cursor and self.headers.get('A-IM') == 'roamdeck' and hasattr(app.native, 'poll_turns'):
                 known = app.updates.known_head((local_key, sid), self.headers.get('If-None-Match'))
             history = app.native.poll_turns(sid, known) if known else app.native.turns(sid, cursor)
-            page = page_view(history, read_only=read_only, cwd=thread.get('cwd'))
+            # Check only the local preview cache. Never probe the original
+            # media paths or open a file while syncing a conversation.
+            copies = None
+            if not read_only and (app.codex_home/'mobile-previews'/sid).is_dir():
+                copies = lambda src: mobile_preview_path(app.codex_home,sid,src).is_file()
+            page = page_view(history, read_only=read_only, cwd=thread.get('cwd'),media_copy=copies)
             if not cursor:
                 page['title'] = thread_title(thread)
                 if not read_only and thread.get('model'):
@@ -767,6 +858,10 @@ class Handler(BaseHTTPRequestHandler):
                 if page['turns']:
                     current = page['turns'][0]
                     activity = work_status(app.codex_home, thread, current)
+                    if activity.get('sentAt'):
+                        page['sentAt'] = activity['sentAt']
+                    if 'replyAt' in activity:
+                        page.update(replyAt=activity['replyAt'],replyTurn=activity['replyTurn'])
                     if current.get('changes') and not read_only:
                         previous = app.receipts.get(sid,undo_id(sid,current['id']))
                         if previous=='accepted':
@@ -953,28 +1048,36 @@ class Handler(BaseHTTPRequestHandler):
                     _, kind, source = attachment(thread,original,index,app.codex_home,upload_root(),
                                                  preview_roots=lambda:preview_project_roots(app))
                     linked = kind == 'preview-only'
-                    only = linked or kind=='preview-report' or bool(resources)
+                    published = kind=='mobile-report'
+                    only = linked or kind=='preview-report' or published or bool(resources)
                     agent = original.get('type')=='agentMessage'
-                    if (asset and not agent) or (version and (not agent or only or read_only)):
+                    if (asset and not agent) or (version and (not agent or (only and not published) or read_only)):
                         raise RestrictedDocument
+                    root = None
+                    if published:
+                        root = source.parent
+                    elif agent and not linked and kind!='preview-report':
+                        root = attachment_root(thread)
                     view = preview(source, int(param('page') or '1'), int(param('sheet') or '1'),
                                    linked=linked, resources=resources, image=media=='image', video=media=='video',
                                    allow_files=agent,layout=bool(layout and agent),asset=asset,
-                                   project_root=attachment_root(thread) if agent and not linked and kind!='preview-report' else None,
+                                   project_root=root,
                                    dynamic=(version,unquote(names[0],errors='strict')) if version else None)
                 except (OutsideProject, RestrictedDocument):
-                    return self.reply(404, {'error':'此文件不在可预览范围内，请在电脑上打开。'})
-                except MissingAttachment:
-                    return self.reply(404, {'error':'电脑上找不到原文件，可能已移动或删除。'})
+                    return self.file_problem('report_scope')
+                except (MissingAttachment, FileNotFoundError):
+                    return self.file_problem('missing_file')
                 except KeyError:
-                    return self.reply(404, {'error':'原消息或附件已变化，请刷新会话后重试。'})
+                    return self.file_problem('attachment_changed')
                 except PermissionError:
-                    return self.reply(403, {'error':'电脑无法读取该文件，请检查文件权限。'})
+                    return self.file_problem('read_denied')
+                except OSError:
+                    return self.file_problem('read_failed')
                 except Unavailable as exc:
                     reason = str(exc)
                     if only or layout or asset or version:
                         reason = reason.replace('请下载原件查看','请在电脑上查看')
-                    return self.reply(422, {'error':reason,'previewOnly':only})
+                    return self.reply(422, {'error':reason,'previewOnly':only,'code':'preview_unavailable'})
                 authorize()
                 if view['kind']=='asset':
                     return self.reply(200,view['data'],'application/octet-stream',preview_only=True,
@@ -985,23 +1088,42 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,view['image'],'image/png',pages=view['pages'],preview_only=linked)
                 if only:
                     view['previewOnly'] = True
+                if published:
+                    view['mobileCopy'] = True
                 return self.reply(200,view)
-            if extra not in (set(),{'image'},{'check'}):
+            if extra not in (set(),{'image'},{'check'},{'play'}):
                 raise ValueError
             try:
-                descriptor = attachment(thread, app.native.item(sid, turn, item), index, app.codex_home, upload_root())
+                descriptor = attachment(thread, app.native.item(sid, turn, item), index, app.codex_home,
+                                        upload_root(), turn_id=turn, media_preview=bool(extra & {'play','image'}))
             except OutsideProject:
-                return self.reply(404,{'error':'文件在当前项目之外，无法从手机下载。请在电脑上打开。'})
-            except MissingAttachment:
-                return self.reply(404,{'error':'电脑上找不到原文件，可能已移动或删除。'})
+                return self.file_problem('outside_project')
+            except MissingSnapshot:
+                return self.file_problem('snapshot_missing')
+            except (MissingAttachment, FileNotFoundError):
+                return self.file_problem('missing_file')
+            except KeyError:
+                return self.file_problem('attachment_changed')
+            except PermissionError:
+                return self.file_problem('read_denied')
+            except OSError:
+                return self.file_problem('read_failed')
+            if 'play' in query:
+                if (param('play')!='1' or descriptor[1]!='application/octet-stream'
+                        or not isinstance(descriptor[2],Path) or descriptor[2].suffix.lower() not in PLAYABLE):
+                    raise ValueError
+                authorize()
+                return self.file(*descriptor,play=True)
             if 'check' in query:
                 if param('check') != '1' or descriptor[1] == 'external':
                     raise ValueError
                 authorize()
                 return self.reply(200,{'available':True})
             if 'image' in query:
-                if descriptor[1] not in phone_files.MIMES.values() or param('image') != '1':
-                    raise KeyError
+                if param('image') != '1':
+                    raise ValueError
+                if descriptor[1] not in phone_files.MIMES.values():
+                    return self.file_problem('not_image')
                 authorize()
             return self.file(*descriptor)
         if not write and action == 'receipt':
@@ -1102,7 +1224,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {'status': state})
         return self.reply(404, {'error': '找不到接口'})
 
-    def file(self, name, kind, data):
+    def file(self, name, kind, data, *, play=False):
         if kind == 'external':
             self.send_response(302)
             self.send_header('Location', data)
@@ -1110,19 +1232,55 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Referrer-Policy', 'no-referrer')
             self.end_headers()
             return
-        stream = data.open('rb') if isinstance(data, Path) else None
+        try:
+            stream = data.open('rb') if isinstance(data, Path) else None
+        except FileNotFoundError:
+            return self.file_problem('missing_file')
+        except PermissionError:
+            return self.file_problem('read_denied')
+        except OSError:
+            return self.file_problem('read_failed')
         try:
             size = os.fstat(stream.fileno()).st_size if stream else len(data)
-            self.send_response(200)
+            part = None
+            if play:
+                ext = data.suffix.lower()
+                if not asset_signature(ext,stream.read(32)):
+                    return self.reply(415,{'error':'无法识别此音视频文件。'})
+                kind = PLAYABLE[ext]
+                ranges = self.headers.get_all('Range',[])
+                if ranges:
+                    part = playback_range(ranges[0],size) if len(ranges)==1 else None
+                    if part is None:
+                        self.send_response(416)
+                        self.send_header('Content-Range',f'bytes */{size}')
+                        self.send_header('Cache-Control','no-store')
+                        self.send_header('Content-Length','0')
+                        self.end_headers()
+                        return
+                stream.seek(part[0] if part else 0)
+            self.send_response(206 if part else 200)
+            if play:
+                self.send_header('Accept-Ranges','bytes')
+                if part:
+                    self.send_header('Content-Range',f'bytes {part[0]}-{part[1]}/{size}')
+                    size = part[1]-part[0]+1
             self.send_header('Content-Type', kind)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "sandbox; default-src 'none'")
             self.send_header('Cache-Control', 'no-store')
-            disposition = 'inline' if kind.startswith('image/') else 'attachment'
+            disposition = 'inline' if play or kind.startswith('image/') else 'attachment'
             self.send_header('Content-Disposition', f"{disposition}; filename*=UTF-8''{quote(name, safe='')}")
             self.send_header('Content-Length', str(size))
             self.end_headers()
-            if stream:
+            if play:
+                while size:
+                    chunk = stream.read(min(size,65536))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    size -= len(chunk)
+            elif stream:
                 shutil.copyfileobj(stream, self.wfile, length=65536)
             else:
                 self.wfile.write(data)

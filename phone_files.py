@@ -1,6 +1,8 @@
 """Small, authenticated phone attachments. Browser inputs never select a computer path."""
 
+import base64
 import hashlib
+import json
 import ntpath
 import os
 import re
@@ -9,9 +11,12 @@ import stat
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import unquote
 
 from message_format import FILES, REQUEST
+from sidebar import history_prefix, session_log
 
 MIMES = {'.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg',
          '.webp':'image/webp', '.gif':'image/gif'}
@@ -46,6 +51,172 @@ def contained(path, root):
             and regular(path.lstat()))
 
 
+class _ViewOffsets:
+    """Index only byte positions. Never retain a conversation or its images."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.end = 0
+        self.call = None
+        self.offsets = {}
+
+    def locate(self, stream, size, turn, item, path):
+        with self.lock:
+            # A rewritten rollout can be longer but its cached offsets no longer apply.
+            if self.end:
+                stream.seek(max(0,self.end-128))
+            if size < self.end or (self.end and hashlib.sha256(stream.read(min(self.end,128))).digest() != self.anchor):
+                self.end, self.call = 0, None
+                self.offsets.clear()
+            stream.seek(self.end)
+            start = self.end
+            while self.end < size:
+                head = stream.readline(65536)
+                line = head
+                while line and not line.endswith(b'\n'):
+                    line = stream.readline(65536)
+                if not line:  # A partial last record is still being written.
+                    break
+                if b'"custom_tool_call"' in head[:256]:
+                    self.call = self.end
+                elif b'"custom_tool_call_output"' in head[:256]:
+                    self.call = None
+                elif (self.call is not None and head.endswith(b'\n') and b'"event_msg"' in head[:256]
+                      and b'"ImageView"' in head and b'"item_completed"' in head):
+                    try:
+                        event = json.loads(head)['payload']
+                        view = event['item']
+                        if view['type'] == 'ImageView':
+                            self.offsets[event['turn_id'],view['id']] = self.call, self.end
+                    except (KeyError, ValueError, TypeError, RecursionError):
+                        self.call = None
+                self.end = stream.tell()
+            if self.end > start:
+                stream.seek(max(0,self.end-128))
+                self.anchor = hashlib.sha256(stream.read(min(self.end,128))).digest()
+            if item.get('type') == 'imageView':
+                pair = self.offsets.get((turn,item['id']))
+                return (pair[0],item) if pair else None
+
+            # A final reply can repeat an earlier view's exact absolute path.
+            # Check just its small event first. Never retain paths or decode
+            # other pictures while looking for the last view before the reply.
+            before = item.get('startedAtMs')
+            if item.get('phase') != 'final_answer' or type(before) is not int:
+                return
+            uri = unquote(path.as_uri())
+            for (tid,key),(call,pos) in reversed(self.offsets.items()):
+                if tid != turn or pos >= size:
+                    continue
+                stream.seek(pos)
+                event = json.loads(stream.readline(min(65536,size-pos)))['payload']
+                view = event['item']
+                stamp = event.get('completed_at_ms')
+                if (view.get('id') != key or view.get('type') != 'ImageView'
+                        or unquote(view['path'],errors='strict') != uri
+                        or type(stamp) is not int or not 0 < stamp <= before):
+                    continue
+                return call, {'id':key,'startedAtMs':event.get('started_at_ms'),'completedAtMs':stamp}
+
+
+@lru_cache(maxsize=8)
+def _view_offsets(log, device, inode):
+    return _ViewOffsets()
+
+
+def _recorded_view(stream, thread_id, turn, item, path, end):
+    # Revalidate the entire tool batch, even on an index hit. Never search for a
+    # nearby picture by filename: multiple views may reuse the very same path.
+    views = []
+    call = None
+    remaining = min(end-stream.tell(), 64 * 1024 * 1024)
+    for _ in range(128):
+        line = stream.readline(remaining+1)
+        remaining -= len(line)
+        if remaining < 0 or not line.endswith(b'\n'):
+            return
+        row = json.loads(line)
+        kind, event = row.get('type'), row.get('payload') or {}
+        if kind == 'token_usage_record':
+            continue
+        if kind == 'event_msg' and call and event.get('type') == 'item_completed':
+            if event.get('thread_id') != thread_id or event.get('turn_id') != turn:
+                return
+            view = event['item']
+            if view.get('type') in ('CommandExecution','FileChange'):
+                continue
+            if view.get('type') != 'ImageView' or not view.get('id'):
+                return
+            views.append(event)
+            continue
+        if (kind != 'response_item' or
+                event.get('internal_chat_message_metadata_passthrough',{}).get('turn_id') != turn):
+            return
+        if not call and event.get('type') == 'custom_tool_call' and event.get('name') == 'exec':
+            call = event['call_id']
+            if not isinstance(call,str) or not call:
+                return
+            continue
+        if (not call or event.get('type') != 'custom_tool_call_output' or event.get('call_id') != call
+                or not isinstance(event.get('output'),list)):
+            return
+        images = [p['image_url'] for p in event['output'] if p.get('type') == 'input_image']
+        ids = [v['item']['id'] for v in views]
+        if len(images) != len(views) or len(set(ids)) != len(ids) or item['id'] not in ids:
+            return
+        pos = ids.index(item['id'])
+        match = views[pos]
+        if (unquote(match['item']['path'],errors='strict') != unquote(path.as_uri())
+                or type(item.get('completedAtMs')) is not int
+                or match.get('started_at_ms') != item.get('startedAtMs')
+                or match.get('completed_at_ms') != item.get('completedAtMs')):
+            return
+        header, _, encoded = images[pos].partition(',')
+        mime = MIMES[path.suffix.lower()]
+        if header != 'data:'+mime+';base64' or len(encoded) > 4*((32*1024*1024+2)//3):
+            return
+        raw = base64.b64decode(encoded,validate=True)
+        if len(raw) <= 32 * 1024 * 1024 and signature(path.suffix.lower(),raw):
+            return path.name, mime, raw
+        return
+
+
+def recorded_image(home, thread, turn, item, path):
+    """Recover a typed view from this account's own thread, without restoring files."""
+    try:
+        if not item.get('id') or path.suffix.lower() not in MIMES or not path.is_absolute():
+            return
+        log = session_log(home,thread)
+        if not log:
+            return
+        limit = None
+        while True:
+            with log.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not regular(info) or not os.path.samestat(info,log.lstat()):
+                    return
+                end = info.st_size if limit is None else limit
+                if end > info.st_size:
+                    return
+                index = _view_offsets(log,info.st_dev,info.st_ino)
+                found = index.locate(stream,end,turn,item,path)
+                if found:
+                    offset, view = found
+                    stream.seek(offset)
+                    return _recorded_view(stream,thread['id'],turn,view,path,end)
+            prefix = history_prefix(log,thread['id']) if limit is None else None
+            if not prefix:
+                return
+            log, limit = prefix
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return
+
+
+def work_image_root(path, project):
+    for root in (project / '.build', Path(tempfile.gettempdir())):
+        if root in path.parents and not any(p.startswith('.') for p in path.relative_to(root).parts):
+            return root
+
+
 def trusted_image(item, raw, path, project):
     """Only a typed reference from the original item can grant a narrow exception."""
     suffix = path.suffix.lower()
@@ -53,18 +224,15 @@ def trusted_image(item, raw, path, project):
         return
     temp = Path(tempfile.gettempdir())
     if item['type'] == 'imageView' and item.get('path') == raw:
-        if temp in path.parents:
-            root = temp
-        elif project / '.build' in path.parents:
-            root = project / '.build'
-        else:
+        root = work_image_root(path,project)
+        if not root:
             return
     elif (item['type'] == 'userMessage' and path.parent == temp and CLIP.fullmatch(path.name)
           and any(p.get('type') == 'localImage' and p.get('path') == raw for p in item['content'])):
         root = temp
     else:
         return
-    if any(p.startswith('.') for p in path.relative_to(root).parts) or not contained(path,root):
+    if not contained(path,root):
         return
     if root.is_symlink() or getattr(root.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return

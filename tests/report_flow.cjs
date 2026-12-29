@@ -186,6 +186,10 @@ async function run() {
       assert.doesNotMatch(framePolicy,/allow-same-origin/);
       assert.equal(await frame.locator("body").evaluate(()=>self.origin),"null");
       assert.equal(await page.locator("#documentScroll").isVisible(),false);
+      const floating=await page.locator("#reportFrame").boundingBox();
+      assert.ok(floating.height>340 && floating.y+floating.height<(await page.locator("#text").boundingBox()).y);
+      await page.locator("#reportExpand").tap();
+      await page.locator('#reportExpand[aria-pressed="true"]').waitFor();
       assert.ok((await page.locator("#reportFrame").boundingBox()).height>600);
       if (name==="sample") {
         assert.equal(await page.locator("#documentDownload").isVisible(),false);
@@ -201,6 +205,20 @@ async function run() {
         assert.equal(await frame.locator("body").evaluate(el=>getComputedStyle(el).backgroundColor),"rgb(243, 247, 246)");
         assert.ok(await frame.locator("body").evaluate(async()=>{await document.fonts.ready;return [...document.fonts].some(f=>f.family==="Sample" && f.status==="loaded")}));
         await frame.locator("#stop").blur();
+        const opens=()=>files.filter(q=>q.get("layout")==="1").length;
+        const before=opens();
+        await page.locator("#reportMinimize").tap();
+        await page.locator("#reportRestore").waitFor();
+        await page.locator("#text").fill("记下南岸码头");
+        await page.locator("#reportRestore").tap();
+        await frame.getByText("8.6 公里").waitFor();
+        assert.equal(await frame.locator("#stop").inputValue(),"码头");
+        assert.equal(await frame.locator("li:visible").innerText(),"南岸码头");
+        assert.equal(await page.locator("#text").inputValue(),"记下南岸码头");
+        assert.equal(opens(),before);
+        await page.locator("#reportMinimize").tap();
+        await page.locator("#text").fill("报告验收草稿");
+        await page.locator("#reportRestore").tap();
         await frame.locator("img[src]").nth(1).waitFor();
         await frame.locator("img").evaluateAll(imgs=>Promise.all(imgs.map(img=>img.decode())));
         assert.deepEqual(await frame.locator("img").evaluateAll(imgs=>imgs.map(i=>i.naturalWidth)),[192,340]);

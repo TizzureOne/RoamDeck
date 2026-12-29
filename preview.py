@@ -22,6 +22,12 @@ TEXT = {'.txt','.md','.markdown','.log','.csv','.tsv','.json','.toml','.yaml','.
         '.xml','.html','.htm','.css','.js','.ts','.py','.rs','.sql','.ps1','.ini','.rst'}
 OFFICE = {'.docx','.pptx','.xlsx'}
 DOCUMENTS = TEXT | OFFICE | {'.pdf'}
+PLAYABLE = {
+    '.wav':'audio/wav', '.mp3':'audio/mpeg', '.m4a':'audio/mp4', '.aac':'audio/aac',
+    '.ogg':'audio/ogg', '.oga':'audio/ogg', '.opus':'audio/ogg', '.flac':'audio/flac',
+    '.weba':'audio/webm', '.mp4':'video/mp4', '.m4v':'video/mp4', '.webm':'video/webm',
+    '.mov':'video/quicktime', '.ogv':'video/ogg',
+}
 SLOTS = threading.BoundedSemaphore(2)
 
 
@@ -336,8 +342,18 @@ def asset_signature(ext, data):
         while head.startswith(b'<!--'):
             head = head.partition(b'-->')[2].lstrip()
         return bool(re.match(rb'<svg[\s/>]',head,re.I))
-    if ext=='.mp4':
+    if ext in ('.mp4','.m4a','.m4v','.mov'):
         return len(data)>=16 and data[4:8]==b'ftyp'
+    if ext=='.wav':
+        return data[:4] in (b'RIFF',b'RF64') and data[8:12]==b'WAVE'
+    if ext in ('.ogg','.oga','.opus','.ogv'):
+        return data.startswith(b'OggS')
+    if ext=='.flac':
+        return data.startswith(b'fLaC')
+    if ext=='.aac':
+        return data.startswith((b'ID3',b'ADIF')) or len(data)>=4 and data[0]==255 and data[1]&0xf6==0xf0
+    if ext=='.weba':
+        ext='.webm'
     if ext=='.avif':
         return data[4:8]==b'ftyp' and data[8:12] in (b'avif',b'avis')
     if ext=='.mp3':

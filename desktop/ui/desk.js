@@ -7,6 +7,11 @@ const request = (action, fields = {}) => invoke("control", { action, fields });
 let state = null;
 let currentView = "home";
 let busy = "";
+let switchConfirm = "", switchExpiry;
+function clearSwitch() {
+  switchConfirm = "";
+  clearTimeout(switchExpiry);
+}
 let polling = false;
 let timer = null;
 let revision = 0;
@@ -58,9 +63,10 @@ function feedback(message = "", warning = false) {
   }
 }
 
-function formatDate(ts) {
+function formatDate(ts, withYear = false) {
   if (!ts) return "";
   return new Date(ts * 1000).toLocaleString("zh-CN", {
+    year: withYear ? "numeric" : undefined,
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -88,6 +94,7 @@ function formatRelative(ts) {
 
 function showView(view) {
   if (unavailable) return;
+  if (view !== "desktop") clearSwitch();
   if (view !== "home" && prep?.phase === "starting_codex") clearPrep();
   if (view !== "channels") {
     editDirectOpen = editNgrokOpen = false;
@@ -428,7 +435,7 @@ function renderHero(s) {
 function renderHomeRows(s) {
   const locked = !!busy || unavailable;
   const d = s.direct || {};
-  const sharing = s.sharingStarted || busy === "shared_start";
+  const sharing = s.sharingStarted || s.desktopSwitch?.running || (busy === "shared_start" && s.desktop === "stopped");
 
   // 1. Codex Desktop 状态行
   let dState = "检测中";
@@ -455,11 +462,17 @@ function renderHomeRows(s) {
     dTone = "bad";
     dDesc = "请先安装 Windows 版 Codex Desktop。";
   }
+  if (!s.shared && (s.desktopSwitch?.running || s.desktopSwitch?.phase === "failed")) {
+    dState = s.desktopSwitch.running ? "正在切换" : "切换未完成";
+    dTone = "warn";
+    dDesc = s.desktopSwitch.message;
+  }
   write("desktopState", dState);
   setToneClass(el("desktopState"), dTone);
   write("desktopInfo", dDesc);
-  el("quickSharedStart").hidden = sharing || s.desktop !== "stopped";
+  el("quickSharedStart").hidden = s.shared || sharing || !(s.desktop === "stopped" || canSwitchDesktop(s));
   el("quickSharedStart").disabled = locked;
+  write("quickSharedStart", canSwitchDesktop(s) ? "切换到共享后台" : "共享启动");
 
   // 2. 已授权浏览器行
   const devices = d.devices || [];
@@ -474,8 +487,8 @@ function renderHomeRows(s) {
     write(
       "devicesInfo",
       approvalCount
-        ? `其中 ${approvalCount} 个已允许命令审批 · 点此管理或撤销`
-        : "所有浏览器默认关闭命令审批 · 点此管理或授权新手机"
+        ? `其中 ${approvalCount} 个已允许命令审批 · 点此续期或撤销`
+        : "点此续期、管理权限或授权新手机"
     );
   } else {
     write("devicesState", "暂无授权");
@@ -522,8 +535,46 @@ function renderDevicesView(s) {
     name.textContent = `${dev.name} · ${dev.readOnly ? "仅查看" : "可收发"} · ${dev.id.slice(0, 4)}`;
     const meta = document.createElement("div");
     meta.className = "device-meta";
-    meta.textContent = `最近使用 ${formatDate(dev.last)} · 到期 ${formatExpiryDate(dev.expires)}`;
+    const expiry = formatDate(dev.expires, true);
+    meta.textContent = `${dev.remember ? "信任" : "临时授权"}至 ${expiry} · 最近使用 ${formatDate(dev.last)}`;
     left.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "device-actions";
+    const note = document.createElement("p");
+    note.className = "device-renewal";
+    note.setAttribute("role", "status");
+    note.hidden = !dev.renewUntil;
+    if (dev.renewUntil) {
+      note.textContent = `请在 ${expiry} 前用原浏览器打开直连，信任将续至 ${formatDate(dev.renewUntil, true)}。`;
+    }
+    const renew = document.createElement("button");
+    renew.type = "button";
+    renew.className = "small-btn";
+    const label = dev.remember ? "续期 30 天" : "续期 6 小时";
+    renew.textContent = dev.renewUntil ? "待同步" : label;
+    renew.disabled = locked || !!dev.renewUntil;
+    renew.onclick = async () => {
+      if (note.hidden) {
+        renew.textContent = "确认续期";
+        renew.className = "primary small-btn";
+        note.hidden = false;
+        note.textContent = (dev.remember
+          ? "从现在起信任 30 天。请在原期限内用此浏览器打开直连以同步。"
+          : "从现在起授权 6 小时，关闭直连后失效。") + (dev.commandApproval ? "命令审批会一并延长。" : "");
+        setTimeout(() => {
+          if (!renew.isConnected) return;
+          renew.textContent = label;
+          renew.className = "small-btn";
+          note.hidden = true;
+        }, 8000);
+        return;
+      }
+      if (await act("direct_renew", { id: dev.id })) {
+        const updated = state.direct.devices.find(row => row.id === dev.id);
+        if (updated) feedback(updated.renewUntil ? "等待原浏览器同步。" : `授权有效至 ${formatDate(updated.expires, true)}。`);
+      }
+    };
 
     const revoke = document.createElement("button");
     revoke.type = "button";
@@ -547,8 +598,9 @@ function renderDevicesView(s) {
       }
     };
 
-    top.append(left, revoke);
-    card.append(top);
+    actions.append(renew, revoke);
+    top.append(left, actions);
+    card.append(top, note);
 
     if (!dev.readOnly) {
       const controls = document.createElement("div");
@@ -704,12 +756,20 @@ function renderChannelsView(s) {
   }
 }
 
+function canSwitchDesktop(s) {
+  return !!s.desktopSwitch && s.desktop === "running" && !s.shared && !s.sharingStarted;
+}
+
 function renderDesktopView(s) {
   const locked = !!busy || unavailable;
-  const sharing = s.sharingStarted || busy === "shared_start";
+  const sharing = s.sharingStarted || s.desktopSwitch?.running || (busy === "shared_start" && s.desktop === "stopped");
+  const independent = canSwitchDesktop(s);
+  if (!independent || s.desktopSwitch?.running) clearSwitch();
   write(
     "desktopDetailTitle",
-    s.shared ? "Codex Desktop · 已共享" : s.desktop === "running" ? "Codex Desktop · 独立运行" : s.desktop === "stopped" ? "Codex Desktop · 尚未启动" : "未找到 Codex Desktop"
+    s.shared ? "Codex Desktop · 已共享" : sharing ? "Codex Desktop · 正在切换" :
+      s.desktop === "running" ? "Codex Desktop · 独立运行" :
+      s.desktop === "stopped" ? "Codex Desktop · 尚未启动" : "未找到 Codex Desktop"
   );
   write(
     "desktopDetailDesc",
@@ -718,13 +778,19 @@ function renderDesktopView(s) {
       : sharing
         ? "正在通过共享模式启动 Codex，请稍候…"
         : s.desktop === "running"
-          ? "当前由桌面独立启动。如需手机引导桌面任务，请从托盘退出 Codex 后再点「共享启动」。"
+          ? "当前为独立后台。切换后，你可以在手机上引导桌面任务或回答问题。"
           : s.desktop === "stopped"
             ? "点击右侧按钮可直接以共享模式启动 Codex。"
             : "请先安装并登录 Windows 版 Codex Desktop。"
   );
-  el("desktopSharedBtn").hidden = sharing || s.desktop !== "stopped";
+  if (!s.shared && (s.desktopSwitch?.running || s.desktopSwitch?.phase === "failed")) {
+    write("desktopDetailDesc", s.desktopSwitch.message);
+  }
+  el("desktopSharedBtn").hidden = s.shared || sharing || !!switchConfirm || !(s.desktop === "stopped" || independent);
   el("desktopSharedBtn").disabled = locked;
+  write("desktopSharedBtn", independent ? "切换到共享后台" : "共享启动 Codex");
+  el("switchPrompt").hidden = !switchConfirm;
+  el("switchConfirm").disabled = el("switchCancel").disabled = locked;
 }
 
 let checkedOnLaunch = false;
@@ -795,6 +861,10 @@ function renderStartup(p, locked) {
     "登录 Windows 后在托盘运行，不弹出主窗口。");
   el("autoStartError").hidden = !p.autoError;
   write("autoStartError", p.autoError);
+  el("loginShared").checked = !!p.loginShared;
+  el("loginShared").disabled = locked || !!p.readError || !p.autoStart;
+  write("loginSharedHelp", !p.autoStart ? "先开启「随系统启动」，登录后才能自动打开共享的 Codex。" :
+    "手机直连关着也会打开 Codex。请关闭 Windows 里 ChatGPT 自己的启动项，已打开的 Codex 会保持原样。");
   el("restoreDirect").checked = p.restoreDirect;
   el("restoreDirect").disabled = locked || !!p.readError;
   el("restoreOptions").hidden = !p.restoreDirect;
@@ -968,13 +1038,21 @@ async function act(action, fields = {}) {
   }
   try {
     const fresh = await request(action, fields);
+    if (action === "shared_start" && fields.prepare && fresh.switchConfirm && currentView === "desktop") {
+      switchConfirm = fresh.switchConfirm;
+      delete fresh.switchConfirm;
+      switchExpiry = setTimeout(() => {
+        clearSwitch();
+        if (state && !unavailable && currentView === "desktop") renderDesktopView(state);
+      }, 60000);
+    }
     render(fresh);
     return true;
   } catch (err) {
     const msg = String(err);
     if (
       ["startup_configure", "start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
-       "direct_revoke", "direct_pair", "direct_approval", "direct_cancel"].includes(action)
+       "direct_revoke", "direct_renew", "direct_pair", "direct_approval", "direct_cancel"].includes(action)
     ) {
       try { render(await request("status")); }
       catch (statusErr) { statusFailed(statusErr); return false; }
@@ -1019,6 +1097,7 @@ function openPairDialog() {
 function statusFailed(err) {
   unavailable = true;
   clearPrep();
+  clearSwitch();
   if (currentView !== "home") {
     currentView = "home";
     document.body.dataset.view = "home";
@@ -1056,7 +1135,7 @@ function planPoll() {
   clearTimeout(timer);
   const fast =
     state &&
-    (["checking","downloading"].includes(state.update?.state) || state.sharingStarted ||
+    (["checking","downloading"].includes(state.update?.state) || state.sharingStarted || state.desktopSwitch?.running ||
       prep?.phase === "starting_codex" ||
       prep?.phase === "starting_direct" ||
       ["connecting", "reconnecting"].includes(state.edge) ||
@@ -1147,6 +1226,7 @@ el("openUpdate").onclick = () => {
   el("updateCard").scrollIntoView({block:"start"});
 };
 el("autoStart").onchange = e => changeStartup("autoStart", e.target.checked);
+el("loginShared").onchange = e => changeStartup("loginShared", e.target.checked);
 el("restoreDirect").onchange = e => changeStartup("restoreDirect", e.target.checked);
 el("startShared").onchange = e => changeStartup("startShared", e.target.value === "shared");
 el("updateMode").onchange = () => {
@@ -1178,11 +1258,20 @@ el("rowDesktop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.
 el("rowDevices").onclick = () => { devicesKey = ""; showView("devices"); };
 el("rowDevices").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); devicesKey = ""; showView("devices"); } };
 
-el("quickSharedStart").onclick = e => {
-  e.stopPropagation();
-  act("shared_start");
+function shareDesktop() {
+  if (canSwitchDesktop(state)) {
+    if (currentView !== "desktop") showView("desktop");
+    act("shared_start", {prepare:"independent"});
+  } else if (state.desktop === "stopped") act("shared_start");
+}
+el("quickSharedStart").onclick = el("desktopSharedBtn").onclick = shareDesktop;
+el("switchCancel").onclick = () => { clearSwitch(); renderDesktopView(state); };
+el("switchConfirm").onclick = () => {
+  if (!switchConfirm || busy || unavailable) return;
+  const confirm = switchConfirm;
+  clearSwitch();
+  act("shared_start", {confirm});
 };
-el("desktopSharedBtn").onclick = () => act("shared_start");
 el("heroRetryStatus").onclick = poll;
 el("heroStop").onclick = async () => {
   const waiting = state?.startup?.waiting;

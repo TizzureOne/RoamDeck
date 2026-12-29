@@ -153,8 +153,8 @@
       <div class="sub-card">
         <div class="sub-head">
           <div>
-            <h3>信任的手机浏览器</h3>
-            <p class="muted-text">长期信任绑定在具体浏览器上。同一台手机换浏览器会单独计为一条授权。</p>
+            <h3>直连浏览器</h3>
+            <p class="muted-text">每个浏览器单独授权。续期从确认时算起，保留原权限。</p>
           </div>
           <button id="btnAuthorizeNew" class="primary small-btn" type="button"><svg aria-hidden="true"><use href="#i-scan"/></svg>授权新手机</button>
         </div>
@@ -294,6 +294,14 @@
           </div>
           <button id="desktopSharedBtn" class="primary small-btn" type="button" hidden>共享启动 Codex</button>
         </div>
+        <div id="switchPrompt" class="info-item" hidden>
+          <strong>关闭当前 Codex 并切换到共享后台？</strong>
+          <p>电脑上的 Codex 和 ChatGPT 窗口都会关闭。请先保存草稿，等待任务完成。漫游终端会继续运行。</p>
+          <div class="sub-head-actions">
+            <button id="switchCancel" class="small-btn" type="button">取消</button>
+            <button id="switchConfirm" class="primary small-btn" type="button">确认关闭并切换</button>
+          </div>
+        </div>
         <div class="info-grid">
           <div class="info-item">
             <strong>什么是「已共享」？</strong>
@@ -301,7 +309,7 @@
           </div>
           <div class="info-item">
             <strong>为什么有时「部分远程操作受限」？</strong>
-            <p>当 Codex 是你直接从桌面独立打开时，部分运行中的桌面任务无法从手机直接引导或处理审批。如需切换，请先在系统托盘退出 Codex，再点击「共享启动」。</p>
+            <p>独立启动时，部分桌面任务只能在电脑上引导或审批。你可以在这里切换，也可以用已配对且能发送消息的手机，在侧边栏切换。</p>
           </div>
           <div class="info-item">
             <strong>安全边界提醒</strong>
@@ -328,15 +336,23 @@
         </label>
         <p id="autoStartError" class="caution-text" hidden></p>
         <label class="check-switch startup-row">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-screen"/></svg></span>
+          <span>
+            <strong id="loginSharedLabel">登录时共享启动 Codex</strong>
+            <span class="muted-text" id="loginSharedHelp">由漫游终端打开 Codex，手机直连关着也能启动。已打开的 Codex 保持原样。</span>
+          </span>
+          <input type="checkbox" role="switch" id="loginShared" aria-labelledby="loginSharedLabel" aria-describedby="loginSharedHelp">
+        </label>
+        <label class="check-switch startup-row">
           <span class="glyph"><svg aria-hidden="true"><use href="#i-world"/></svg></span>
           <span>
-            <strong id="restoreDirectLabel">启动时恢复 IPv6 直连</strong>
-            <span class="muted-text" id="restoreHelp">退出时直连已开启，下次启动会重新开放原公网 HTTPS 入口。手动关闭直连后不恢复。</span>
+            <strong id="restoreDirectLabel">启动时恢复手机直连</strong>
+            <span class="muted-text" id="restoreHelp">上次退出时已开启 IPv6 直连，才会重新开放原来的 HTTPS 网址。手动关闭后不恢复。</span>
           </span>
           <input type="checkbox" role="switch" id="restoreDirect" aria-labelledby="restoreDirectLabel" aria-describedby="restoreHelp">
         </label>
         <div id="restoreOptions" hidden>
-          <label for="startShared">恢复时 Codex 尚未运行</label>
+          <label for="startShared">恢复直连时 Codex 尚未运行</label>
           <select id="startShared">
             <option value="wait">等待我打开</option>
             <option value="shared">自动共享启动 Codex</option>

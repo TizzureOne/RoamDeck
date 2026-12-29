@@ -38,7 +38,7 @@ def mobile_font():
     from fontTools import subset
     from fontTools.ttLib import TTFont
 
-    files = [ROOT / name for name in ('web/index.html', 'web/unavailable.html', 'web/report-frame.html', 'web/app.js','desktop/direct.py',
+    files = [ROOT / name for name in ('web/index.html', 'web/unavailable.html', 'web/report-frame.html', 'web/app.js','desktop/direct.py','desktop/desktop_switch.py',
                                       'mobile.py', 'message_format.py', 'phone_files.py', 'chat.py', 'turn_edits.py', 'preview.py', 'reports.py', 'report_assets.py', 'approvals.py', 'native.py', 'quota_bridge.py', 'sidebar.py', 'control.py', 'interactions.py')]
     text = ''.join(path.read_text(encoding='utf-8') for path in files) + '年月日周今天昨'
     glyphs = set(map(ord, text)) | set(range(32, 127))
@@ -164,7 +164,7 @@ def package(destination, base, executable, downloads, cargo_home, reuse=None):
     bridge.mkdir()
     for path in [ROOT / p for p in ('mobile.py','native.py','quota_bridge.py','chat.py','turn_edits.py','approvals.py','sidebar.py','control.py',
                                    'interactions.py','sync_view.py','preview.py','reports.py','report_assets.py','message_format.py','phone_files.py')] + [
-            HERE / p for p in ('desktop_host.py','ngrok_link.py','windows_runtime.py','shared_desktop.py','server_host.py','lan.py',
+            HERE / p for p in ('desktop_host.py','desktop_switch.py','ngrok_link.py','windows_runtime.py','shared_desktop.py','server_host.py','lan.py',
                                 'direct.py','direct_cert.py','direct_network.py','direct_settings.py','phone_question.py','updates.py','startup.py')]:
         shutil.copyfile(path, bridge / path.name)
     shutil.copytree(ROOT / 'web', bridge / 'web')

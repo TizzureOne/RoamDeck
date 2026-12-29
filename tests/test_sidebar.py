@@ -160,6 +160,79 @@ class SidebarTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 reader.thread(self.ids[1])
 
+    def test_sends_move_the_sidebar_without_becoming_unread_replies(self):
+        directory = self.home/'sessions'
+        directory.mkdir()
+        sid = self.ids[0]
+        path = directory/('rollout-sends-'+sid+'.jsonl')
+        row = {'id':sid, 'path':str(path), 'updatedAt':int(time.time())}
+        def append(stamp, kind, **payload):
+            with path.open('ab') as out:
+                out.write(json.dumps(dict(timestamp=stamp,type=kind,payload=payload)).encode()+b'\n')
+            return work_status(self.home,row)
+        def user(stamp, text, role='user'):
+            return append(stamp,'response_item',type='message',role=role,
+                          content=[{'type':'input_text','text':text}])
+        append(None,'event_msg',type='task_complete',turn_id='first',completed_at=100,last_agent_message='done')
+        append(None,'event_msg',type='task_started',turn_id='second')
+        for injected in ('# AGENTS.md instructions for x','<environment_context>x','<turn_aborted>',
+                         '<subagent_notification>','<heartbeat>'):
+            self.assertNotIn('sentAt', user('1970-01-01T00:03:00Z',injected))
+        self.assertNotIn('sentAt',user('bad date','hello'))
+        self.assertNotIn('sentAt',user('1970-01-01T00:03:01Z','progress','assistant'))
+        sent = user('1970-01-01T00:03:02.125Z','steering')
+        self.assertEqual(sent, {'workState':'inProgress','sentAt':182.125,'replyAt':100,'replyTurn':'first'})
+        self.assertEqual(sent,append(None,'event_msg',type='agent_message',message='still running'))
+        self.assertEqual(sent,append(None,'event_msg',type='context_compacted'))
+        answer = user('1970-01-01T08:03:03+08:00','<send_user_message_question_reply>answer')
+        self.assertEqual(answer['sentAt'],183)
+        self.assertEqual(answer['replyTurn'],'first')
+        image = append('1970-01-01T00:03:04Z','response_item',type='message',role='user',
+                       content=[{'type':'input_image','image_url':'data:image/png;base64,...'}])
+        self.assertEqual(image['sentAt'],184)
+        idle = append(None,'event_msg',type='turn_aborted',turn_id='second')
+        self.assertEqual(idle['sentAt'],184)
+        cold=directory/('rollout-cold-'+sid+'.jsonl')
+        cold.write_bytes(path.read_bytes())
+        self.assertEqual(work_status(self.home,{**row,'path':str(cold)}),idle)
+        again=append('1970-01-01T00:03:05Z','event_msg',type='user_message',message='another')
+        self.assertEqual(again['sentAt'],185)
+        done=append(None,'event_msg',type='task_complete',turn_id='third',completed_at=195,last_agent_message='ok')
+        self.assertEqual(done,{'workState':'completed','replyAt':195,'replyTurn':'third'})
+
+    def test_only_visible_completed_replies_advance_the_sidebar(self):
+        directory=self.home/'sessions'
+        directory.mkdir()
+        sid=self.ids[0]
+        path=directory/('rollout-date-'+sid+'.jsonl')
+        row={'id':sid,'path':str(path),'updatedAt':int(time.time())}
+        def append(kind,turn,**values):
+            with path.open('ab') as out:
+                out.write(json.dumps({'type':'event_msg','payload':dict(type=kind,turn_id=turn,**values)}).encode()+b'\n')
+        def marker():
+            info=work_status(self.home,row)
+            self.assertNotIn('last_agent_message',info)
+            return info.get('replyAt'),info.get('replyTurn')
+        append('task_started','a')
+        self.assertEqual(marker(),(None,None))
+        append('task_complete','a',completed_at=101,last_agent_message='first')
+        self.assertEqual(marker(),(101,'a'))
+        append('task_started','b')
+        append('agent_message','b',phase='commentary',message='progress')
+        self.assertEqual(marker(),(101,'a'))
+        append('turn_aborted','b')
+        append('task_complete','background',completed_at=103,
+               last_agent_message='<heartbeat><decision>DONT_NOTIFY</decision></heartbeat>')
+        append('task_complete','empty',completed_at=104,last_agent_message=' ')
+        self.assertEqual(marker(),(101,'a'))
+        cold=directory/('rollout-cold-'+sid+'.jsonl')
+        cold.write_bytes(path.read_bytes())
+        row['path']=str(cold)
+        self.assertEqual(marker(),(101,'a'))
+        path=cold
+        append('task_complete','c',completed_at=105,last_agent_message='second')
+        self.assertEqual(marker(),(105,'c'))
+
     def test_list_tracks_activity_when_index_lags_and_ignores_stale_starts(self):
         directory=self.home/'sessions'
         directory.mkdir()

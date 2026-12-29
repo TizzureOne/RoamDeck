@@ -392,6 +392,129 @@ class GatewayTests(unittest.TestCase):
             with patch.object(self.fixture,'message',{'type':'agentMessage','text':f'[link]({path})'}):
                 self.assertEqual(phone.request(url)[0],expected)
 
+    def test_prepared_report_is_bound_to_thread_original_role_and_preview(self):
+        from deploy.prepare_report import Preview
+        from urllib.parse import quote
+        url = self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+        phone = self.phone()
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            base = Path(tmp)
+            home = base/'home'
+            doc = base/'报告 (副本).html'
+            doc.write_text('<h2 id="old">章节</h2><p>已发布</p>',encoding='utf8')
+            msg = {'type':'agentMessage','id':'item_1','text':f'[报告](<{doc.as_posix()}#old>)'}
+            with patch.object(self.fixture,'message',msg),patch.object(self.server,'codex_home',home):
+                endpoint = url+'&preview=1&layout=1'
+                self.assertEqual(phone.request(endpoint)[0],404)
+                Preview(home,str(uuid.uuid4())).prepare(doc)
+                self.assertEqual(phone.request(endpoint)[0],404)
+                published = Preview(home,'codex://threads/'+SID)
+                published.prepare(doc)
+                doc.write_text('其他本机内容',encoding='utf8')
+                status,view,_ = phone.request(endpoint)
+                self.assertEqual(status,200)
+                self.assertTrue(view['previewOnly'])
+                self.assertTrue(view['mobileCopy'])
+                self.assertIn('已发布',view['display']['html'])
+                self.assertNotIn('其他本机内容',str(view))
+                self.assertEqual(phone.request(url)[0],404)
+                self.assertEqual(phone.request(endpoint+'&path=extra')[0],400)
+                with patch.object(self.server,'read_only',True):
+                    self.assertEqual(phone.request(endpoint)[0],403)
+                with patch.object(self.fixture,'message',{'type':'userMessage','content':[{'type':'text','text':msg['text']}]}):
+                    self.assertEqual(phone.request(endpoint)[0],404)
+                with patch.object(self.fixture,'message',{'type':'agentMessage','text':f'[报告](<{base.as_posix()}/other.html>)'}):
+                    self.assertEqual(phone.request(endpoint)[0],404)
+                audio = b'OggS'+bytes(60)
+                (published.folder/'ok.ogg').write_bytes(audio)
+                (published.folder/'bad.ogg').write_bytes(b'invalid')
+                (published.folder.parent/'outside.ogg').write_bytes(audio)
+                def fetch(name):
+                    path=url+'&preview=1&dynamic='+view['display']['dynamic']
+                    with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                        conn.request('GET',path,headers={**phone.headers,'X-Report-Path':quote(name,safe='')})
+                        response=conn.getresponse()
+                        return response.status,response.getheader('X-Report-Type'),response.read()
+                self.assertEqual(fetch('ok.ogg'),(200,'audio/ogg',audio))
+                for name in ('bad.ogg','../outside.ogg','%2e%2e/outside.ogg','ok.js'):
+                    self.assertEqual(fetch(name)[0],404)
+                with self.assertRaises(ValueError):
+                    Preview(home,'../unknown')
+                with self.assertRaises(ValueError):
+                    published.prepare(doc,alias=doc)
+                source = base/'bad.html'
+                source.write_text('<script>window.alert(1)</script>',encoding='utf8')
+                with self.assertRaises(ValueError):
+                    published.prepare(source,ffmpeg=source)
+                self.assertFalse(published.path(source).exists())
+
+                film = base/'film.mp4'
+                prepared = published.path(film)
+                prepared.write_bytes(b'\0\0\0\x18ftypmp42'+bytes(48))
+                msg['text']=f'[播放](<{film.as_posix()}>)'
+                row = phone.request(self.path)[1]['turns'][0]['messages'][0]
+                self.assertTrue(row['fileHints'][0]['previewOnly'])
+                self.assertEqual(phone.request(url)[0],404)
+                with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',url+'&play=1',headers={**phone.headers,'Range':'bytes=0-15'})
+                    response=conn.getresponse()
+                    self.assertEqual((response.status,response.read()),(206,prepared.read_bytes()[:16]))
+                with patch.object(self.server,'read_only',True):
+                    self.assertEqual(phone.request(url+'&play=1')[0],403)
+
+    def test_mobile_timeline_adapter_reuses_only_allowed_media_and_keeps_waveform_decoder(self):
+        from deploy.prepare_report import Preview
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            base=Path(tmp)
+            folder=base/'edition'
+            folder.mkdir()
+            media=base/'layers'
+            media.mkdir()
+            track=media/'layer.wav'
+            track.write_bytes(b'RIFF'+bytes(4)+b'WAVE')
+            film=folder/'film.mp4'
+            film.write_bytes(bytes(4)+b'ftyp'+bytes(64))
+            audio=b'OggS'+bytes(32)
+            script=folder/'mix.js'
+            script.write_text('window.acceptAudio("sample",'+json.dumps({'mix':base64.b64encode(audio).decode()})+');')
+            data={'ops':[{'id':'sample','aud':script.as_posix(),'banks':{'A':track.as_posix()},
+                          'files':{'mp4':{'path':film.as_posix()}}}]}
+            doc=folder/'index.html'
+            doc.write_text('<script>const R='+json.dumps(data)+';\n'
+                           'const a=1, path=f=>f, bytes=s=>decode(s);\n'
+                           "script=document.createElement('script');script.src=path(d.aud);"
+                           "script.onerror=()=>fallback(token);document.body.append(script);\n"
+                           'async function read(){return bytes(data[m]).buffer}</script>',encoding='utf8')
+            preview=Preview(base/'test-home',SID)
+            def convert(command,**options):
+                target=Path(command[-1])
+                self.assertEqual(command[command.index('-protocol_whitelist')+1],'file')
+                target.write_bytes(film.read_bytes() if target.suffix=='.mp4' else audio)
+            with patch('deploy.prepare_report.subprocess.run',side_effect=convert) as run:
+                with self.assertRaises(ValueError):
+                    preview.prepare(doc,ffmpeg=film)
+                self.assertFalse(preview.path(doc).exists())
+                preview.prepare(doc,ffmpeg=film,media_roots=[media])
+                original_calls=run.call_count
+                preview.prepare(doc,ffmpeg=film,media_roots=[media])
+                self.assertEqual(run.call_count,original_calls)
+                self.assertEqual(original_calls,2)
+            rendered=preview.path(doc).read_text(encoding='utf8')
+            self.assertIn('bytes=s=>decode(s)',rendered)
+            self.assertIn('window.roamDeckAudio',rendered)
+            self.assertNotIn('script.src',rendered)
+            self.assertNotIn(base.as_posix(),rendered)
+            self.assertEqual(len(list(preview.folder.glob('*.ogg'))),2)
+            self.assertEqual(preview.path(film).read_bytes(),film.read_bytes())
+            self.assertIn('script.src',doc.read_text(encoding='utf8'))
+
+    def test_thread_links_are_identified_without_treating_them_as_files(self):
+        msg = {'type':'agentMessage','id':'item_1','text':
+               f'[继续](codex://threads/{SID})、[说明](https://example.org/guide)'}
+        row = page_view({'data':[{'id':TURN,'status':'completed','items':[msg]}]})['turns'][0]['messages'][0]
+        self.assertEqual(row['fileHints'],[{'kind':'thread','id':SID},{'kind':'link','host':'example.org'}])
+        self.assertEqual(row['fileSpans'],[[0,2,0],[3,5,1]])
+
     def test_links_keep_exact_positions_without_exposing_targets(self):
         msg={'type':'agentMessage','id':'item_1','text':
              '📎 报告 **[报告](<folder/same name.html>)** 和 [报告](other.md)\n'
@@ -827,6 +950,242 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(status,404)
                 self.assertIn('移动或删除',data['error'])
 
+    def test_work_images_survive_cleanup_and_keep_their_original_order(self):
+        phone = self.phone()
+        photos = [(Path(__file__).parents[1]/'web'/name).read_bytes() for name in ('icon.png','icon-512.png')]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            log = home/'sessions'/('rollout-sample-'+SID+'.jsonl')
+            log.parent.mkdir()
+            source = self.root/'.build'/'已清理'/'截图.png'
+            thread = dict(self.fixture.thread(SID),path=str(log))
+            item = {'id':'item_1','type':'imageView','path':str(source),'startedAtMs':100,'completedAtMs':200}
+            meta = {'turn_id':TURN}
+            def record(kind, **fields):
+                return {'type':'response_item','payload':{'type':kind,'call_id':'call_1',
+                        'internal_chat_message_metadata_passthrough':meta,**fields}}
+            def view(key):
+                return {'type':'event_msg','payload':{'type':'item_completed','thread_id':SID,'turn_id':TURN,
+                        'started_at_ms':100,'completed_at_ms':200,'item':{'type':'ImageView','id':key,'path':source.as_uri()}}}
+            outputs = [{'type':'input_image','image_url':'data:image/png;base64,'+base64.b64encode(b).decode()}
+                       for b in photos]
+            rows = [record('custom_tool_call',name='exec'),view('other'),{'type':'token_usage_record'},
+                    view('item_1'),record('custom_tool_call_output',output=[outputs[0],{'type':'input_text',
+                    'text':'must not reach the phone'},outputs[1]])]
+            def encode(events):
+                return b''.join(json.dumps(e,separators=(',',':')).encode()+b'\n' for e in events)
+            url = self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+            def get(suffix='&image=1'):
+                with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',url+suffix,headers=phone.headers)
+                    response = conn.getresponse()
+                    return response.status, response.getheader('Content-Type'), response.read()
+            with patch.object(self.fixture,'thread',return_value=thread), patch.object(self.fixture,'message',item), \
+                    patch.object(self.server,'codex_home',home):
+                log.write_bytes(encode(rows[:-1]))
+                self.assertEqual(get()[0],404)
+                with log.open('ab') as stream:
+                    stream.write(encode(rows[-1:]))
+                for suffix in ('&image=1',''):
+                    status, kind, raw = get(suffix)
+                    self.assertEqual(status,200)
+                    self.assertEqual(kind,'image/png')
+                    self.assertEqual(raw,photos[1])
+                self.assertFalse(source.exists())
+                self.assertEqual(phone.request(url+'&check=1')[1],{'available':True})
+                self.assertEqual(phone.request(url.replace('index=0','index=1')+'&image=1')[0],404)
+                self.assertEqual(Phone(phone.port).request(url+'&image=1')[0],401)
+                with patch.object(self.server,'read_only',True):
+                    self.assertEqual(get()[0],403)
+                with patch.object(self.fixture,'message',dict(item,type='agentMessage',text=f'![x]({source})')):
+                    self.assertEqual(get()[0],404)
+                for mismatch in (dict(id='another'),dict(path=str(source.parent/'别的.png')),dict(completedAtMs=201)):
+                    with patch.dict(item,mismatch):
+                        self.assertEqual(get()[0],404)
+                original = encode(rows)
+                for bad in (original.replace(SID.encode(),str(uuid.uuid4()).encode()),
+                            original.replace(TURN.encode(),str(uuid.uuid4()).encode()),
+                            original.replace(b'call_1',b'call_2',1),
+                            original.replace(b'"input_image"',b'"input_audio"',1),
+                            original.replace(b'custom_tool_call_output',b'function_call_output'),
+                            original.replace(b'item_1',b'other1'),
+                            encode(rows[:-1]+[record('custom_tool_call_output',output=[outputs[0]])]),
+                            encode(rows[:-1]+[record('custom_tool_call_output',output=[outputs[0],
+                                  {'type':'input_image','image_url':'data:image/png;base64,QUJD'}])])):
+                    log.write_bytes(bad)
+                    self.assertEqual(get()[0],404)
+
+                # A continued conversation can have a new segment and a bounded
+                # prefix of an older one. Both belong to the same account.
+                segment=log.with_name('rollout-later-'+SID+'_'+str(uuid.uuid4())+'.jsonl')
+                meta={'id':SID,'session_id':SID,'creator_user_id':'u','creator_account_id':'a','account_scoped':True}
+                def header(**fields):
+                    return encode([{'type':'session_meta','payload':dict(meta,**fields)}])
+                mixed=encode([rows[0],{'type':'event_msg','payload':{'type':'item_completed',
+                    'turn_id':TURN,'thread_id':SID,'item':{'type':'FileChange'}}},*rows[1:]])
+                source=self.root/'.draft-renders'/'临时.png'
+                item['path']=str(source)
+                mixed=mixed.replace((self.root/'.build'/'已清理'/'截图.png').as_uri().encode(),source.as_uri().encode())
+                thread['path']=str(segment)
+                segment.write_bytes(header()+mixed)
+                self.assertEqual(get()[2],photos[1])
+                prefix=header()+mixed
+                log.write_bytes(prefix+encode([{'type':'token_usage_record'}]))
+                def continuation(limit,tid=SID,**fields):
+                    segment.write_bytes(header(history_base={'thread_id':tid,'end_byte_offset':limit},**fields))
+                continuation(len(prefix))
+                self.assertEqual(get()[2],photos[1])
+                continuation(len(prefix)-1)
+                self.assertEqual(get()[0],404)
+                continuation(len(header()))
+                self.assertEqual(get()[0],404)
+                continuation(len(prefix),str(uuid.uuid4()))
+                self.assertEqual(get()[0],404)
+                continuation(len(prefix),creator_account_id='other')
+                self.assertEqual(get()[0],404)
+                segment.write_bytes(header(id=str(uuid.uuid4()))+mixed)
+                self.assertEqual(get()[0],404)
+                source.parent.mkdir()
+                source.write_bytes(photos[0])
+                segment.write_bytes(header())
+                self.assertEqual(get()[0],404)
+
+    def test_external_image_only_uses_a_verified_same_turn_snapshot(self):
+        phone = self.phone()
+        first, last = [(Path(__file__).parents[1]/'web'/n).read_bytes() for n in ('icon.png','icon-512.png')]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            log = home/'sessions'/('rollout-sample-'+SID+'.jsonl')
+            log.parent.mkdir()
+            thread = dict(self.fixture.thread(SID),path=str(log))
+            source = home/'another project'/'效果 1.png'
+            source.parent.mkdir()
+            source.write_bytes(b'never serve the external file')
+            def batch(key,stamp,png):
+                meta = {'turn_id':TURN}
+                def response(kind,**fields):
+                    return {'type':'response_item','payload':{'type':kind,'call_id':'call_'+key,
+                            'internal_chat_message_metadata_passthrough':meta,**fields}}
+                return [response('custom_tool_call',name='exec'),
+                        {'type':'event_msg','payload':{'type':'item_completed','thread_id':SID,'turn_id':TURN,
+                         'started_at_ms':stamp-5,'completed_at_ms':stamp,
+                         'item':{'type':'ImageView','id':key,'path':source.as_uri()}}},
+                        response('custom_tool_call_output',output=[{'type':'input_image',
+                            'image_url':'data:image/png;base64,'+base64.b64encode(png).decode()}])]
+            events = batch('earlier',100,first)+batch('item_1',200,last)
+            def save(rows):
+                log.write_bytes(b''.join(json.dumps(row).encode()+b'\n' for row in rows))
+            save(events)
+            view = {'type':'imageView','id':'item_1','path':str(source),'startedAtMs':195,'completedAtMs':200}
+            msg = {'type':'agentMessage','id':'item_1','phase':'final_answer','startedAtMs':250,
+                   'text':f'![result](<{source.as_posix()}>)'}
+            url = self.path+'/file?turn='+TURN+'&item=item_1&index=0'
+            def read(item, suffix='&image=1'):
+                with patch.object(self.fixture,'message',item), closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                    conn.request('GET',url+suffix,headers=phone.headers)
+                    res=conn.getresponse()
+                    return res.status,res.read()
+            with patch.object(self.fixture,'thread',return_value=thread),patch.object(self.server,'codex_home',home), \
+                    patch('phone_files.tempfile.gettempdir',return_value=str(home/'tmp')):
+                for item in (view,msg):
+                    status,data=read(item)
+                    self.assertEqual(status,200)
+                    self.assertEqual(data,last)
+                source.unlink()
+                self.assertEqual(read(msg,''),(200,last))
+                self.assertEqual(read(dict(msg,startedAtMs=150)),(200,first))
+                for different in (dict(view,id='item_1',completedAtMs=201),dict(msg,startedAtMs=99),
+                                  dict(msg,startedAtMs=None),dict(msg,phase='commentary'),
+                                  dict(msg,text=f'![x](<{home.as_posix()}/{source.name}>)'),
+                                  dict(msg,type='userMessage',content=[{'type':'localImage','path':str(source)}])):
+                    self.assertEqual(read(different)[0],404)
+                self.assertEqual(Phone(phone.port).request(url+'&image=1')[0],401)
+                with patch.object(self.server,'read_only',True):
+                    self.assertEqual(read(view)[0],403)
+                with patch.dict(events[-1]['payload'],call_id='other'):
+                    save(events)
+                    self.assertEqual(read(msg)[0],404)
+                for field in ('thread_id','turn_id'):
+                    with patch.dict(events[-2]['payload'],{field:str(uuid.uuid4())}):
+                        save(events[3:])
+                        self.assertEqual(read(msg)[0],404)
+                save([])
+                self.assertEqual(read(view)[0],404)
+                self.assertEqual(read(msg)[0],404)
+
+    def test_attachment_diagnostics_distinguish_failures_without_exposing_paths(self):
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index='
+        name = 'personal-name-not-for-diagnostics.png'
+        item = {'type':'agentMessage','id':'item_1','text':f'![x]({name}) [x](../{name}) [x](notes.txt)'}
+        (self.root/'notes.txt').write_text('abc',encoding='utf-8')
+        with patch.object(self.fixture,'message',item):
+            for i,code in ((0,'missing_file'),(1,'outside_project'),(2,'not_image'),(3,'attachment_changed')):
+                status,body,_=phone.request(base+str(i)+'&image=1')
+                self.assertEqual(status,404)
+                self.assertEqual(body.get('code'),code)
+                self.assertNotIn(name,str(body))
+                self.assertNotIn(str(self.root),str(body))
+            with patch.object(self.fixture,'item',side_effect=PermissionError(name)):
+                status,body,_=phone.request(base+'0&image=1')
+                self.assertEqual((status,body.get('code')),(403,'read_denied'))
+                self.assertNotIn(name,str(body))
+            with patch.object(self.fixture,'item',side_effect=KeyError(name)):
+                self.assertEqual(phone.request(base+'0&image=1')[1]['code'],'attachment_changed')
+            with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                conn.request('GET',base+'0&image=1',headers={**phone.headers,'Accept':'text/html'})
+                response=conn.getresponse()
+                page=response.read().decode('utf-8')
+                self.assertEqual(response.status,404)
+                self.assertIn('找不到原文件',page)
+                self.assertNotIn(name,page)
+
+    def test_audio_and_video_play_in_place_with_single_byte_ranges(self):
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index='
+        def get(index,query='&play=1',byte_range=None,login=True):
+            headers = dict(phone.headers) if login else {}
+            if byte_range is not None:
+                headers['Range'] = byte_range
+            with closing(http.client.HTTPConnection('127.0.0.1',phone.port)) as conn:
+                conn.request('GET',base+str(index)+query,headers=headers)
+                res = conn.getresponse()
+                return res.status,res.headers,res.read()
+        wav = b'RIFF'+b'0000WAVE'+bytes(range(256))*600
+        (self.root/'sample.WAV').write_bytes(wav)
+        (self.root/'voice.mp3').write_bytes(b'ID3'+bytes(34))
+        (self.root/'film.mp4').write_bytes(b'\x00\x00\x00\x10ftypisom'+bytes(132))
+        (self.root/'wrong.mp4').write_bytes(b'<html>not video</html>')
+        (self.root/'media-note.txt').write_text('text',encoding='utf8')
+        msg = {'id':'item_1','type':'agentMessage','text':'[听](sample.WAV) [音频](voice.mp3) [看](film.mp4) '
+               '[损坏](wrong.mp4) [文档](media-note.txt) [外部](https://example.org/film.mp4)'}
+        with patch.object(self.fixture,'message',msg):
+            hints = phone.request(self.path)[1]['turns'][0]['messages'][0]['fileHints']
+            self.assertEqual([h['kind'] for h in hints],['audio','audio','video','video','document','link'])
+            self.assertEqual(get(0,login=False)[0],401)
+            status,headers,body = get(0)
+            self.assertEqual((status,headers['Content-Type'],body),(200,'audio/wav',wav))
+            self.assertTrue(headers['Content-Disposition'].startswith('inline;'))
+            self.assertEqual(headers['Accept-Ranges'],'bytes')
+            self.assertEqual(headers['Cache-Control'],'no-store')
+            self.assertTrue(get(0,'')[1]['Content-Disposition'].startswith('attachment;'))
+            for value,start,end in [('0-1',0,2),('65530-131076',65530,131077),('10-',10,len(wav)),
+                                     ('-13',len(wav)-13,len(wav)),('12-999999',12,len(wav))]:
+                status,headers,body = get(0,byte_range='bytes='+value)
+                self.assertEqual((status,body),(206,wav[start:end]))
+                self.assertEqual(headers['Content-Length'],str(end-start))
+                self.assertEqual(headers['Content-Range'],f'bytes {start}-{end-1}/{len(wav)}')
+            for value in ('bytes=20-2','bytes=0-1,4-5','bytes=-0','bytes=-','bytes=999999-','invalid'):
+                status,headers,body = get(0,byte_range=value)
+                self.assertEqual((status,headers['Content-Range'],body),(416,f'bytes */{len(wav)}',b''))
+            self.assertEqual(get(1)[1]['Content-Type'],'audio/mpeg')
+            self.assertEqual(get(2)[1]['Content-Type'],'video/mp4')
+            self.assertEqual(get(3)[0],415)
+            self.assertEqual(get(4)[0],400)
+            self.assertEqual(get(5)[0],400)
+            for extra in ('&play=0','&play=1&image=1','&play=1&check=1','&play=1&preview=1','&play=1&path=film.mp4'):
+                self.assertEqual(get(0,extra)[0],400)
+
     def test_history_attachment_on_click_and_304(self):
         phone = self.phone()
         status, page, headers = phone.request(self.path)
@@ -944,8 +1303,58 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(phone.request(self.path+'/decide',body)[1]['status'], 'accepted')
             self.assertEqual(decisions, [{'requestId':'test-7','response':{'decision':'decline'}}])
 
+    def test_desktop_mode_follows_the_host_even_when_the_list_has_not_changed(self):
+        items = [{'id':SID, 'title':'one','updatedAt':10}]
+        with patch.object(self.fixture,'list',return_value=(items,None),create=True), \
+             patch.object(self.fixture,'desktop_mode',return_value='shared',create=True) as mode:
+            visitor = Phone(self.server.server_port)
+            self.assertNotIn('desktopMode',visitor.request('/api/auth')[1])
+            mode.assert_not_called()
+            phone = self.phone()
+            self.assertEqual(phone.request('/api/auth')[1]['desktopMode'],'shared')
+            headers={'A-IM':'roamdeck'}
+            first = phone.request('/api/threads', extra=headers)
+            self.assertEqual(first[1]['desktopMode'],'shared')
+            headers['If-None-Match']=first[2]['ETag']
+            self.assertEqual(phone.request('/api/threads', extra=headers)[0],304)
+            mode.return_value='independent'
+            status, body, _ = phone.request('/api/threads', extra=headers)
+            self.assertIn(status,(200,226))
+            self.assertEqual(body['desktopMode'],'independent')
+            for value in ('starting','stopped','missing'):
+                mode.return_value=value
+                self.assertEqual(phone.request('/api/threads')[1]['desktopMode'],value)
+            mode.side_effect=OSError('private details')
+            self.assertEqual(phone.request('/api/threads')[1]['desktopMode'],'unknown')
+
+    def test_accepted_sends_keep_their_time_until_the_transcript_catches_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Receipts(Path(tmp))
+            op = str(uuid.uuid4())
+            payload = ['send','body must stay private']
+            with patch('chat.time.time',return_value=345.125):
+                db.submit(SID,op,payload,lambda:None)
+            reopened=Receipts(Path(tmp))
+            self.assertEqual(reopened.sent_times([SID]),{SID:345.125})
+            reopened.submit(SID,op,payload,lambda:self.fail('replayed'))
+            reopened.submit(SID,str(uuid.uuid4()),['respond','fp','turn','command','accept'],lambda:None)
+            reopened.submit(SID,str(uuid.uuid4()),['interrupt','turn'],lambda:None)
+            with self.assertRaises(NotSent):
+                reopened.submit(SID,str(uuid.uuid4()),['send','rejected'],Mock(side_effect=NotSent('no')))
+            self.assertEqual(reopened.sent_times([SID]),{SID:345.125})
+            self.assertNotIn(payload[1].encode(),reopened.path.read_bytes())
+            with patch('chat.time.time',return_value=400.5):
+                reopened.submit(SID,str(uuid.uuid4()),['steer','turn','ok'],lambda:None)
+            with patch.object(self.server,'receipts',reopened), \
+                 patch.object(self.fixture,'list',return_value=([{'id':SID,'updatedAt':700}],None),create=True):
+                row=self.phone().request('/api/threads')[1]['threads'][0]
+                self.assertEqual(row['sentAt'],400.5)
+                self.assertNotIn('replyTurn',row)
+
     def test_idempotence_across_threads_restart_and_uncertain_disposition(self):
-        db = self.server.receipts
+        # Keep this test's successful send out of the shared gateway's sidebar.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = Receipts(root)
         op = str(uuid.uuid4())
         calls = []
         def send():
@@ -953,7 +1362,7 @@ class GatewayTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda _: send(), range(4)))
         self.assertEqual(calls, [1])
-        recovered = Receipts(self.root)
+        recovered = Receipts(root)
         self.assertEqual(recovered.submit(SID, op, ['send','hello'], lambda: calls.append(2)), 'accepted')
         with self.assertRaises(Conflict):
             recovered.submit(SID, op, ['send','other'], lambda: calls.append(3))
@@ -962,7 +1371,7 @@ class GatewayTests(unittest.TestCase):
             raise ConnectionError()
         with self.assertRaises(ConnectionError):
             db.submit(SID, unknown, 'test', disconnected)
-        self.assertEqual(Receipts(self.root).submit(SID, unknown, 'test', lambda: calls.append(4)), 'unknown')
+        self.assertEqual(Receipts(root).submit(SID, unknown, 'test', lambda: calls.append(4)), 'unknown')
         self.assertEqual(calls, [1])
 
     def test_interruption_needs_a_recorded_end(self):
@@ -1189,6 +1598,29 @@ class GatewayTests(unittest.TestCase):
         for index in range(2):
             self.assertEqual(attachment(self.fixture.thread(SID),item,index,self.root),
                              (name,'image/png',file.resolve()))
+
+    def test_local_html_chapters_preserve_indices_and_do_not_expose_preview_urls(self):
+        doc = self.root/'guide.html'
+        doc.write_text('<section id="章-2">第二章</section>',encoding='utf8')
+        text = ('**[第二章](http://127.0.0.1:1234/temp#章-2)** · '
+                '[本地永久版](guide.html?ticket=hidden#%E7%AB%A0-2)\n'
+                '[预览](http://localhost:1234/temp#one) · [离线原件](guide.htm#two)\n'
+                '[外部](https://example.org/#two) · [离线原件](guide.html#two)')
+        item = {'type':'agentMessage','id':'item_1','text':text}
+        data = {'data':[{'id':TURN,'status':'completed','items':[item]}]}
+        row = page_view(data)['turns'][0]['messages'][0]
+        self.assertNotIn('ticket',str(row))
+        self.assertNotIn('/temp',str(row))
+        self.assertEqual(row['fileHints'][:2],[{'kind':'computer'},
+            {'kind':'document','format':'HTML','jump':'章-2','previewIndex':0}])
+        self.assertEqual(row['fileHints'][3],{'kind':'document','format':'HTM','jump':'two'})
+        self.assertNotIn('previewIndex',row['fileHints'][5])
+        self.assertEqual(attachment(self.fixture.thread(SID),item,1,self.root)[2],doc.resolve())
+        self.assertNotIn('fileHints',page_view(data,read_only=True)['turns'][0]['messages'][0])
+        for suffix in ('','#','#a/b','#a%0Ab','#'+('x'*161),'#%3Cscript%3E'):
+            item['text']='[报告](guide.html'+suffix+')'
+            hints=page_view(data)['turns'][0]['messages'][0]['fileHints']
+            self.assertNotIn('jump',hints[0])
 
     def test_link_discloses_host_without_query_and_redirects_unicode_on_click(self):
         phone = self.phone()

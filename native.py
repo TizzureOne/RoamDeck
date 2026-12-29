@@ -585,7 +585,7 @@ class Native(NativeReader):
                 if isinstance(exc,NotSent):
                     raise
                 if isinstance(exc,WriterBusy):
-                    raise NotSent('桌面仍独占此会话，未发送。请从托盘退出 Codex，再用漫游终端「共享启动」。也可改选「交给桌面」。') from None
+                    raise NotSent('桌面仍独占此会话，未发送。等任务结束后，可在漫游终端切换到共享后台，也可在模型列表点「恢复默认」。') from None
                 raise NotSent(f'未能{step}，消息未发送。请检查电脑连接后重试。') from None
             except Exception:
                 if reader is not self.shared:

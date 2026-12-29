@@ -22,7 +22,10 @@ class PairingError(ValueError):
 
 
 class Devices:
-    """Persist only digests of browser credentials. Desktop actions issue and revoke grants."""
+    """Persist only digests of browser credentials. Only the desktop may extend a grant."""
+    TRUSTED_TTL=30*86400
+    TEMPORARY_TTL=6*3600
+
     def __init__(self, state, domain, parent, *, inspect_only=False):
         suffix=hashlib.sha256(domain.encode()).hexdigest()[:24]+'.bin'
         self.path=state/('devices-'+suffix)
@@ -34,6 +37,8 @@ class Devices:
         if any(not isinstance(s,dict) or not all(type(s.get(k)) is int for k in ('created','last','expires'))
                or not all(isinstance(s.get(k),str) for k in ('id','csrf','name'))
                or type(s.get('readOnly')) is not bool or s.get('remember') is not True
+               or ('renewUntil' in s and (type(s['renewUntil']) is not int
+                   or not s['expires'] < s['renewUntil'] <= s['expires']+self.TRUSTED_TTL))
                for s in self.sessions.values()):
             raise DirectError('已授权浏览器记录无法读取，已保留原文件。')
         try:
@@ -105,7 +110,7 @@ class Devices:
         with self.lock:
             self.prune()
             devices=[{**{k:s[k] for k in ('id','name','created','last','expires','readOnly','remember')},
-                      'commandApproval':self.can_approve(s)}
+                      'commandApproval':self.can_approve(s),'renewUntil':s.get('renewUntil',0)}
                      for s in self.sessions.values()]
             return {'devices':devices,'lastSeen':self.last_seen,'code':self.code,'readOnly':self.readonly,
                     'seconds':max(0,int(self.until-time.monotonic()+.99)) if self.code else 0}
@@ -131,6 +136,43 @@ class Devices:
                 except (OSError, ValueError):
                     session['commandApproval'] = previous
                     raise DirectError('未能保存审批设置，原权限保持不变。请重试。') from None
+
+    def renew(self,ident):
+        with self.lock:
+            session=next((s for s in self.sessions.values() if s['id']==ident),None)
+            now=int(time.time())
+            if self.closed or self.inspect_only or not session or session['expires']<=now:
+                raise DirectError('浏览器已过期或已撤销，请重新配对。')
+            until=now+(self.TRUSTED_TTL if session['remember'] else self.TEMPORARY_TTL)
+            if until<=session.get('renewUntil',session['expires']):
+                return
+            if not session['remember']:
+                session['expires']=until
+                return
+            # A closed browser still has the original cookie deadline. Require it
+            # to check in before that deadline, even across a desktop restart.
+            previous=session.copy()
+            session['renewUntil']=until
+            self._save_renewal(session,previous)
+
+    def sync_renewal(self,session):
+        """Only /api/auth can collect a renewal already granted on the desktop."""
+        with self.lock:
+            if (self.closed or self.inspect_only or session['expires']<=time.time()
+                    or not any(s is session for s in self.sessions.values())):
+                raise DirectError('浏览器授权已失效，请重新配对。')
+            if 'renewUntil' in session:
+                previous=session.copy()
+                session['expires']=session.pop('renewUntil')
+                self._save_renewal(session,previous)
+
+    def _save_renewal(self,session,previous):
+        try:
+            self.persist()
+        except (OSError,ValueError):
+            session.pop('renewUntil',None)
+            session.update(previous)
+            raise DirectError('未能保存续期，原期限保持不变。请重试。') from None
 
     def revoke(self,ident):
         with self.lock:
@@ -175,7 +217,7 @@ class Devices:
             token=secrets.token_urlsafe(32)
             session={'id':uuid.uuid4().hex,'csrf':secrets.token_urlsafe(32),
                      'name':'Android 浏览器' if client and client.get('android') else '网页浏览器',
-                     'created':now,'last':now,'expires':now+(30*86400 if remember else 6*3600),
+                     'created':now,'last':now,'expires':now+(self.TRUSTED_TTL if remember else self.TEMPORARY_TTL),
                      'readOnly':self.readonly,'remember':remember}
             self.code=''
             self.sessions[self.key(token)]=session
@@ -219,6 +261,8 @@ class TLSHandler(Handler):
     def end_headers(self):
         self.send_header('Strict-Transport-Security','max-age=2592000')
         self.send_header('Cross-Origin-Resource-Policy','same-origin')
+        if hasattr(self,'device_until'):
+            self.send_header('X-RoamDeck-Until',str(self.device_until))
         super().end_headers()
 
 

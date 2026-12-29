@@ -468,7 +468,9 @@ button svg, .glyph svg, .chev, .ver svg {
   display: grid;
   gap: 10px;
 }
-.device-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px }
+.device-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.device-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.device-renewal { font-size: 13px; color: var(--amber); line-height: 1.6 }
 .device-name { font-size: 14px; font-weight: 600 }
 .device-meta { font-size: 12px; color: var(--muted); margin-top: 3px }
 .device-controls {
@@ -654,6 +656,9 @@ button svg, .glyph svg, .chev, .ver svg {
   background: var(--bg);
   border: 1px solid var(--line);
 }
+#switchPrompt { margin-top: 14px; border-color: var(--accent) }
+#switchPrompt .sub-head-actions { margin-top: 12px; justify-content: flex-end }
+#quickSharedStart { flex-shrink: 0 }
 .info-item strong { font-size: 13px; color: var(--ink) }
 .info-item p { font-size: 13px; color: var(--muted); margin-top: 4px; line-height: 1.6 }
 

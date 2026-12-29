@@ -25,22 +25,24 @@ window.addEventListener("message",function connect(event) {
 
   // Keep in-flight images separate from the bounded frame cache. A warmed
   // image must already have its Blob URL when the report calls decode().
-  const assigned=new WeakMap(), recent=new Map();
+  const assigned=new WeakMap(), recent=new Map(), audioFiles=new Map();
   let bytes=0, dynamic=false;
   function relative(value) {
     if (!dynamic || typeof value!=="string" || value.length>2048) return;
     const id=value.split(/[?#]/,1)[0].replace(/^(?:\.\/)+/,"");
-    if (!/^\/|[\\:\x00-\x1f]/.test(id) && /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mp3|woff2?|[ot]tf)$/i.test(id)) return id;
+    if (!/^\/|[\\:\x00-\x1f]/.test(id) && /\.(?:png|jpe?g|webp|gif|avif|svg|mp4|webm|mp3|ogg|woff2?|[ot]tf)$/i.test(id)) return id;
   }
   function remember(id,blob) {
     urls.set(id,create(blob));
     if (typeof id!=="string") return;
+    if (blob.type.startsWith("audio/")) audioFiles.set(id,blob);
     recent.set(id,blob.size);
     bytes+=blob.size;
     while (recent.size>256 || bytes>128*1024*1024) {
       const [old,size]=recent.entries().next().value;
       bytes-=size;
       recent.delete(old);
+      audioFiles.delete(old);
       URL.revokeObjectURL(urls.get(old));
       urls.delete(old);
     }
@@ -72,6 +74,14 @@ window.addEventListener("message",function connect(event) {
     });
   }
   function installMedia() {
+    // Web Audio needs bytes for decodeAudioData. Keep the same checked
+    // relative-media channel, without enabling fetch, scripts or networking.
+    window.roamDeckAudio=async value=>{
+      const id=relative(value);
+      if (!id || !/\.(mp3|ogg)$/i.test(id) || !await request(id) || !audioFiles.has(id))
+        throw new Error("Audio unavailable");
+      return audioFiles.get(id).arrayBuffer();
+    };
     const attr=Element.prototype.setAttribute, attrNS=Element.prototype.setAttributeNS;
     const image=HTMLImageElement.prototype, decode=image.decode;
     const isMedia=(el,name)=>name==="src" && /^(img|audio|video|source)$/.test(el.localName) ||
@@ -313,7 +323,12 @@ window.addEventListener("message",function connect(event) {
     },true);
     document.addEventListener("DOMContentLoaded",()=>{
       initMedia();
-      if (data.jump) document.getElementById(data.jump)?.scrollIntoView();
+      if (data.jump) {
+        const target=document.getElementById(data.jump);
+        for (let parent=target?.parentElement;parent;parent=parent.parentElement)
+          if (parent.tagName==="DETAILS") parent.open=true;
+        target?.scrollIntoView({block:"start",behavior:"instant"});
+      }
       send({type:"ready"});
     },{once:true});
     const placeholder=encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="95" viewBox="0 0 180 95">'+

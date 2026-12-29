@@ -276,6 +276,89 @@ class DirectTests(unittest.TestCase):
         with patch('direct.time.monotonic',return_value=b.until+10):
             with self.assertRaises(PairingError): b.login('direct',b.code,'::1')
 
+    def test_renew_temporary_preserves_permissions_and_does_not_persist_or_stack(self):
+        book=self.book
+        book.pair(False)
+        token,device=book.login('direct',book.code,'::1',remember=False)
+        book.command_approval(device['id'],True)
+        before=device.copy()
+        book.pair(True)
+        _,other=book.login('direct',book.code,'::1',remember=True)
+        untouched=other.copy()
+        now=before['expires']-30
+        with patch('direct.time.time',return_value=now):
+            book.renew(device['id'])
+            book.renew(device['id'])
+            self.assertEqual(device,{**before,'expires':now+6*3600})
+            self.assertEqual(other,untouched)
+            self.assertIsNone(Devices(self.state,DOMAIN,self.parent).get(token))
+        with patch('direct.time.time',return_value=before['expires']):
+            self.assertTrue(book.can_approve(book.get(token)))
+        with patch('direct.time.time',return_value=device['expires']):
+            with self.assertRaises(DirectError):
+                book.renew(device['id'])
+            self.assertIsNone(book.get(token))
+
+    def test_renew_trusted_requires_original_browser_before_old_deadline(self):
+        book=self.book
+        book.pair(True)
+        token,device=book.login('direct',book.code,'::1',remember=True)
+        before=device.copy()
+        now=before['expires']-180
+        with patch('direct.time.time',return_value=now):
+            book.renew(device['id'])
+            book.renew(device['id'])
+            self.assertEqual(device,{**before,'renewUntil':now+30*86400})
+            book.close()
+            with self.assertRaises(DirectError):
+                book.renew(device['id'])
+            saved=Devices(self.state,DOMAIN,self.parent)
+            self.assertEqual(saved.view()['devices'][0]['renewUntil'],now+30*86400)
+            self.assertFalse(saved.can_approve(saved.get(token)))
+            self.assertNotIn(token,str(saved.view()))
+        with patch('direct.time.time',return_value=before['expires']):
+            self.assertIsNone(saved.get(token))
+            with self.assertRaises(DirectError):
+                saved.renew(device['id'])
+            self.assertFalse(Devices(self.state,DOMAIN,self.parent).view()['devices'])
+
+    def test_renew_rejects_unknown_revoked_and_logged_out_devices(self):
+        book=self.book
+        for event in ('logout','revoke'):
+            book.pair(False)
+            token,device=book.login('direct',book.code,'::1',remember=True)
+            with patch('direct.time.time',return_value=device['created']+60):
+                book.renew(device['id'])
+                if event=='logout':
+                    book.logout(token)
+                else:
+                    book.revoke(device['id'])
+                for ident in (device['id'],None,''):
+                    with self.assertRaises(DirectError):
+                        book.renew(ident)
+                self.assertIsNone(Devices(self.state,DOMAIN,self.parent).get(token))
+
+    def test_renew_write_failure_rolls_back_both_steps(self):
+        book=self.book
+        book.pair(False)
+        token,device=book.login('direct',book.code,'::1',remember=True)
+        book.command_approval(device['id'],True)
+        with patch('direct.time.time',return_value=device['created']+30):
+            with patch.object(book,'persist',side_effect=OSError), self.assertRaises(DirectError):
+                book.renew(device['id'])
+            self.assertNotIn('renewUntil',device)
+            book.renew(device['id'])
+            pending=device.copy()
+            with patch.object(book,'persist',side_effect=OSError), self.assertRaises(DirectError):
+                book.sync_renewal(device)
+            self.assertEqual(device,pending)
+            self.assertEqual(Devices(self.state,DOMAIN,self.parent).get(token),pending)
+            book.sync_renewal(device)
+            self.assertTrue(book.can_approve(device))
+            self.assertEqual(device['expires'],pending['renewUntil'])
+            self.assertNotIn('renewUntil',device)
+            self.assertEqual(Devices(self.state,DOMAIN,self.parent).get(token),device)
+
     def test_command_permission_follows_only_the_same_trusted_browser(self):
         book=self.book
         book.pair(False)
@@ -367,6 +450,9 @@ class DirectTests(unittest.TestCase):
         ctx,verify=fixture_context(self.state)
         root=Mock(read_only=False,approval=None)
         root.native.list.return_value=([],None)
+        root.native.desktop_mode.return_value='independent'
+        root.native.desktop_switch.view.return_value={'phase':'idle'}
+        root.native.desktop_switch.request.return_value={'switchConfirm':'direct-only'}
         root.native.picker.return_value=([],None)
         root.codex_home=self.state
         root.receipts.path=self.state/'receipts.sqlite'
@@ -412,6 +498,14 @@ class DirectTests(unittest.TestCase):
         csrf=json.loads(data)['csrf']
         self.assertEqual(call('/api/threads',cookie=cookie)[0],200)
         self.assertTrue(json.loads(data)['quotaOverview'])
+        switch='/api/desktop/share'
+        self.assertTrue(json.loads(data)['desktopSwitch'])
+        self.assertEqual(call(switch)[0],401)
+        self.assertEqual(call(switch,{'prepare':'independent'},cookie,'wrong')[0],403)
+        self.assertEqual(call(switch,{'prepare':'independent'},cookie,csrf,origin='https://evil.example.com')[0],403)
+        self.assertEqual(call(switch,cookie=cookie)[0],200)
+        root.native.desktop_switch.request.assert_not_called()
+        self.assertEqual(json.loads(call(switch,{'prepare':'independent'},cookie,csrf)[1])['switchConfirm'],'direct-only')
         for path in quota_paths:
             self.assertEqual(call(path,cookie=cookie)[0],200)
         self.assertEqual(call('/api/attachments',b'no',cookie,'wrong')[0],403)
@@ -422,11 +516,39 @@ class DirectTests(unittest.TestCase):
         self.assertFalse(json.loads(call('/api/auth',cookie=cookie)[1])['commandApproval'])
         self.book.command_approval(ident,True)
         self.assertTrue(json.loads(call('/api/auth',cookie=cookie)[1])['commandApproval'])
+        # A browser cannot request more time. Only the local desktop grants it.
+        original=json.loads(data)['deviceUntil']
+        self.assertNotIn('Set-Cookie',call('/api/auth',cookie=cookie)[2])
+        self.assertGreaterEqual(call('/api/renew',{'id':ident},cookie,csrf)[0],400)
+        self.assertEqual(self.book.view()['devices'][0]['expires'],original)
+        with patch('direct.time.time',return_value=original-120):
+            self.book.renew(ident)
+            target=original-120+30*86400
+            self.assertEqual(call('/api/auth')[0],401)
+            self.assertEqual(call('/api/auth',cookie=cookie,origin='https://evil.example.com')[0],403)
+            self.assertEqual(call('/api/threads',cookie=cookie)[2]['X-RoamDeck-Until'],str(target))
+            self.assertEqual(self.book.view()['devices'][0]['renewUntil'],target)
+            status,renewed,headers=call('/api/auth',cookie=cookie)
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(renewed)['deviceUntil'],target)
+            self.assertEqual(json.loads(renewed)['csrf'],csrf)
+            self.assertTrue(json.loads(renewed)['commandApproval'])
+            self.assertFalse(self.book.view()['devices'][0]['renewUntil'])
+            self.assertEqual(headers['Set-Cookie'].split(';')[0],cookie)
+            for flag in ('__Host-','Path=/','Secure','HttpOnly','SameSite=Strict','Max-Age=2592000'):
+                self.assertIn(flag,headers['Set-Cookie'])
+        with patch('direct.time.time',return_value=original+10):
+            status,renewed,headers=call('/api/auth',cookie=cookie)
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(renewed)['deviceUntil'],target)
+            self.assertIn('Max-Age=2591870',headers['Set-Cookie'])
+            self.assertEqual(call('/api/threads',cookie=cookie)[0],200)
         self.book.command_approval(ident,False)
         self.assertFalse(json.loads(call('/api/auth',cookie=cookie)[1])['commandApproval'])
         self.book.revoke(ident)
         self.assertEqual(call('/api/auth',cookie=cookie)[0],401)
         self.assertEqual(call('/api/threads',cookie=cookie)[0],401)
+        self.assertEqual(call(switch,{'confirm':'direct-only'},cookie,csrf)[0],401)
         for path in quota_paths:
             self.assertEqual(call(path,cookie=cookie)[0],401)
         self.book.pair(True)
@@ -437,7 +559,17 @@ class DirectTests(unittest.TestCase):
         self.assertNotIn('Max-Age=',hdr['Set-Cookie'])
         cookie=hdr['Set-Cookie'].split(';')[0]
         csrf=json.loads(data)['csrf']
+        with patch('direct.time.time',return_value=json.loads(data)['deviceUntil']-30):
+            self.book.renew(self.book.view()['devices'][0]['id'])
+            status,renewed,headers=call('/api/auth',cookie=cookie)
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(renewed)['deviceUntil'],json.loads(data)['deviceUntil']-30+6*3600)
+            self.assertNotIn('Set-Cookie',headers)
         self.assertEqual(call('/api/models',cookie=cookie)[0],403)
+        self.assertNotIn('desktopSwitch',json.loads(data))
+        self.assertEqual(call(switch,{'prepare':'independent'},cookie,csrf)[0],403)
+        self.assertEqual(call(switch,cookie=cookie)[0],403)
+        root.native.desktop_switch.request.assert_called_once()
         self.assertFalse(json.loads(data).get('quotaOverview'))
         for path in quota_paths:
             self.assertEqual(call(path,cookie=cookie)[0],403)

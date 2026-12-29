@@ -148,6 +148,33 @@ class DesktopContract(unittest.TestCase):
         self.assertEqual(self.act('stop')['activeEntries'], [])
         self.assertTrue(Host(self.state).status()['hasPassword'])
 
+    def test_desktop_renew_controls_duration_and_only_persists_trusted_grants(self):
+        self.start_direct()
+        book = self.host.direct.auth
+        book.pair(True)
+        token, trusted = book.login('direct',book.code,'::1',remember=True)
+        book.pair(False)
+        _, temp = book.login('direct',book.code,'::1',remember=False)
+        now = temp['created'] + 120
+        with patch('direct.time.time',return_value=now):
+            self.act('direct_renew',id=temp['id'],remember=True,expires=now+999999)
+            self.assertEqual(temp['expires'], now+6*3600)
+            self.assertFalse(temp['remember'])
+            self.act('direct_stop')
+            with self.assertRaises(ActionError):
+                self.act('direct_renew',id=temp['id'])
+            status = self.act('direct_renew',id=trusted['id'],readOnly=False,enabled=True)
+            self.assertFalse(status['direct']['active'])
+            device, = status['direct']['devices']
+            self.assertTrue(device['readOnly'])
+            self.assertFalse(device['commandApproval'])
+            self.assertEqual(device['renewUntil'], now+30*86400)
+            self.assertNotIn(token, str(status))
+            self.assertEqual(self.act('direct_start')['direct']['devices'],[device])
+            self.act('direct_revoke',id=trusted['id'])
+            with self.assertRaises(ActionError):
+                self.act('direct_renew',id=trusted['id'])
+
     def test_failed_first_lan_attempt_does_not_complete_setup(self):
         with patch('desktop_host.private_networks',return_value=[]), self.assertRaises(ActionError):
             self.act('lan_start',address='192.168.1.8/24')
