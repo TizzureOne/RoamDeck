@@ -5,6 +5,29 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob: data:; img-src blob: data:; media-src blob: data:; font-src blob: data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>报告预览</title>
+  <style id="visualization">
+    /* Desktop fragments rely on their host for SVG paints and touch controls. */
+    :root {
+      --background: #fff; --foreground: #171e36; --muted-foreground: #58637e;
+      --card: var(--background); --card-foreground: var(--foreground);
+      --primary: #414bc6; --primary-foreground: #fff; --border: #d9deec;
+      --muted: #eef1f9; --accent: #e8ecff; --accent-foreground: #333cb4;
+      --blue: #236ac8; --green: #08775e; --orange: #bc5919; --purple: #8751be;
+      --red: #bd3950; --yellow: #a77b05; --font-size-base: 14px;
+      --viz-series-1: var(--blue); --viz-series-2: var(--orange); --viz-series-3: var(--green);
+      --viz-series-4: var(--purple); --viz-series-5: var(--red); --viz-series-6: var(--yellow);
+    }
+    body { margin: 14px; background: var(--background); color: var(--foreground);
+      font: var(--font-size-base)/1.55 "Source Han Sans CN","思源黑体 CN",system-ui,sans-serif }
+    .viz-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center }
+    .text-small { font-size: 12px }
+    .text-muted { color: var(--muted-foreground) }
+    .tabular-nums { font-variant-numeric: tabular-nums }
+    .btn { min-height: 42px; border: 1px solid var(--border); border-radius: 12px;
+      padding: 6px 14px; background: var(--background); color: inherit; font: inherit; cursor: pointer }
+    .btn:is([aria-pressed=true],[aria-selected=true],.is-selected,.btn-primary) {
+      color: var(--primary-foreground); background: var(--primary); border-color: var(--primary); font-weight: 600 }
+  </style>
 </head>
 <body>
 <script>
@@ -16,6 +39,7 @@ window.addEventListener("message",function connect(event) {
   window.removeEventListener("message",connect);
   const port=event.ports[0], send=port.postMessage.bind(port);
   const policy=document.querySelector("[http-equiv]").outerHTML;
+  const visualizationStyle=document.getElementById("visualization").outerHTML;
   const urls=new Map(), pending=new Map(), unavailable=new Set();
   let shown=false, auto=false, assets=[], observer;
   const create=URL.createObjectURL.bind(URL);
@@ -340,7 +364,8 @@ window.addEventListener("message",function connect(event) {
       'img[data-rd-asset]:not([src]){content:url("data:image/svg+xml,'+placeholder+'");cursor:pointer;'+
       'object-fit:contain;max-height:155px;background:#e8ecf6;border-radius:10px}'+
       'img[data-rd-failed]{background:#ffe9e9!important}'+
-      'a[data-rd-document]{color:#3944af;text-decoration:underline;cursor:pointer}</style>'+html);
+      'a[data-rd-document]{color:#3944af;text-decoration:underline;cursor:pointer}</style>'+
+      (data.visualization ? visualizationStyle : "")+html);
     document.close();
   }
   port.onmessage=({data})=>{

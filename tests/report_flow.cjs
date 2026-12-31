@@ -115,6 +115,22 @@ async function run() {
     await shot("cards");
     await page.locator("#text").fill("报告验收草稿");
     const frame=page.frameLocator("#reportFrame");
+    const chart=page.locator(".message .result-main").filter({hasText:"交互图"});
+    assert.equal(await chart.count(),1);
+    assert.equal(await page.locator(".result-main").filter({hasText:"交互图"}).count(),1);
+    assert.doesNotMatch(await page.locator("#messages").innerText(),/visualize|local-chart\.html/);
+    assert.match(await chart.evaluate(el=>el.closest(".message").innerText),/切换状态[\s\S]*交互图[\s\S]*图表下方/);
+    await chart.tap();
+    const toggle=frame.getByRole("button",{name:"切换"});
+    await toggle.waitFor();
+    assert.equal(files.length,1);
+    assert.equal(files[0].get("layout"),"1");
+    assert.equal(await frame.locator("circle").evaluate(el=>getComputedStyle(el).fill!=="rgb(0, 0, 0)"),true);
+    assert.ok((await toggle.boundingBox()).height>=40);
+    await toggle.tap();
+    assert.equal(await toggle.getAttribute("aria-pressed"),"true");
+    await page.locator("#documentClose").tap();
+    console.log("PASS visualization at original position, themed SVG, on-demand interaction");
     // Default saver on an unknown network. Only the style and script
     // dependencies may be fetched before pictures are enabled.
     const saver=test.reports.includes("rikka") ? "rikka" : "sample";

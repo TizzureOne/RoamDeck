@@ -3840,7 +3840,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui42"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui43"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -3861,7 +3861,8 @@ async function openLayout(view) {
             ref.lazy ? [] : [load(id).then(blob=>[id,blob])]));
           if (!active()) return;
           if (initial.some(([,blob])=>!blob)) layout.note="部分资源加载失败，仍可查看正文。";
-          port.postMessage({type:"render",display,initial,auto:$("documentViewer").open && autoPhotos(),jump:view.jump});
+          port.postMessage({type:"render",display,initial,auto:$("documentViewer").open && autoPhotos(),
+            jump:view.jump,visualization:view.visualization});
         } else if (data.type==="ready") resolve();
         else if (data.type==="failed") reject();
         else if (data.type==="asset" && (valid(data.id) || relative(data.id))) {
@@ -4165,7 +4166,7 @@ function previewDocument(link,label,format,nested=false,jump,mode) {
     previous.top = $("documentScroll").scrollTop;
     if (!$("documentScroll").hidden) mode="read";
   }
-  showDocument({href:link.href,label,format,page:1,sheet:1,previous,jump,mode});
+  showDocument({href:link.href,label,format,page:1,sheet:1,previous,jump,mode,visualization:link.dataset?.visualization==="true"});
 }
 $("documentBack").onclick = () => { if (documentView?.previous) showDocument(documentView.previous); };
 $("documentClose").onclick = closeDocument;
@@ -4760,6 +4761,7 @@ function attachmentLink(href,label,hint,report = false, hasReport = false) {
   const link = node("a","","file");
   link.title = label;
   if (hint?.previewOnly) link.dataset.previewOnly="true";
+  if (hint?.visualization) link.dataset.visualization="true";
   if (!report) {
     link.dataset.kind = hint?.kind || "file";
     link.append(fileBadge(label,hint));
@@ -5802,9 +5804,16 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
       const hint = msg.fileHints?.[i];
       if (!chapters?.has(i) && hint?.kind==="document" && /^HTML?$/i.test(hint.format)) {
         const group = link.closest?.(".attachments");
+        // A visualization belongs with its explanation, even in a final reply.
+        if (hint.visualization && link.parentNode && !group) return;
         if (group) {
+          const next = link.nextSibling;
           link.remove();
           link.classList.remove("attachment");
+          if (hint.visualization) {
+            group.insertBefore(resultCard(link,msg.files[i],hint),next);
+            return;
+          }
           if (!group.children.length) group.remove();
         }
         results.push(resultCard(link,msg.files[i],hint));

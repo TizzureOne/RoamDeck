@@ -854,6 +854,69 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(len(display['assets']),1)
                 self.assertEqual(phone.request(base)[0],404)
 
+    def test_visualize_marker_is_an_in_place_report_and_uses_the_same_attachment_index(self):
+        home = self.root/'.codex'
+        doc = home/'visualizations/2026/12/20'/SID/'chart (1).html'
+        doc.parent.mkdir(parents=True,exist_ok=True)
+        doc.write_text('<button>切换</button><script>let stage=1</script>',encoding='utf8')
+        marker = '\ue200visualize\ue202'+json.dumps({'path':doc.as_posix()})+'\ue201'
+        msg = {'type':'agentMessage','id':'item_1','text':marker}
+        source = {'data':[{'id':TURN,'status':'completed','items':[msg]}]}
+        def render(**kwargs):
+            return page_view(source,**kwargs)['turns'][0]['messages'][0]
+        with patch.object(Path,'open',side_effect=AssertionError('timeline opened a visualization')):
+            self.assertEqual(render()['text'],'交互图')
+            self.assertEqual(render()['files'],['交互图'])
+        named = '\ue200visualize\ue202'+json.dumps({'path':str(doc),'title':'闭眼对比','mode':'wide'})+'\ue201'
+        msg['text'] = '📊 [来源](https://example.org)\n\n'+marker+'\n\n见'+named+'和[说明](notes.md)'
+        row = render()
+        self.assertEqual(row['text'],'📊 来源\n\n交互图\n\n见闭眼对比和说明')
+        self.assertEqual(row['files'],['来源','交互图','闭眼对比','说明'])
+        self.assertEqual([(row['text'][a:b],i) for a,b,i in row['fileSpans']],
+                         [(name,i) for i,name in enumerate(row['files'])])
+        self.assertEqual(row['fileHints'][1:3],[{'kind':'document','format':'HTML','visualization':True}]*2)
+        for view in (row,render(read_only=True)):
+            self.assertNotIn('chart (1)',str(view))
+        self.assertNotIn('fileHints',render(read_only=True))
+        phone = self.phone()
+        base = self.path+'/file?turn='+TURN+'&item=item_1&index=1&preview=1&layout=1'
+        with patch.object(self.server,'codex_home',home), patch.object(self.fixture,'message',msg):
+            status, data, _ = phone.request(base)
+            self.assertEqual(status,200)
+            self.assertIn('let stage=1',data['display']['html'])
+            self.assertEqual(phone.request(base+'&path=other.html')[0],400)
+            with patch.object(self.server,'read_only',True):
+                self.assertEqual(phone.request(base)[0],403)
+            other = doc.parent.parent/'different-thread'/doc.name
+            other.parent.mkdir()
+            other.write_text('<h1>private</h1>')
+            msg['text'] = msg['text'].replace(doc.as_posix(),other.as_posix())
+            self.assertEqual(phone.request(base)[0],404)
+            doc.unlink()
+            self.assertEqual(phone.request(base.replace('index=1','index=2'))[0],404)
+
+    def test_visualize_examples_and_incomplete_or_invalid_markers_are_inert(self):
+        start = '\ue200visualize\ue202'
+        good = start+'{"path":"C:/local/demo.html"}\ue201'
+        code = '~~~txt\n'+good+'\n~~~\n`'+good+'`'
+        for item in ({'type':'agentMessage','text':code},
+                     {'type':'userMessage','content':[{'type':'text','text':good}]}):
+            item['id']='m'
+            row = page_view({'data':[{'id':TURN,'status':'completed','items':[item]}]})['turns'][0]['messages'][0]
+            self.assertEqual(row['files'],[])
+            self.assertEqual(row['text'],code if item['type']=='agentMessage' else good)
+        for raw in (good[:-1], good[:-6], start+'{bad json}\ue201',start+'[]\ue201',
+                    *(start+json.dumps({'path':p})+'\ue201' for p in
+                      (None,'https://example.org/local/page.html','//server/local/page.html',
+                       'C:/local/secret.txt','../local/page.html','local/\x00.html','local/\ud800.html'))):
+            msg = {'type':'agentMessage','text':raw+'\n[保留](notes.md)','id':'item_1'}
+            row = page_view({'data':[{'id':TURN,'status':'inProgress','items':[msg]}]})['turns'][0]['messages'][0]
+            self.assertEqual(row['files'],['保留'])
+            self.assertNotIn('local/',row['text'])
+            self.assertNotIn(start,row['text'])
+            self.assertTrue(row['text'].endswith('\n保留'))
+            self.assertEqual(row['fileSpans'],[[len(row['text'])-2,len(row['text']),0]])
+
     def test_dated_visualization_links_require_the_current_thread_even_with_broad_cwd(self):
         home = self.root/'.codex'
         sub = 'visualizations/2026/12/25/'+SID+'/报告.html'

@@ -62,8 +62,16 @@ def run(visuals=None, direct=False):
                 file = folder/name
                 shutil.copyfile(visuals/name,file)
                 links[key] = file.as_posix()
+        chart = home/'visualizations'/'2026'/'12'/'20'/demo.thread_id/'local-chart.html'
+        chart.parent.mkdir(parents=True)
+        chart.write_text('<div class="viz-row"><button type="button" class="btn" aria-pressed="false">切换</button>'
+                         '<svg width="80" height="44"><circle cx="22" cy="22" r="12" fill="var(--viz-series-1)"/></svg></div>'
+                         '<script>const btn=document.querySelector("button");'
+                         'btn.onclick=()=>btn.setAttribute("aria-pressed","true")</script>',encoding='utf8')
+        marker = '\ue200visualize\ue202'+json.dumps({'path':chart.as_posix()})+'\ue201'
         demo.turn('给我看看报告','[仅电脑预览](http://127.0.0.1:19999/check/)\n\n'+
-                  '\n\n'.join(f'[{LABELS[key]}](<{url}>)' for key,url in links.items()))
+                  '\n\n'.join(f'[{LABELS[key]}](<{url}>)' for key,url in links.items())+
+                  '\n\n切换状态\n\n'+marker+'\n\n图表下方')
         demo.turn('还有一份吗？','[电脑临时预览](http://localhost:19998/only/)')
         seen=[]
         original=Handler.route

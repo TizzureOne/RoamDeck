@@ -107,6 +107,8 @@ class Receipts:
 
 
 INLINE = re.compile(r'`[^`\n]*`|!?\[([^\[\]\n]*)\]\((?:<([^>\n]+)>|((?:[^()<>\r\n]++|\([^()\r\n]*\))+))\)')
+VISUALIZE = '\ue200visualize\ue202'
+AGENT_INLINE = re.compile(INLINE.pattern + '|' + VISUALIZE + r'(?P<visual>[^\ue201\r\n]*)\ue201?')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 DATA = re.compile(r'data:([-\w.+/]+);base64,([a-zA-Z0-9+/=_-]+)', re.I)
 
@@ -151,7 +153,28 @@ def annotated_request(raw):
         return raw, []
 
 
-def present(item, notes=None, file_spans=None, question_replies=None):
+def visualization_ref(payload):
+    """Decode a desktop fragment reference, without turning its JSON into Markdown."""
+    try:
+        data = json.loads(payload)
+        if not isinstance(data, dict) or not isinstance(data.get('path'), str):
+            return None
+        path = data['path'].strip()
+        path.encode()
+        local = attachment_path(path).replace('\\','/')
+        if (not path.lower().endswith(('.html','.htm')) or local.startswith('//')
+                or '..' in local.split('/') or re.search(r'[\x00-\x1f\x7f?#]',local)):
+            return None
+        title = data.get('title')
+        if not isinstance(title,str) or re.search(r'[\x00-\x1f\ue000-\ue2ff/\\]', title):
+            title = ''
+        title.encode()
+        return title.strip()[:180] or '交互图', path
+    except (ValueError, RecursionError):
+        return None
+
+
+def present(item, notes=None, file_spans=None, question_replies=None, *, visualizations=None):
     """Return display text and attachment descriptors, without opening any file."""
     role = item.get('type', '')
     refs = []
@@ -167,9 +190,16 @@ def present(item, notes=None, file_spans=None, question_replies=None):
         offset = 0
         def link(m):
             nonlocal offset
-            if m[1] is None:  # Inline code is literal, including Markdown examples.
+            if m.lastgroup == 'visual':
+                # A streamed partial marker must not expose even part of the path.
+                ref = visualization_ref(m['visual']) if m[0].endswith('\ue201') else None
+                label, target = ref or ('〔交互图暂不可用〕', None)
+                if target and visualizations is not None:
+                    visualizations.add(len(refs))
+            elif m[1] is None:  # Inline code is literal, including Markdown examples.
                 return m[0]
-            label, target = m[1] or '附件', (m[2] or m[3]).strip()
+            else:
+                label, target = m[1] or '附件', (m[2] or m[3]).strip()
             if target:
                 start = offset + m.start()
                 spans.append([start,start+len(label),len(refs)])
@@ -181,7 +211,9 @@ def present(item, notes=None, file_spans=None, question_replies=None):
             add('内嵌附件', m[0])
             return '〔附件〕'
 
-        if '](' in raw or (role == 'agentMessage' and (':codex-annotation' in raw or '::' in raw)):
+        visuals = role == 'agentMessage' and VISUALIZE in raw
+        if visuals or '](' in raw or (role == 'agentMessage' and (':codex-annotation' in raw or '::' in raw)):
+            tokens = AGENT_INLINE if visuals else INLINE
             lines = raw.splitlines(keepends=True)
             fence = None
             for index, line in enumerate(lines):
@@ -199,7 +231,7 @@ def present(item, notes=None, file_spans=None, question_replies=None):
                         if line.lstrip().startswith(('::inbox-item{','::archive-thread{','::browser-complete{')):
                             fields = dict(re.findall(r'(title|summary)="([^"\n]*)"',line))
                             line = (fields.get('summary') or fields.get('title') or '') + '\n' if line.rstrip().endswith('}') else ''
-                    lines[index] = INLINE.sub(link, line)
+                    lines[index] = tokens.sub(link, line)
                 offset += len(line)
             raw = ''.join(lines)
         result = DATA.sub(inline, raw)
@@ -460,8 +492,8 @@ def page_view(source, *, read_only=False, cwd=None, media_copy=None):
             if item['type'] == 'plan' and not read_only and item.get('text'):
                 rows.append({'id':item['id'], 'role':'plan', 'text':DATA.sub('〔附件〕',item['text']), 'files':[]})
                 continue
-            notes, spans, replies = [], [], []
-            text, refs = present(item, notes, spans, replies)
+            notes, spans, replies, visualizations = [], [], [], set()
+            text, refs = present(item, notes, spans, replies, visualizations=visualizations)
             if text or refs or notes:
                 rows.append({'id': item['id'], 'role': 'user' if item['type'] == 'userMessage' else 'codex',
                              'text': text, 'files': [name for name, _ in refs]})
@@ -474,6 +506,8 @@ def page_view(source, *, read_only=False, cwd=None, media_copy=None):
                     rows[-1]['questionReplies'] = replies
                 if refs and not read_only:
                     rows[-1]['fileHints'] = file_hints(refs)
+                    for index in visualizations:
+                        rows[-1]['fileHints'][index]['visualization'] = True
                     if media_copy and item.get('type')=='agentMessage':
                         for hint,(_,raw) in zip(rows[-1]['fileHints'],refs):
                             if hint['kind'] not in ('image','audio','video') or raw.startswith('data:'):
