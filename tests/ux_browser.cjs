@@ -1612,7 +1612,37 @@ test("phase 1 drawer keeps 500 cached rows off the first move, reuses nodes and 
   } finally {await client.detach();}
 });
 
-test("phase 1 drawer exposes rail overflow, hidden row actions, sync details and local folder inheritance",async t=>{
+for (const [width,id] of [[320,one],[390,two],[1024,two]]) test("first touch on an unfocused ellipsis opens only its row menu at "+width+"px",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width,height:780});
+  await page.locator(".codex .message").waitFor();
+  if (width<960) await showSidebar(page);
+  const row=page.locator("#drawer .thread-row").filter({has:page.locator('[data-thread="'+id+'"]')});
+  const more=row.locator(".thread-menu"), menu=page.locator("#threadMenu");
+  await row.waitFor();
+  const b=await more.boundingBox(),before=page.url();
+  const title=await row.locator(".thread-name").innerText();
+  const icon=await more.locator("svg").boundingBox();
+  const name=await row.locator(".thread-name").boundingBox();
+  assert.ok(name.x+name.width<=b.x);
+  assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"1");
+  await page.touchscreen.tap(b.x+b.width/2,b.y+b.height/2);
+  assert.ok(await menu.isVisible(),"first tap missed the ellipsis");
+  assert.equal(await page.locator("#menuTitle").textContent(),title);
+  assert.equal(page.url(),before);
+  assert.deepEqual(await more.locator("svg").boundingBox(),icon);
+  assert.deepEqual(await row.locator(".thread-name").boundingBox(),name);
+  await checkTouchTargets(more);
+  if (width===390) await shot(page,"first-tap");
+  await more.tap();
+  await menu.waitFor({state:"hidden"});
+  await row.locator(".thread-name").tap();
+  if (id!==one) await page.waitForFunction(id=>location.hash==="#"+id,id);
+  else await page.locator("#drawer").waitFor({state:"hidden"});
+  assert.ok(await menu.isHidden());
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("drawer exposes rail overflow, touch and keyboard row actions, sync details and local folder inheritance",async t=>{
   const folder="00000000-0000-4000-8000-000000000905", posts=[];
   const {page}=await mobile(t,{thread:one,width:320,height:640,init:()=>{
     localStorage.setItem("roamdeck.drawer",JSON.stringify({pins:{},filed:{},folders:[
@@ -1633,7 +1663,7 @@ test("phase 1 drawer exposes rail overflow, hidden row actions, sync details and
   await checkTouchTargets(rail.locator("button:visible"));
   assert.equal(await page.locator("#drawer #syncTime").count(),0);
   assert.match(await page.locator("#watchDialog #syncTime").textContent(),/同步/);
-  assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"0");
+  assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"1");
   await more.focus();
   assert.equal(await more.evaluate(e=>getComputedStyle(e).opacity),"1");
   await page.keyboard.press("Enter");

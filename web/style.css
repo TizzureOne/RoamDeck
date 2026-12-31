@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui49") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui50") format("woff");
   font-display: swap;
 }
 :root {
@@ -647,6 +647,11 @@ main .folder:has(.folder-head[aria-expanded=true]) { background: var(--surface) 
   #drawer .thread-row:not(:has([aria-current])):hover { background: color-mix(in srgb,var(--soft) 72%,transparent) }
   #drawer .thread-row:hover .thread-menu { opacity: 1; pointer-events: auto }
   #drawer .thread-row:hover .thread-name { margin-right: 33px }
+}
+/* Touch must hit the same button before and after focus, including on hybrid devices. */
+@media (hover:none),(any-pointer:coarse) {
+  #drawer .thread-menu { opacity: 1; pointer-events: auto; transform: none }
+  #drawer .thread-name { margin-right: 33px }
 }
 #drawer .folder-head { padding: 0 12px; min-height: 48px }
 #drawer .folder-head::before { width: 17px; height: 15px; background: var(--muted) }
