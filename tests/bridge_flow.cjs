@@ -11,7 +11,8 @@ const origin = "http://"+test.host+":" + test.port;
 
 async function run() {
   const browser = await chromium.launch({channel:"msedge",headless:true,chromiumSandbox:true,
-    args:["--disable-background-networking","--disable-sync","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE "+test.host]});
+    args:["--disable-background-networking","--disable-sync","--no-proxy-server",
+      "--host-resolver-rules="+(test.host==="phone.test"?"MAP phone.test 127.0.0.1, MAP * ~NOTFOUND":"MAP * ~NOTFOUND, EXCLUDE "+test.host)]});
   const context = await browser.newContext({viewport:{width:390,height:844},locale:"zh-CN",
     isMobile:true,hasTouch:true,permissions:[],colorScheme:"dark"});
   try {
@@ -32,7 +33,12 @@ async function run() {
     await page.goto(origin+"/");
     if (test.host==="127.0.0.1") await page.locator("#username").fill("demo");
     else {
-      await page.getByText("局域网配对",{exact:true}).waitFor();
+      await page.getByText(test.tailscale?"Tailscale 配对":"局域网配对",{exact:true}).waitFor();
+      if (test.tailscale) {
+        assert.match(await page.locator(".welcome p").innerText(),/IPv4/);
+        assert.doesNotMatch(await page.locator("#login").innerText(),/局域网|同一 Wi-Fi|IPv6/);
+        assert.ok(await page.locator("#trustOption").isHidden());
+      }
       assert.equal(await page.evaluate(()=>isSecureContext),false);
       assert.ok(await page.locator("#username").isHidden());
       assert.equal(await page.locator("#password").getAttribute("inputmode"),"numeric");

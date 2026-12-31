@@ -1,4 +1,5 @@
 """Desktop state and pairing-only bootstrap. No real public listener, DNS or firewall."""
+import http.client
 import ipaddress
 import json
 import secrets
@@ -15,6 +16,7 @@ from desktop_smoke import Phone
 from direct import Devices, PairingError
 from direct_cert import cert_path
 from direct_settings import TERMS, write_private
+from lan import TailscaleError
 from mobile import Gateway
 from native import NativeReader
 from test_direct import DOMAIN, fixture_certificate
@@ -47,6 +49,93 @@ class DesktopContract(unittest.TestCase):
         with patch('desktop_host.private_networks', return_value=[address]), \
                 patch('lan.candidate', return_value=ipaddress.IPv4Interface('127.0.0.1/24')):
             return self.act('lan_start', address=address)
+
+    def test_tailscale_is_opt_in_and_does_not_replace_direct_lan_or_local_auth(self):
+        self.assertIsNone(self.act().get('tailscale'))
+        with self.assertRaises(ActionError):
+            self.act('tailscale_start', address='192.168.1.8')
+        self.start_lan()
+        self.start_direct()
+        with patch('desktop_host.tailscale_network', return_value=('127.0.0.1', {'127.0.0.1':'pc'})):
+            active = self.act('tailscale_start')
+            self.assertCountEqual(active['activeEntries'], ['direct', 'lan', 'tailscale'])
+            ts = active['tailscale']
+            self.assertEqual(ts['url'], f"http://127.0.0.1:{ts['port']}")
+            self.assertEqual(ts['qr'], 'test QR')
+            self.assertFalse(active['hasPassword'])
+            conn = http.client.HTTPConnection('127.0.0.1', ts['port'], timeout=5)
+            self.addCleanup(conn.close)
+            conn.request('GET','/')
+            html = conn.getresponse().read()
+            self.assertIn(b'data-tailscale="true"', html)
+            self.assertNotIn(b'data-direct=', html)
+            phone = Phone(ts['port'])
+            self.assertEqual(phone.request('/api/threads')[0], 401)
+            self.assertEqual(phone.request('/api/auth', extra={'Host':'127.0.0.1:1'})[0], 403)
+            login = {'username':'lan', 'password':ts['code']}
+            self.assertEqual(phone.request('/api/login', login, extra={'Origin':'https://other.invalid'})[0], 403)
+            result, body, headers = phone.request('/api/login', login)
+            self.assertEqual(result, 200)
+            self.assertIn('pairedUntil', body)
+            cookie = {'Cookie':headers['Set-Cookie'].split(';')[0]}
+            self.assertTrue(cookie['Cookie'].startswith('roamdeck_tailscale_session='))
+            self.assertEqual(phone.request('/api/auth', extra=cookie)[0], 200)
+            self.assertEqual(phone.request('/api/logout', {}, extra=cookie)[0], 403)
+            self.assertEqual(Phone(active['lan']['port']).request('/api/auth', extra=cookie)[0], 401)
+            self.assertEqual(Phone(active['localPort']).request('/api/auth', extra=cookie)[0], 401)
+            self.assertTrue(self.act('tailscale_start')['tailscale']['paired'])
+            stopped = self.act('tailscale_stop')
+            self.assertEqual(stopped['activeEntries'], ['direct','lan'])
+            self.assertIsNone(stopped['tailscale'])
+            reopened = self.act('tailscale_start')['tailscale']
+            self.assertEqual(Phone(reopened['port']).request('/api/auth', extra=cookie)[0], 401)
+            self.assertEqual(self.act('stop')['activeEntries'], [])
+
+    def test_tailscale_failure_never_opens_a_fallback_interface(self):
+        with patch('desktop_host.tailscale_network', side_effect=TailscaleError('请先连接 Tailscale')):
+            with self.assertRaisesRegex(ActionError, 'Tailscale'):
+                self.act('tailscale_start')
+        self.assertEqual(self.act()['bridge'], 'off')
+        with patch('desktop_host.tailscale_network', return_value=('127.0.0.1', {'127.0.0.1':'pc'})), \
+                patch('desktop_host.TailscaleGateway', side_effect=OSError('bind')):
+            with self.assertRaisesRegex(ActionError, '8791'):
+                self.act('tailscale_start')
+        self.assertEqual(self.act()['bridge'], 'off')
+        self.assertEqual(self.act()['activeEntries'], [])
+
+    def test_tailscale_https_reuses_live_grant_while_either_listener_is_open(self):
+        self.start_direct()
+        write_private(cert_path(self.state,DOMAIN),fixture_certificate(days=40))
+        original=self.host.direct.auth
+        original.pair(False)
+        token,device=original.login('direct',original.code,'::1',remember=True)
+        entry={'id':45, 'zone':'5', 'node':'pc', 'address':'127.0.0.1'}
+        provider=self.host.direct.provider
+        with patch('desktop_host.tailscale_network',return_value=('127.0.0.1',{'127.0.0.1':'pc'})), \
+             patch('direct.Provider.link_tailscale', side_effect=lambda *args:write_private(provider.tail_path,entry)), \
+             patch('direct.Provider.unlink_tailscale', side_effect=lambda:provider.tail_path.unlink()):
+            with self.assertRaises(ActionError):
+                self.act('tailscale_https')
+            self.assertFalse(self.host.tailscale)
+            snap=self.act('tailscale_https',publish=True)
+            self.assertTrue(snap['tailscale']['shared'])
+            self.assertEqual(snap['tailscale']['url'],f'https://{DOMAIN}:48673/')
+            self.assertNotIn('code',snap['tailscale'])
+            self.assertTrue(snap['direct']['tailscaleLinked'])
+            self.assertEqual(len(snap['direct']['devices']),1)
+            self.assertIs(self.host.tailscale.auth.get(token),device)
+            self.assertEqual(self.act('direct_stop')['activeEntries'],['tailscale'])
+            self.assertIs(self.host.tailscale.auth.get(token),device)
+            self.act('direct_start')
+            self.assertIs(self.host.direct.auth.get(token),device)
+            self.act('direct_revoke',id=device['id'])
+            self.assertIsNone(self.host.tailscale.auth.get(token))
+            self.act('stop')
+            self.assertTrue(provider.tail_path.is_file())
+            self.assertEqual(self.act('direct_start')['activeEntries'],['direct','tailscale'])
+            self.assertEqual(self.act('tailscale_stop')['activeEntries'],['direct'])
+            self.assertFalse(provider.tail_path.exists())
+            self.assertFalse(self.host.direct.auth.closed)
 
     def test_onboarding_without_credentials_and_explicit_password_only(self):
         self.assertFalse(self.act()['setup'])

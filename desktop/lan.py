@@ -1,11 +1,13 @@
 """Opt-in, private IPv4 listener sharing the running bridge's native client and receipts."""
 import hashlib
 import ipaddress
+import json
 import os
 import secrets
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +18,8 @@ from vendor.bridge_auth import Auth, password_record
 
 
 PRIVATE = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
+TAILNET = ipaddress.IPv4Network('100.64.0.0/10')
+TAILSCALE = Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Tailscale/tailscale.exe'
 POWERSHELL = Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 DISCOVER = """
 $ErrorActionPreference = "Stop"
@@ -28,6 +32,49 @@ foreach ($connection in (Get-NetConnectionProfile)) {
   }
 }
 """
+
+
+class TailscaleError(ValueError):
+    pass
+
+
+def tailscale_network():
+    """Read the local daemon's node addresses. Never infer membership from a subnet route."""
+    try:
+        result = subprocess.run([str(TAILSCALE), 'status', '--json'], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5, check=True,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        data = json.loads(result.stdout)
+    except FileNotFoundError:
+        raise TailscaleError('未找到 Tailscale，请先在电脑安装 Windows 版并登录。') from None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise TailscaleError('无法读取 Tailscale 状态，请确认电脑上的 Tailscale 服务正在运行。') from None
+
+    def node_ip(node):
+        if isinstance(node, dict) and isinstance(node.get('ID'), str) and node['ID']:
+            addresses = node.get('TailscaleIPs')
+            for address in addresses if isinstance(addresses, list) else ():
+                try:
+                    if isinstance(address, str) and ipaddress.IPv4Address(address) in TAILNET:
+                        return address
+                except ValueError:
+                    continue
+
+    state = data.get('BackendState') if isinstance(data, dict) else None
+    if state in ('NeedsLogin', 'NeedsMachineAuth'):
+        raise TailscaleError('请先在电脑登录 Tailscale，并确认设备已获准加入网络。')
+    if state != 'Running' or not isinstance(data.get('Self'), dict) or data['Self'].get('Online') is not True:
+        raise TailscaleError('电脑上的 Tailscale 未连接，请先连接后再试。')
+    address = node_ip(data['Self'])
+    if not address:
+        raise TailscaleError('Tailscale 没有可用的 100.64.0.0/10 IPv4 地址。')
+    peers = {address:data['Self']['ID']}
+    nodes = data.get('Peer')
+    for node in nodes.values() if isinstance(nodes, dict) else ():
+        ip = node_ip(node)
+        if ip and ip != address:
+            peers[ip] = node['ID']
+    return address, peers
 
 
 def candidate(value):
@@ -122,19 +169,88 @@ class Pairing(Auth):
             return {'code':self.code, 'device':self.device or '', 'paired':paired}
 
 
+class TailscalePeers:
+    """Gate both private listeners on the current node and the daemon's peer list."""
+    def __init__(self, network):
+        self.address, self.peers = network
+        self.local_node = self.peers[self.address]
+        self.lock = threading.RLock()
+        self.error = ''
+        self.checked = time.monotonic()
+
+    def poll(self):
+        if time.monotonic() - self.checked >= 15:
+            self.refresh()
+
+    def refresh(self):
+        try:
+            address, peers = tailscale_network()
+        except TailscaleError as exc:
+            with self.lock:
+                self.error = str(exc)
+                self.checked = time.monotonic()
+            return
+        with self.lock:
+            self.checked = time.monotonic()
+            if address != self.address or peers.get(address) != self.local_node:
+                self.error = '电脑的 Tailscale 设备或地址已变化，请关闭后重新开启入口。'
+            else:
+                self.peers = peers
+                self.error = ''
+
+    def unavailable(self):
+        with self.lock:
+            return self.error or ('正在重新确认 Tailscale 连接。' if time.monotonic() - self.checked > 35 else '')
+
+    def node(self, address):
+        with self.lock:
+            return None if self.unavailable() else self.peers.get(address)
+
+
+class TailscalePairing(Pairing):
+    """A Tailscale IP alone is not a device identity or a login."""
+    def __init__(self, parent, network):
+        super().__init__(parent)
+        self.network = TailscalePeers(network)
+        self.phone_node = None
+
+    def unavailable(self):
+        error = self.network.unavailable()
+        if not error and self.device and self.network.node(self.device) != self.phone_node:
+            return '找不到原手机，请检查它的 Tailscale 连接。更换设备需关闭后重新开启入口。'
+        return error
+
+    def permitted(self, address):
+        with self.lock:
+            return bool(self.network.node(address)) and not self.unavailable() and super().permitted(address)
+
+    def login(self, username, password, address, user_agent='', client=None, remember=None):
+        with self.lock, self.network.lock:
+            result = super().login(username, password, address, user_agent, client)
+            self.phone_node = self.network.node(address)
+            return result
+
+    def view(self):
+        with self.lock:
+            error = self.unavailable()
+            return {**super().view(), 'error':error, 'code':'' if error else self.code}
+
+
 class LanGateway(Gateway):
     """A second, exact-address socket. Never extend the loopback/tunnel origin map."""
 
     lan = True
+    cookie_name = 'roamdeck_lan_session'
+
+    def pairing(self, parent, address):
+        return candidate(address), Pairing(parent)
 
     def __init__(self, bridge, address, port):
         if bridge.read_only or bridge.approval:
-            raise ValueError('局域网只支持桌面收发桥')
-        self.interface = candidate(address)
+            raise ValueError('手机配对只支持桌面收发桥')
+        self.interface, self.auth = self.pairing(bridge.auth, address)
         self.scope = uuid.uuid4().hex
         self.updates = Updates()
-        self.auth = Pairing(bridge.auth)
-        self.cookie_name = 'roamdeck_lan_session'
         self.read_only, self.approval, self.approval_sessions = False, None, {}
         self.receipts, self.native, self.codex_home = bridge.receipts, bridge.native, bridge.codex_home
         self.stopping = threading.Event()
@@ -148,3 +264,18 @@ class LanGateway(Gateway):
         net = self.interface.network
         return (not self.stopping.is_set() and ip in net and ip not in (net.network_address, net.broadcast_address)
                 and self.auth.parent.permitted(str(ip)))
+
+class TailscaleGateway(LanGateway):
+    tailscale = True
+    cookie_name = 'roamdeck_tailscale_session'
+
+    def pairing(self, parent, network):
+        return ipaddress.IPv4Interface(network[0]), TailscalePairing(parent, network)
+
+    def verify_request(self, request, client_address):
+        return not self.stopping.is_set() and self.auth.permitted(client_address[0])
+
+    def service_actions(self):
+        # This runs on the listener, even while the desktop window is in the tray.
+        if not self.stopping.is_set():
+            self.auth.network.poll()

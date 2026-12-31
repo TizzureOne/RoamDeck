@@ -512,7 +512,7 @@ button svg, .glyph svg, .chev, .ver svg {
 .password-wrap { position: relative; display: flex; align-items: center }
 .password-wrap input { padding-right: 64px }
 .password-wrap button { position: absolute; right: 4px }
-.check-line {
+.check-line:not([hidden]) {
   display: flex !important;
   align-items: center;
   gap: 8px;
@@ -630,7 +630,12 @@ button svg, .glyph svg, .chev, .ver svg {
   align-items: center;
   gap: 16px;
 }
-#lanQr { width: 118px; height: 118px; border-radius: 8px; background: #fff; image-rendering: pixelated; flex: none }
+#lanQr, #tailscaleQr { width: 118px; height: 118px; border-radius: 8px; background: #fff; image-rendering: pixelated; flex: none }
+#cardTailscale .sub-head > div { flex: 1 1 235px }
+#cardTailscale .pair-panel { flex-flow: row wrap; align-items: center }
+#cardTailscale .pair-info { flex: 1 1 185px }
+#tailscaleCopy { margin-left: auto }
+#cardTailscale { scroll-margin-block: 68px 16px }
 .pair-info { min-width: 0; display: grid; gap: 3px }
 .mono-url {
   font-family: "Cascadia Mono",Consolas,monospace;

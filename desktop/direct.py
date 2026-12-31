@@ -1,4 +1,4 @@
-"""One optional, exact-address TLS listener. Never proxy the private HTTP gateway."""
+"""Exact-address TLS listeners sharing one origin and browser authorization store."""
 import hashlib
 import hmac
 from http.server import ThreadingHTTPServer
@@ -12,6 +12,7 @@ import uuid
 from direct_cert import Provider, RENEW_BEFORE, cert_path, context_for, issue
 from direct_settings import DirectError, PORT, read_config, read_private, write_private
 from direct_network import discover
+from lan import TailscalePeers
 from mobile import Gateway, Handler
 from phone_question import PhoneQuestions
 from sync_view import Updates
@@ -33,6 +34,8 @@ class Devices:
         self.inspect_only=inspect_only
         self.parent=parent
         self.lock=threading.RLock()
+        self.scope=uuid.uuid4().hex
+        self.updates=Updates()
         self.sessions=read_private(self.path,{})
         if any(not isinstance(s,dict) or not all(type(s.get(k)) is int for k in ('created','last','expires'))
                or not all(isinstance(s.get(k),str) for k in ('id','csrf','name'))
@@ -261,8 +264,11 @@ class TLSHandler(Handler):
     def end_headers(self):
         self.send_header('Strict-Transport-Security','max-age=2592000')
         self.send_header('Cross-Origin-Resource-Policy','same-origin')
+        self.send_header('X-RoamDeck-Network','tailscale' if getattr(self.server,'tailscale',False) else 'ipv6')
         if hasattr(self,'device_until'):
             self.send_header('X-RoamDeck-Until',str(self.device_until))
+            if getattr(self.server,'tailscale',False):
+                self.server.last_seen=int(time.time())
         super().end_headers()
 
 
@@ -275,8 +281,7 @@ class DirectGateway(Gateway):
         if bridge.read_only or bridge.approval:
             raise DirectError('请先停止只读桥并使用收发模式。')
         self.native,self.receipts,self.codex_home=bridge.native,bridge.receipts,bridge.codex_home
-        self.scope=uuid.uuid4().hex
-        self.updates=Updates()
+        self.scope,self.updates=auth.scope,auth.updates
         self.auth=auth
         self.phone_questions=PhoneQuestions(auth.path.parent)
         self.read_only=False
@@ -291,7 +296,8 @@ class DirectGateway(Gateway):
         self.origins={host:self.url}
 
     def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+        if self.address_family==socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
         # Do not wait for a reverse DNS lookup on the selected address.
         if hasattr(socket,'SO_EXCLUSIVEADDRUSE'):
             self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
@@ -315,11 +321,36 @@ class DirectGateway(Gateway):
             self.capacity.release()
 
 
+class TailscaleHTTPS(DirectGateway):
+    """Same TLS host and port over the tailnet. Never copy or translate a cookie."""
+    address_family=socket.AF_INET
+    tailscale=True
+
+    def __init__(self,bridge,auth,network,domain,context,expires,port=PORT):
+        self.network=TailscalePeers(network)
+        self.expires=expires
+        self.domain=domain
+        self.last_seen=0
+        super().__init__(bridge,auth,self.network.address,domain,context,port)
+
+    def problem(self):
+        if time.time()>=self.expires:
+            return '原网址的 HTTPS 证书已到期，请开启直连更新证书。'
+        return self.network.unavailable()
+
+    def verify_request(self,request,peer):
+        return time.time()<self.expires and bool(self.network.node(peer[0])) and super().verify_request(request,peer)
+
+    def service_actions(self):
+        if not self.stopping.is_set():
+            self.network.poll()
+
+
 class Direct:
     """Life cycle owned exclusively by the Tauri host."""
     provider_lock=threading.Lock()
 
-    def __init__(self,state,bridge,qr,*,on_listening=None):
+    def __init__(self,state,bridge,qr,*,on_listening=None,companion=None):
         self.state=state
         self.bridge=bridge
         self.on_listening=on_listening
@@ -328,7 +359,10 @@ class Direct:
             raise DirectError('请先设置专用域名和令牌。')
         self.provider=Provider(self.config,state)
         self.domain=self.provider.domain
-        self.auth=Devices(state,self.domain,bridge.auth)
+        if companion and companion.domain!=self.domain:
+            raise DirectError('原网址与 Tailscale 入口不一致，请检查直连设置。')
+        self.companion=companion
+        self.auth=companion.auth if companion else Devices(state,self.domain,bridge.auth)
         self.qr=qr(f'https://{self.domain}:{PORT}/')
         self.stop=threading.Event()
         self.retry=threading.Event()
@@ -371,7 +405,8 @@ class Direct:
     def close(self):
         self.stop.set()
         self.retry.set()
-        self.auth.close()
+        if not self.companion:
+            self.auth.close()
         self.detach()
 
     def open(self,address,context):
@@ -431,6 +466,9 @@ class Direct:
                             self.next_renew=time.time()+3600
                             if self.server:
                                 self.server.context=context
+                            if self.companion:
+                                self.companion.context=context
+                                self.companion.expires=expires
         finally:
             with self.lock:
                 self.maintaining=False

@@ -2844,6 +2844,24 @@ async function desktop(t,overrides={},width=740,height=680) {
           qr:"/icon.png",code:"01234567",device:"",paired:false};
       }
       if (action==="lan_stop" || action==="stop") state.lan=null;
+      if (action==="tailscale_start") {
+        if (state.tailscaleFailure) throw Error(state.tailscaleFailure);
+        if (Object.keys(fields).length) throw Error("不能手工指定网卡");
+        state.bridge="write";
+        state.tailscale={url:"http://100.99.1.7:8792",port:8792,qr:"/icon.png",code:"00428163",paired:false,error:""};
+        state.activeEntries.push("tailscale");
+      }
+      if (action==="tailscale_https") {
+        if (!state.direct.tailscaleLinked && fields.publish!==true) throw Error("未确认给原网址添加备用地址");
+        state.direct.tailscaleLinked=true;
+        state.tailscale={shared:true,url:state.direct.url,port:48673,qr:"/icon.png",error:""};
+        state.activeEntries.push("tailscale");
+      }
+      if (action==="tailscale_stop" && state.tailscale?.shared || action==="tailscale_remove") state.direct.tailscaleLinked=false;
+      if (action==="tailscale_stop" || action==="stop") {
+        state.tailscale=null;
+        state.activeEntries=state.activeEntries.filter(e=>e!=="tailscale");
+      }
       if (action==="direct_approval") state.direct.devices.find(d=>d.id===fields.id).commandApproval=fields.enabled;
       if (action==="direct_renew") {
         const d=state.direct.devices.find(d=>d.id===fields.id);
@@ -3230,6 +3248,69 @@ test("desktop browser renewal targets one device, preserves access and shows pen
   await first.getByRole("button",{name:"确认续期"}).click();
   await page.locator("#feedback.warn").filter({hasText:"请重新配对"}).waitFor();
   assert.doesNotMatch(await first.innerText(),/待同步/);
+});
+
+test("desktop Tailscale IPv4 is independent, clears hidden codes and pauses on identity changes",async t=>{
+  const page=await desktop(t,{setup:false,hasLogin:false,hasPassword:false},540,640);
+  await page.locator("#welcomeTailscale").waitFor();
+  await shot(page,"tailscale-welcome");
+  await page.locator("#welcomeTailscale").click();
+  const card=page.locator("#cardTailscale"), toggle=card.locator("#tailscaleToggle");
+  await toggle.waitFor();
+  assert.deepEqual(await actions(page),["setup"]);
+  await toggle.click();
+  await card.getByText("00428163",{exact:true}).waitFor();
+  assert.ok(await page.locator("#tailscaleConsent").isHidden());
+  assert.equal(await page.locator("#tailscaleUrl").innerText(),"http://100.99.1.7:8792");
+  assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await shot(page,"tailscale-on");
+  await page.locator("#backBtn").click();
+  assert.equal(await page.locator("#tailscalePin").textContent(),"");
+  assert.equal(await page.locator("#tailscaleQr").getAttribute("src"),null);
+  assert.match(await page.locator("#extraEntriesBadge").innerText(),/Tailscale/);
+  await page.locator("#extraEntriesBadge").click();
+  await page.evaluate(()=>{Object.assign(fixture.tailscale,{paired:true,device:"100.70.2.10",code:"31234567"});return poll();});
+  await card.getByText(/已配对.+100.70.2.10/).waitFor();
+  await page.evaluate(()=>{fixture.tailscale.error="电脑的 Tailscale 设备已变化";return poll();});
+  await card.getByText(/设备已变化/).waitFor();
+  assert.ok(await page.locator("#tailscaleQr").isHidden());
+  assert.equal(await page.locator("#tailscalePin").textContent(),"");
+  await toggle.click();
+  assert.ok(await page.locator("#tailscaleActiveBox").isHidden());
+  await changeDesktop(page,{tailscaleFailure:"未找到 Tailscale，请安装 Windows 版。"});
+  await toggle.click();
+  await card.getByText(/未找到 Tailscale/).waitFor();
+  assert.ok(await toggle.isEnabled());
+  assert.deepEqual(await actions(page),["setup","tailscale_start","tailscale_stop","tailscale_start"]);
+});
+
+test("desktop Tailscale keeps the authorized HTTPS bookmark without requesting a new code",async t=>{
+  const page=await desktop(t,{direct:activeDirect,bridge:"write",activeEntries:["direct"]},560,620);
+  await page.locator("#openChannels").click();
+  const card=page.locator("#cardTailscale"), toggle=card.locator("#tailscaleToggle");
+  await page.locator("#tailscaleConsent").waitFor();
+  assert.ok(await toggle.isDisabled());
+  await page.locator("#tailscaleConsent").check();
+  await toggle.click();
+  await card.getByText(activeDirect.url,{exact:true}).waitFor();
+  assert.ok(await page.locator("#tailscaleConsent").isHidden());
+  assert.match(await card.innerText(),/原来的收藏/);
+  assert.ok(await page.locator("#tailscaleQr").isHidden());
+  assert.doesNotMatch(await card.innerText(),/临时配对码|6 小时/);
+  await shot(page,"tailscale-https");
+  await changeDesktop(page,{direct:{...activeDirect,active:false,online:false,tailscaleLinked:true,qr:"",url:""}});
+  await page.locator("#backBtn").click();
+  await page.locator("#rowDevices").click();
+  await page.locator("#btnAuthorizeNew").click();
+  assert.equal(await page.locator("#pairUrl").textContent(),activeDirect.url);
+  await page.keyboard.press("Escape");
+  await page.locator("#backBtn").click();
+  await page.locator("#extraEntriesBadge").click();
+  await toggle.click();
+  assert.ok(await page.locator("#tailscaleActiveBox").isHidden());
+  assert.ok(await toggle.isDisabled());
+  assert.deepEqual((await actions(page)).filter(action=>action.startsWith("tailscale") || action==="direct_pair"),
+    ["tailscale_https","tailscale_stop"]);
 });
 
 test("desktop LAN is opt-in, uses the actual fallback port and keeps pairing out of the QR URL",async t=>{

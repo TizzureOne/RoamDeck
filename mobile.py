@@ -573,9 +573,11 @@ class Handler(BaseHTTPRequestHandler):
             cache = 'no-cache' if path == '/' else 'private, max-age=604800' if url.query else 'private, max-age=3600'
             content = (ROOT / 'web' / name).read_bytes()
             if path == '/' and getattr(app, 'lan', False):
-                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-lan="true">', 1)
+                marker = b'data-tailscale' if getattr(app, 'tailscale', False) else b'data-lan'
+                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" '+marker+b'="true">', 1)
             if path == '/' and getattr(app, 'direct', False):
-                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-direct="true">', 1)
+                marker = b' data-tailscale="true"' if getattr(app, 'tailscale', False) else b''
+                content = content.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-direct="true"'+marker+b'>', 1)
             return self.reply(200, content, kind, etag=True, cache=cache, report_frame=path=='/report-frame.html',
                               frame_origin=origin if path=='/' else None)
         jar = SimpleCookie()
@@ -1297,7 +1299,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.auth.config.get('mode') == 'disabled':
                 return self.reply(403, {'error': '本机密码登录未开启，请在漫游终端设置本机访问密码。'})
             if getattr(self.server, 'lan', False):
-                hint = ('该设备暂时无法配对。请在电脑上关闭局域网，再重新开启。' if exc.status['blocked'] else
+                entry = 'Tailscale 入口' if getattr(self.server, 'tailscale', False) else '局域网'
+                hint = (f'该设备暂时无法配对。请在电脑上关闭{entry}，再重新开启。' if exc.status['blocked'] else
                         f"配对码不正确，请查看电脑上的最新号码。还可尝试 {exc.status['attemptsRemaining']} 次。")
                 return self.reply(403, {'error': hint})
             hint = ('登录已锁定，请在电脑端检查连接设置。' if exc.status['blocked'] else

@@ -19,6 +19,7 @@ let unavailable = false;
 let feedbackTimer = null;
 let editDirectOpen = false;
 let editNgrokOpen = false;
+let tailscaleIssue = "";
 let devicesKey = "";
 let lockKey = "";
 let welcomeDismissed = false;
@@ -103,6 +104,9 @@ function showView(view) {
     el("directConsent").checked = false;
     el("lanQr").removeAttribute("src");
     write("lanPin", "");
+    clearTailscalePair();
+    el("tailscaleConsent").checked = false;
+    tailscaleIssue = "";
   }
   if (view !== "settings") {
     el("pwdInput").value = "";
@@ -209,10 +213,13 @@ function renderHero(s) {
 
   // 额外入口共存提醒
   const extras = (s.activeEntries || []).filter(e => e !== "direct");
-  const extraNames = extras.map(e => (e === "lan" ? "局域网" : e === "ngrok" ? "ngrok" : e));
   el("extraEntriesBadge").hidden = !extras.length;
   if (extras.length) {
-    write("extraEntriesBadge", extraNames.map(name => name + (name === "ngrok" && s.edge !== "online" ? " 连接中" : " 已开启")).join(" · "));
+    write("extraEntriesBadge", extras.map(entry => {
+      if (entry === "tailscale") return s.tailscale?.error ? "Tailscale 已暂停" : "Tailscale IPv4 已开启";
+      if (entry === "ngrok") return s.edge === "online" ? "ngrok 已开启" : "ngrok 连接中";
+      return "局域网已开启";
+    }).join(" · "));
   }
 
   // 严格按共识 7 态顺序判断
@@ -504,20 +511,26 @@ function renderHomeRows(s) {
   el("openSettings").disabled = locked;
 }
 
+function httpsEntry(s) {
+  if (s?.direct?.online) return s.direct;
+  return s?.tailscale?.shared && !s.tailscale.error ? s.tailscale : null;
+}
+
 function renderDevicesView(s) {
   const d = s.direct || {};
   const locked = !!busy || unavailable || !!d.unreadable || !!d.devicesError;
   const rows = d.devices || [];
 
-  el("btnAuthorizeNew").disabled = locked || !d.online;
-  el("btnAuthorizeNew").title = d.online ? "扫码授权新手机浏览器" : "请先开启 IPv6 直连后再授权新手机";
+  const online = !!httpsEntry(s);
+  el("btnAuthorizeNew").disabled = locked || !online;
+  el("btnAuthorizeNew").title = online ? "扫码授权新手机浏览器" : "请先开启原网址的 HTTPS 连接";
 
   const issue = d.devicesError || d.configError;
   el("devicesErrorBanner").hidden = !issue;
   write("devicesErrorBanner", issue || "");
   el("devicesEmpty").hidden = !!issue || rows.length > 0;
 
-  const sig = JSON.stringify([d.active, locked, rows]);
+  const sig = JSON.stringify([d.active, online, locked, rows]);
   if (devicesKey === sig) return;
   devicesKey = sig;
 
@@ -618,8 +631,8 @@ function renderDevicesView(s) {
       grant.type = "button";
       grant.className = dev.commandApproval ? "small-btn" : "primary small-btn";
       grant.textContent = dev.commandApproval ? "关闭审批" : "开启审批";
-      grant.disabled = locked || (!d.active && !dev.commandApproval);
-      grant.title = !d.active && !dev.commandApproval ? "请先开启直连后再开启命令审批" : "";
+      grant.disabled = locked || (!d.active && !online && !dev.commandApproval);
+      grant.title = !d.active && !online && !dev.commandApproval ? "请先开启直连后再开启命令审批" : "";
       grant.onclick = async () => {
         if (!dev.commandApproval && grant.textContent === "开启审批") {
           grant.textContent = "确认开启审批";
@@ -645,6 +658,57 @@ function renderDevicesView(s) {
   }
 }
 
+function clearTailscalePair() {
+  el("tailscaleActiveBox").hidden = true;
+  el("tailscaleQr").removeAttribute("src");
+  write("tailscalePin", "");
+  write("tailscaleUrl", "");
+}
+
+function renderTailscale(s, locked) {
+  const ts = s.tailscale, d = s.direct || {};
+  const shared = ts ? ts.shared : d.provider === "dynv6";
+  const confirm = shared && !ts && !d.tailscaleLinked;
+  const consent = el("tailscaleConsent");
+  el("tailscaleConfirm").hidden = !confirm;
+  if (!confirm || consent.dataset.host !== d.host) consent.checked = false;
+  consent.dataset.host = d.host || "";
+  consent.disabled = locked;
+  el("tailscaleRemove").hidden = !!ts || !d.tailscaleLinked;
+  el("tailscaleRemove").disabled = locked;
+  const reason = s.desktop !== "running" ? "请先打开电脑上的 Codex。"
+    : s.bridge === "read" ? "请先停止只读桥，再开启手机入口。"
+    : shared && !["valid","expiring"].includes(d.certStatus) ? "请先开启 IPv6 直连，取得原网址的有效证书。"
+    : shared && (d.configError || d.devicesError) ? d.configError || d.devicesError
+    : s.passwordError || "";
+  const toggle = el("tailscaleToggle");
+  toggle.disabled = locked || (!ts && !!reason) || (confirm && !consent.checked);
+  write("tailscaleToggle", busy === "tailscale_start" ? "正在检测…" : busy === "tailscale_https" ? "正在连接…"
+    : busy === "tailscale_stop" ? "正在关闭…"
+    : ts ? "关闭 IPv4" : "开启 IPv4");
+  write("tailscaleError", ts?.error || tailscaleIssue || s.tailscaleError || (!ts ? reason : ""));
+  write("tailscaleSummary", !ts ? shared ? "沿用原来的收藏和浏览器授权，无需再次配对。"
+    : "手机和电脑连接同一个 Tailscale 网络，无需公网地址或域名。"
+    : ts.error ? "入口已暂停，正在重新检测。"
+    : shared ? "备用路线已开启。手机连上 Tailscale，用原浏览器打开原来的收藏即可。"
+    : ts.paired ? "已配对 · " + ts.device : ts.device ? "等待原设备重新登录" : "入口已开启，等待手机配对。");
+  write("tailscaleHelp", shared ? "原网址继续使用 HTTPS，授权期限和权限保持不变。关闭 IPv4 将移除本程序添加的备用地址，保留 IPv6 和浏览器授权。"
+    : "核对网址为电脑显示的 100 开头地址。网页使用 HTTP，设备之间由 Tailscale 加密。只输入临时配对码，不要输入电脑密码。");
+  if (!ts || ts.error) return clearTailscalePair();
+  el("tailscaleActiveBox").hidden = false;
+  el("tailscaleQr").hidden = el("tailscalePinTitle").hidden = !!shared;
+  if (shared) el("tailscaleQr").removeAttribute("src");
+  else if (el("tailscaleQr").getAttribute("src") !== ts.qr) el("tailscaleQr").src = ts.qr;
+  write("tailscaleUrlTitle", shared ? (ts.lastSeen ? "最近通过 IPv4 访问 · " + formatRelative(ts.lastSeen) : "原网址 · HTTPS")
+    : "手机开启 Tailscale 后扫码");
+  write("tailscaleUrl", ts.url);
+  write("tailscalePinTitle", ts.paired ? "再次登录请用新码" : "8 位临时配对码");
+  write("tailscalePin", shared ? "" : ts.code);
+  write("tailscaleLifetime", shared ? "无需再次配对。关闭 IPv4 会移除备用地址，保留 IPv6 和浏览器授权。"
+    : "一次配对限一台设备，最长 6 小时。关闭入口或重启漫游终端会结束配对。");
+  el("tailscaleCopy").disabled = locked;
+}
+
 function renderChannelsView(s) {
   const locked = !!busy || unavailable;
   const d = s.direct || {};
@@ -663,7 +727,7 @@ function renderChannelsView(s) {
     el("directToken").value = "";
   }
   el("btnEditDirect").hidden = d.active || editDirectOpen || d.unreadable;
-  el("btnEditDirect").disabled = locked;
+  el("btnEditDirect").disabled = locked || !!s.tailscale?.shared;
   el("btnToggleDirectSub").hidden = !d.configured || (!d.active && d.unreadable) || editDirectOpen;
   el("btnToggleDirectSub").disabled = locked || (!d.active && (s.desktop !== "running" ||
     s.bridge === "read" || !!s.sharingStarted || !!d.devicesError || !!s.passwordError));
@@ -683,7 +747,9 @@ function renderChannelsView(s) {
   el("directAllow").disabled = locked;
   el("directRemove").disabled = locked || d.active;
 
-  // 2. 局域网卡片
+  renderTailscale(s, locked);
+
+  // 局域网卡片
   const lan = s.lan;
   write(
     "lanSummary",
@@ -729,7 +795,7 @@ function renderChannelsView(s) {
     el("lanRefresh").disabled = locked;
   }
 
-  // 3. ngrok 备用卡片
+  // ngrok 备用卡片
   el("lanToggle").disabled = locked || (!lan && (!el("lanAddress").value || s.desktop !== "running" ||
     s.bridge === "read" || !!s.passwordError));
   const linking = ["connecting", "reconnecting", "online"].includes(s.edge);
@@ -1017,12 +1083,13 @@ function renderPairDialog(s) {
   if (!el("pairDialog").open) return;
   const d = s.direct || {};
   const locked = !!busy || unavailable;
-  if (!d.online) {
+  const entry = httpsEntry(s);
+  if (!entry) {
     el("pairDialog").close();
     return;
   }
-  if (el("pairQr").getAttribute("src") !== d.qr) el("pairQr").src = d.qr;
-  write("pairUrl", d.url || "");
+  if (el("pairQr").getAttribute("src") !== entry.qr) el("pairQr").src = entry.qr;
+  write("pairUrl", entry.url || "");
   write("pairPin", d.code ? d.code.slice(0, 5) + " " + d.code.slice(5) : "");
   write("pairPinHint", d.code ? "10 位一次性授权码" : "用手机浏览器扫码打开");
   write(
@@ -1104,6 +1171,7 @@ async function act(action, fields = {}) {
   } catch (err) {
     const msg = String(err);
     if (
+      action.startsWith("tailscale_") ||
       ["startup_configure", "start", "stop", "publish", "disconnect", "lan_start", "lan_stop", "direct_start", "direct_stop",
        "direct_revoke", "direct_renew", "direct_pair", "direct_approval", "direct_cancel",
        "update_prepare", "update_install", "update_defer", "update_full"].includes(action)
@@ -1117,6 +1185,7 @@ async function act(action, fields = {}) {
       el("updateOptions").open = true;
       write("updateFormError", msg);
     }
+    else if (currentView === "channels" && action.startsWith("tailscale_")) tailscaleIssue = msg;
     else if (currentView === "channels" && editDirectOpen) write("directFormError", msg);
     else if (currentView === "channels" && editNgrokOpen) write("ngrokError", msg);
     else if (currentView === "settings" && action === "setup") write("pwdFormError", msg);
@@ -1143,7 +1212,7 @@ async function startPrepFlow() {
 }
 
 function openPairDialog() {
-  if (!state?.direct?.online || unavailable) return;
+  if (!httpsEntry(state) || unavailable) return;
   write("pairMsg", "");
   el("pairDialog").showModal();
   renderPairDialog(state);
@@ -1165,6 +1234,7 @@ function statusFailed(err) {
   el("openSettings").disabled = true;
   write("lanPin", "");
   el("lanQr").removeAttribute("src");
+  clearTailscalePair();
   write("ngrokUrlLine", "");
   write("desktopState", "状态未知");
   write("desktopInfo", "正在重新检查连接。");
@@ -1330,6 +1400,7 @@ el("openChannels").onclick = async () => {
 };
 el("extraEntriesBadge").onclick = async () => {
   showView("channels");
+  if (state?.tailscale) return el("cardTailscale").scrollIntoView({block:"center"});
   if (state && !state.lan) await act("lan_networks");
 };
 el("rowDesktop").onclick = () => showView("desktop");
@@ -1391,12 +1462,13 @@ async function welcome(choice) {
   welcomeDismissed = true;
   showView(choice === "Skip" ? "home" : "channels");
   if (choice === "Direct") el("btnEditDirect").click();
+  if (choice === "Tailscale") el("cardTailscale").scrollIntoView({block:"center"});
   if (choice === "Lan") {
     el("lanAddress").scrollIntoView({block:"center"});
     await act("lan_networks");
   }
 }
-for (const choice of ["Direct", "Lan", "Other", "Skip"])
+for (const choice of ["Direct", "Tailscale", "Lan", "Other", "Skip"])
   el("welcome" + choice).onclick = () => welcome(choice);
 
 // 已授权浏览器页
@@ -1458,6 +1530,30 @@ el("directAllow").onclick = async () => {
 };
 el("directRemove").onclick = async () => {
   if (await act("direct_remove")) feedback("已撤销 IPv6 直连防火墙放行。");
+};
+
+el("tailscaleConsent").onchange = () => renderTailscale(state, !!busy || unavailable);
+el("tailscaleRemove").onclick = () => {
+  tailscaleIssue = "";
+  return act("tailscale_remove");
+};
+el("tailscaleToggle").onclick = async () => {
+  tailscaleIssue = "";
+  const start = !state?.tailscale;
+  const reuse = start && state.direct?.provider === "dynv6";
+  const fields = reuse && !state.direct.tailscaleLinked && el("tailscaleConsent").checked ? {publish:true} : {};
+  if (await act(!start ? "tailscale_stop" : reuse ? "tailscale_https" : "tailscale_start", fields) && start && currentView === "channels")
+    el("cardTailscale").scrollIntoView({block:"nearest"});
+};
+el("tailscaleCopy").onclick = async () => {
+  const ts = state?.tailscale;
+  if (!ts || ts.error) return;
+  try {
+    await navigator.clipboard.writeText(ts.url);
+    feedback("已复制网址，未包含配对码。");
+  } catch {
+    feedback("请选中 Tailscale 网址手动复制。", true);
+  }
 };
 
 // 局域网操作
@@ -1581,7 +1677,7 @@ el("pairDialog").addEventListener("close", () => {
   if (state?.direct?.code && !unavailable && !busy) act("direct_cancel");
 });
 el("pairCopyBtn").onclick = async () => {
-  const url = state?.direct?.url;
+  const url = httpsEntry(state)?.url;
   if (!url) return;
   try {
     await navigator.clipboard.writeText(url);

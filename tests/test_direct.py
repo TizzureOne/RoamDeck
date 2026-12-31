@@ -1,4 +1,4 @@
-"""Offline tests for the isolated TLS gateway. Only bind IPv6 loopback."""
+"""Offline tests for the isolated TLS gateway. Only bind loopback."""
 import datetime as dt
 import http.client
 import json
@@ -53,6 +53,54 @@ class DirectTests(unittest.TestCase):
         self.state=Path(temp.name)
         self.parent=Auth({})
         self.book=Devices(self.state,DOMAIN,self.parent)
+
+    def test_same_bookmark_and_cookie_survive_ipv6_to_tailscale_without_new_login(self):
+        from direct import TailscaleHTTPS
+        ctx,verify=fixture_context(self.state)
+        bridge=Mock(read_only=False,approval=None,codex_home=self.state)
+        bridge.native.desktop_mode.return_value='shared'
+        bridge.native.desktop_switch=None
+        active=DirectGateway(bridge,self.book,'::1',DOMAIN,ctx,port=0)
+        self.addCleanup(active.server_close)
+        network=('127.0.0.1', {'127.0.0.1':'phone'})
+        ts=TailscaleHTTPS(bridge,self.book,network,DOMAIN,ctx,4_000_000_000,port=active.server_port)
+        self.addCleanup(ts.server_close)
+        self.assertEqual(active.url,ts.url)
+        self.assertFalse(ts.verify_request(None,('192.168.50.7',4321)))
+        self.assertFalse(ts.verify_request(None,('100.99.1.88',4321)))
+        for listener in (active,ts):
+            threading.Thread(target=listener.serve_forever,args=(.05,),daemon=True).start()
+            self.addCleanup(listener.shutdown)
+
+        def call(address, path='/api/auth', body=None, cookie='', **extra):
+            raw=socket.create_connection((address,ts.server_port),timeout=4)
+            with verify.wrap_socket(raw,server_hostname=DOMAIN) as tls:
+                conn=http.client.HTTPConnection(DOMAIN)
+                conn.sock=tls
+                headers={'Host':f'{DOMAIN}:{ts.server_port}', 'Origin':active.url,'Cookie':cookie,
+                         'Content-Type':'application/json',**extra}
+                conn.request('POST' if body else 'GET',path,json.dumps(body) if body else None,headers)
+                response=conn.getresponse()
+                return response.status,response.read(),response.headers
+        self.assertEqual(call('127.0.0.1')[0],401)
+        self.assertEqual(call('127.0.0.1',Host=f'127.0.0.1:{ts.server_port}')[0],403)
+        self.assertIn(b'data-tailscale="true"',call('127.0.0.1','/')[1])
+        for read_only in (True,False):
+            self.book.pair(read_only)
+            login={'username':'direct','password':self.book.code,'remember':True}
+            code,body,headers=call('::1','/api/login',login)
+            self.assertEqual(code,200)
+            cookie=headers['Set-Cookie'].split(';')[0]
+            self.assertTrue(cookie.startswith('__Host-RoamDeckDevice='))
+            code,switched,_=call('127.0.0.1',cookie=cookie)
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(body),json.loads(switched))
+            self.assertEqual(json.loads(switched)['readOnly'],read_only)
+            self.assertEqual(len(self.book.view()['devices']),1)
+            self.assertEqual(call('127.0.0.1','/api/logout',{'test':1},cookie)[0],403)
+            self.book.revoke(self.book.view()['devices'][0]['id'])
+            for address in ('::1','127.0.0.1'):
+                self.assertEqual(call(address,cookie=cookie)[0],401)
 
     def test_configuration_is_protected(self):
         token=secrets.token_hex(16)
@@ -114,6 +162,36 @@ class DirectTests(unittest.TestCase):
         p.update('2400:1234::1')
         p.update('2400:1234::2')
         self.assertEqual(p._dyn.call_args.args,('PATCH','5/records/123',dict(name='rd',type='AAAA',data='2400:1234::2')))
+
+    def test_secondary_a_record_preserves_ipv6_and_refuses_unowned_or_edited_records(self):
+        provider=Provider(dict(provider='dynv6',domain='phone.example.test',token='fake'),self.state)
+        provider.zone='5'
+        aaaa={'type':'AAAA','name':'rd','id':123,'data':'2400:1234::1'}
+        a={'type':'A','name':'rd','id':456,'data':'100.99.1.7'}
+        provider._dyn=Mock(side_effect=[[],aaaa])
+        provider.update(aaaa['data'])
+        for record in (a, {**a,'type':'CNAME'}, {**a,'data':'192.168.1.7'}):
+            provider._dyn=Mock(return_value=[aaaa,record])
+            with self.assertRaises(DirectError):
+                provider.link_tailscale(a['data'],'pc')
+            provider._dyn.assert_called_once_with('GET','5/records')
+        provider._dyn=Mock(side_effect=[[aaaa],a])
+        provider.link_tailscale(a['data'],'pc')
+        self.assertEqual(provider._dyn.call_args.args,('POST','5/records',dict(name='rd',type='A',data=a['data'])))
+        self.assertEqual(provider.tailscale_record()['node'],'pc')
+        provider._dyn=Mock(side_effect=[[a,aaaa],{}])
+        provider.update('2400:1234::2')
+        self.assertEqual(provider._dyn.call_args.args[1],'5/records/123')
+        for edited in ({**a,'data':'100.99.1.8'},{**a,'id':789}):
+            provider._dyn=Mock(return_value=[aaaa,edited])
+            with self.assertRaises(DirectError): provider.update(aaaa['data'])
+            with self.assertRaises(DirectError): provider.unlink_tailscale()
+            self.assertTrue(all(c.args[0]=='GET' for c in provider._dyn.call_args_list))
+        provider._dyn=Mock(side_effect=[[aaaa,a],{}])
+        provider.unlink_tailscale()
+        self.assertEqual(provider._dyn.call_args.args,('DELETE','5/records/456'))
+        self.assertFalse(provider.tailscale_record())
+        self.assertTrue(provider.last_sync('2400:1234::2'))
 
     def test_encrypted_certificate_can_be_recovered_without_a_second_order(self):
         secret=secrets.token_urlsafe(28)
@@ -438,10 +516,11 @@ class DirectTests(unittest.TestCase):
         token,device=book.login('direct',book.code,'::1',remember=True)
         book.command_approval(device['id'],True)
         book.close()
-        host=Mock(state=self.state,direct=None)
-        Host.direct_action(host,'direct_approval',{'id':device['id'],'enabled':False})
+        host=Host(self.state,port=0)
+        self.addCleanup(host.stop)
+        host.direct_action('direct_approval',{'id':device['id'],'enabled':False})
         with self.assertRaises(ActionError):
-            Host.direct_action(host,'direct_approval',{'id':device['id'],'enabled':True})
+            host.direct_action('direct_approval',{'id':device['id'],'enabled':True})
         fresh=Devices(self.state,DOMAIN,self.parent)
         self.assertIsNotNone(fresh.get(token))
         self.assertFalse(fresh.can_approve(fresh.get(token)))

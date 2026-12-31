@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ from mobile import Handler, ROOT
 from chat import annotated_request
 from interactions import desktop_message
 sys.path.insert(0, str(ROOT / 'desktop'))
-from lan import LanGateway, private_networks
+from lan import LanGateway, TailscaleGateway, private_networks, tailscale_network
 from test_preview import sample_pdf
 
 
@@ -89,17 +90,49 @@ class Demo:
         self.turn(text,'测试回信 ' + str(len(self.sent)))
 
 
-def run(address=None, port=0):
+def verify_switch(local, root, demo):
+    from direct import Devices, DirectGateway, TailscaleHTTPS
+    from phone_question_browser import DOMAIN, fixture_context, tap
+    devices = Devices(root,DOMAIN,local.auth)
+    ctx,verify = fixture_context(root)
+    network = ('127.0.0.1', {'127.0.0.1':'fixture-node'})
+    with DirectGateway(local,devices,'::1',DOMAIN,ctx,port=0) as ipv6, \
+            TailscaleHTTPS(local,devices,network,DOMAIN,ctx,time.time()+600,port=ipv6.server_port) as ipv4, \
+            patch('lan.tailscale_network', return_value=network):
+        for server in (ipv6,ipv4):
+            threading.Thread(target=server.serve_forever, args=(.05,),daemon=True).start()
+        try:
+            tap(ipv6,verify,demo.thread_id,'tailscale')
+            assert len(devices.view()['devices'])==1
+        finally:
+            ipv4.shutdown()
+            ipv6.shutdown()
+            devices.close()
+
+
+def run(address=None, port=0, *, tailscale=False, fixture=False, switch=False):
     password = secrets.token_urlsafe(28)
     config = {'mode':'password','username':'demo',**password_record(password)}
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         demo = Demo(root)
         with Gateway(0,root,config,demo) as local:
+            if switch:
+                return verify_switch(local,root,demo)
             if address and address not in private_networks():
                 raise ValueError('Select a local private interface')
-            server = LanGateway(local,address,port) if address else local
-            if address:
+            if fixture:
+                # Model one node entirely on loopback. A .test origin keeps Chromium
+                # in the same non-secure browser context as a numeric tailnet URL.
+                network = ('127.0.0.1', {'127.0.0.1':'fixture-node'})
+                server = TailscaleGateway(local,network,port)
+                host = f'phone.test:{server.server_port}'
+                server.origins = {host:'http://'+host}
+            elif tailscale:
+                server = TailscaleGateway(local,tailscale_network(),port)
+            else:
+                server = LanGateway(local,address,port) if address else local
+            if server is not local:
                 password = server.auth.code
             reply = Handler.reply
             dropped = []
@@ -108,11 +141,13 @@ def run(address=None, port=0):
                     dropped.append(True)
                     return
                 return reply(handler,status,*args,**kwargs)
-            with patch.object(Handler,'reply',simulated_loss):
+            with patch.object(Handler,'reply',simulated_loss), \
+                    patch('lan.tailscale_network', return_value=network) if fixture else nullcontext():
                 thread = threading.Thread(target=server.serve_forever, args=(.1,))
                 thread.start()
                 try:
-                    payload = {'port':server.server_port, 'host':server.server_address[0], 'password':password}
+                    payload = {'port':server.server_port, 'host':'phone.test' if fixture else server.server_address[0],
+                               'password':password, 'tailscale':tailscale or fixture}
                     subprocess.run(['node',str(Path(__file__).with_suffix('.cjs'))],
                                    input=json.dumps(payload),text=True,check=True,timeout=75)
                     assert dropped == [True]
@@ -120,22 +155,27 @@ def run(address=None, port=0):
                     assert [annotated_request(text) for _,text in demo.sent] == [
                         ('测试消息一',[]), ('测试消息二',[{'quote':'测试回信 1','comment':'请检查这句。'}])]
                     assert all(uuid.UUID(op).version == 4 for op,_ in demo.sent)
-                    if address:
+                    if server is not local:
                         assert server.auth.code != password
                         assert not server.auth.sessions
-                        print('PASS private HTTP',server.url,'one-time pairing and UUIDv4 with no secure context')
+                        mode = 'Tailscale fixture' if fixture else 'Tailscale IPv4' if tailscale else 'LAN'
+                        print('PASS',mode,'one-time pairing and UUIDv4 with no secure context')
                     assert all(server.receipts.get(demo.thread_id,op)=='accepted' for op,_ in demo.sent)
                     print('PASS real HTTP gateway, fixture queue and receipts, dropped second reply, exactly two deliveries')
                 finally:
                     server.shutdown()
                     thread.join(5)
-                    if address:
+                    if server is not local:
                         server.server_close()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--lan', help='Private interface in CIDR format')
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument('--lan', help='Private interface in CIDR format')
+    network.add_argument('--tailscale', action='store_true', help='Use the current Tailscale IPv4 only')
+    network.add_argument('--tailscale-fixture', action='store_true', help='Simulate Tailscale on loopback without a client')
+    network.add_argument('--tailscale-https', action='store_true', help='Switch the same HTTPS bookmark between both loopback stacks')
     parser.add_argument('--port',type=int,choices=[0,8791,8792],default=0)
     args = parser.parse_args()
-    run(args.lan,args.port)
+    run(args.lan,args.port,tailscale=args.tailscale,fixture=args.tailscale_fixture,switch=args.tailscale_https)

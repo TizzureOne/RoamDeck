@@ -16,11 +16,11 @@ if not Path(__file__).with_name('mobile.py').is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mobile import Gateway, saved_auth
-from direct import Direct, Devices
-from direct_cert import Provider, cert_path, certificate_state, certificate_summary
+from direct import Direct, Devices, TailscaleHTTPS
+from direct_cert import Provider, cert_path, certificate_state, certificate_summary, context_for
 from direct_network import change_firewall as ipv6_firewall
-from direct_settings import DirectError, TERMS, PORT, read_config, configure as configure_direct
-from lan import LanGateway, firewall, private_networks
+from direct_settings import DirectError, TERMS, PORT, read_config, read_private, configure as configure_direct
+from lan import LanGateway, TailscaleGateway, TailscaleError, firewall, private_networks, tailscale_network
 from native import Native, NativeReader, NotSent
 from desktop_switch import DesktopSwitch
 from ngrok_link import account_settings
@@ -89,11 +89,11 @@ class Host:
         self.gateway = self.serving = self.tunnel = None
         self.shared_launcher = None
         self.desktop_switch = DesktopSwitch(self)
-        self.lan = self.lan_thread = None
+        self.lan = self.tailscale = None
+        self.tailscale_issue = ''
         self.direct = None
         self.cert_cache = None
         self.lan_choices = []
-        self.lan_qr = ''
         self.edge = 'off'
         self.edge_events = queue.SimpleQueue()
         self.deadline = 0
@@ -201,35 +201,147 @@ class Host:
         self.networks()
         if address not in self.lan_choices:
             raise ActionError('地址已变化，请重新选择当前专用网络')
+        self.lan = self.open_paired(LanGateway, address, '局域网')
+
+    def start_tailscale(self):
+        if self.tailscale:
+            return
+        try:
+            network = tailscale_network()
+        except TailscaleError as exc:
+            raise ActionError(str(exc)) from None
+        self.tailscale = self.open_paired(TailscaleGateway, network, 'Tailscale IPv4')
+
+    @property
+    def shared_tail(self):
+        return self.tailscale if isinstance(self.tailscale, TailscaleHTTPS) else None
+
+    def start_tailscale_https(self, publish=False):
+        if self.shared_tail:
+            return
+        if self.tailscale:
+            raise ActionError('请先关闭临时 IPv4 入口。')
+        cfg = read_config(self.state)
+        if not cfg or cfg['provider'] != 'dynv6' or (self.direct and self.direct.config != cfg):
+            raise ActionError('请先检查原网址的 dynv6 直连设置。')
+        provider = Provider(cfg, self.state)
+        record = provider.tailscale_record()
+        if not record and not publish:
+            raise ActionError('请先确认给原网址添加备用地址。')
+        network = tailscale_network()
+        address, peers = network
+        if record and (record.get('address') != address or record.get('node') != peers[address]):
+            raise ActionError('Tailscale 设备或地址已变化，请先移除旧的备用地址，再重新开启。')
+        saved = read_private(cert_path(self.state, provider.domain))
+        if not saved:
+            raise ActionError('请先开启 IPv6 直连，取得原网址的 HTTPS 证书。')
+        context, expires = context_for(self.state, saved, provider.domain)
+        if expires <= time.time():
+            raise ActionError('请先开启 IPv6 直连，更新原网址的 HTTPS 证书。')
         started_here = not self.gateway
         self.start(False, backup=True, pairing=True)
+        server = None
         try:
-            server = bind_bridge(lambda port: LanGateway(self.gateway, address, port), self.port, True)
-        except OSError:
-            if started_here:
-                self.stop()
-            raise ActionError('无法监听该局域网地址，请检查网卡及 8791、8792 端口占用') from None
-        try:
-            self.lan_qr = qr_for(server.url)
-            if not self.settings_error and not self.settings.get('setup'):
-                self.setup({})
-            self.lan_thread = threading.Thread(target=server.serve_forever, args=(.15,), daemon=True)
-            self.lan_thread.start()
+            auth = self.direct.auth if self.direct else Devices(self.state, provider.domain, self.gateway.auth)
+            try:
+                server = TailscaleHTTPS(self.gateway, auth, network, provider.domain, context, expires)
+            except OSError:
+                raise ActionError(f'无法监听 Tailscale IPv4，请核对网卡和 TCP {PORT} 端口。') from None
+            server.qr = qr_for(server.url + '/')
+            if not record:
+                self.change_tail_record(provider, (address, peers[address]))
+            server.thread = threading.Thread(target=server.serve_forever, args=(.15,), daemon=True)
+            server.thread.start()
         except Exception:
-            server.server_close()
+            if server:
+                server.server_close()
             if started_here:
                 self.stop()
             raise
-        self.lan = server
+        if self.direct:
+            with self.direct.lock:
+                self.direct.companion = server
+                if self.direct.context and self.direct.expires > expires:
+                    server.context, server.expires = self.direct.context, self.direct.expires
+        self.tailscale = server
+        self.tailscale_issue = ''
+
+    @staticmethod
+    def change_tail_record(provider, node=None):
+        if not Direct.provider_lock.acquire(blocking=False):
+            raise ActionError('正在更新直连地址或证书，请稍后重试。')
+        try:
+            if node:
+                provider.link_tailscale(*node)
+            else:
+                provider.unlink_tailscale()
+        finally:
+            Direct.provider_lock.release()
+
+    def remove_tail_record(self):
+        try:
+            cfg = read_config(self.state)
+            if cfg:
+                self.change_tail_record(Provider(cfg,self.state))
+            self.tailscale_issue = ''
+        except (DirectError, ActionError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, (DirectError, ActionError)) else '请检查网络与本机设置。'
+            raise ActionError('IPv4 入口已关，备用地址未确认移除。'+reason) from None
+
+    def tailscale_info(self):
+        server = self.tailscale
+        if not server:
+            return None
+        if self.shared_tail:
+            return {'shared':True, 'url':server.url+'/', 'qr':server.qr, 'lastSeen':server.last_seen,
+                    'port':server.server_port, 'error':server.problem()}
+        return {**server.auth.view(), 'shared':False, 'url':server.url, 'qr':server.qr, 'port':server.server_port}
+
+    def open_paired(self, listener, address, label):
+        started_here = not self.gateway
+        self.start(False, backup=True, pairing=True)
+        server = None
+        try:
+            try:
+                server = bind_bridge(lambda port: listener(self.gateway, address, port), self.port, True)
+            except OSError:
+                raise ActionError(f'无法监听该{label}地址，请检查网卡及 8791、8792 端口占用') from None
+            server.qr = qr_for(server.url)
+            if not self.settings_error and not self.settings.get('setup'):
+                self.setup({})
+            server.thread = threading.Thread(target=server.serve_forever, args=(.15,), daemon=True)
+            server.thread.start()
+            return server
+        except Exception:
+            if server:
+                server.server_close()
+            if started_here:
+                self.stop()
+            raise
 
     def stop_lan(self):
         if self.lan:
-            self.lan.stopping.set()
-            self.lan.shutdown()
-            self.lan_thread.join()
-            self.lan.server_close()
-            self.lan = self.lan_thread = None
-            self.lan_qr = ''
+            self.close_entry(self.lan)
+            self.lan = None
+
+    @staticmethod
+    def close_entry(server):
+        server.stopping.set()
+        server.shutdown()
+        server.thread.join()
+        server.server_close()
+
+    def stop_tailscale(self):
+        if self.tailscale:
+            self.close_entry(self.tailscale)
+            if self.shared_tail:
+                if self.direct:
+                    with self.direct.lock:
+                        self.direct.companion = None
+                else:
+                    self.tailscale.auth.close()
+            self.tailscale = None
+        self.tailscale_issue = ''
 
     def change_firewall(self, address, allow):
         if not self.lan or address != str(self.lan.interface):
@@ -241,6 +353,7 @@ class Host:
 
     def stop(self):
         self.stop_direct()
+        self.stop_tailscale()
         self.stop_lan()
         self.disconnect()
         if self.gateway:
@@ -288,10 +401,14 @@ class Host:
                           certStatus='unreadable')
         if not cfg:
             return result
-        host = Provider(cfg, self.state).domain
+        provider = Provider(cfg, self.state)
+        host = provider.domain
+        result['tailscaleLinked'] = provider.tail_path.is_file()
         result.update(configured=True, host=host, domain=cfg['domain'], provider=cfg['provider'])
         if self.direct:
             result.update(self.direct.view())
+        elif self.shared_tail:
+            result.update(self.shared_tail.auth.view())
         else:
             try:
                 result.update(Devices(self.state, host, None, inspect_only=True).view())
@@ -308,12 +425,15 @@ class Host:
 
     def direct_action(self, action, fields):
         try:
+            live = self.direct or self.shared_tail
             if action == 'direct_configure':
-                if self.direct:
+                if live:
                     raise DirectError('请先关闭直连。')
                 old=read_config(self.state)
                 if old and (fields.get('provider')!=old['provider'] or
                             str(fields.get('domain','')).strip().lower().rstrip('.')!=old['domain']):
+                    if Provider(old,self.state).tail_path.is_file():
+                        raise DirectError('更换域名前，请先移除原网址的 Tailscale 备用地址。')
                     if Devices(self.state,Provider(old,self.state).domain,None).view()['devices']:
                         raise DirectError('更换域名前，请先在已授权的浏览器中撤销旧域名的授权。')
                 configure_direct(self.state, fields)
@@ -327,27 +447,36 @@ class Host:
                     started_here = not self.gateway
                     self.start(False, backup=True, pairing=True)
                     try:
-                        direct = Direct(self.state, self.gateway, qr_for, on_listening=self.startup.listening)
+                        direct = Direct(self.state, self.gateway, qr_for, on_listening=self.startup.listening,
+                                        companion=self.shared_tail)
                         direct.start()
                     except Exception:
                         if started_here:
                             self.stop()
                         raise
                     self.direct = direct
+                    if not self.tailscale and direct.provider.tail_path.is_file():
+                        try:
+                            self.start_tailscale_https()
+                        except (ActionError, DirectError, TailscaleError) as exc:
+                            self.tailscale_issue = str(exc)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            self.tailscale_issue = '未恢复备用路线，请检查 Tailscale 和原网址证书。'
             elif action == 'direct_stop':
                 self.stop_direct()
                 self.startup.forget()
             elif action == 'direct_retry' and self.direct:
                 self.direct.refresh()
-            elif action == 'direct_pair' and self.direct and self.direct.view()['online']:
-                self.direct.auth.pair(fields.get('readOnly',False))
-            elif action == 'direct_cancel' and self.direct:
-                self.direct.auth.cancel()
+            elif action == 'direct_pair' and live and ((self.direct and self.direct.view()['online'])
+                    or (self.shared_tail and not self.shared_tail.problem())):
+                live.auth.pair(fields.get('readOnly',False))
+            elif action == 'direct_cancel' and live:
+                live.auth.cancel()
             elif action in ('direct_approval','direct_revoke','direct_renew'):
                 cfg = read_config(self.state)
                 if not cfg:
                     raise DirectError('没有可用的设备设置。')
-                devices = self.direct.auth if self.direct else Devices(self.state,Provider(cfg,self.state).domain,None)
+                devices = live.auth if live else Devices(self.state,Provider(cfg,self.state).domain,None)
                 if action == 'direct_revoke':
                     devices.revoke(fields.get('id'))
                 elif action == 'direct_renew':
@@ -355,7 +484,7 @@ class Host:
                         raise DirectError('直连设置与当前入口不一致。')
                     devices.renew(fields.get('id'))
                 else:
-                    if not self.direct and fields.get('enabled') is not False:
+                    if not live and fields.get('enabled') is not False:
                         raise DirectError('请先开启直连，再授予命令审批权限。')
                     devices.command_approval(fields.get('id'),fields.get('enabled'))
             elif action in ('direct_allow','direct_remove'):
@@ -536,12 +665,12 @@ class Host:
         except ActionError as exc:
             auth, auth_error = None, str(exc)
         direct = self.direct_info()
-        active = [name for name, enabled in (('direct', direct['active']), ('lan', self.lan),
+        active = [name for name, enabled in (('direct', direct['active']), ('lan', self.lan), ('tailscale', self.tailscale),
                                              ('ngrok', self.tunnel)) if enabled]
         hosted = bool(self.gateway and isinstance(self.gateway.native, Native)
                       and self.gateway.native.has_hosted_tasks())
         setup = bool(self.settings.get('setup') or auth or direct['configured'] or account or
-                     self.settings_error or auth_error or self.lan)
+                     self.settings_error or auth_error or self.lan or self.tailscale)
         blocker = ''
         switching = self.desktop_switch.view()
         if switching.get('running'):
@@ -562,7 +691,8 @@ class Host:
                 'edge': self.edge, 'url': url, 'qr': self.qr if url else '', 'setup': setup,
                 'locked': self.login_locks(), 'lanChoices': self.lan_choices, 'direct': direct,
                 'localPort': self.gateway.server_port if self.gateway else self.port,
-                'lan': {**self.lan.auth.view(), 'url':self.lan.url, 'qr':self.lan_qr,
+                'tailscale': self.tailscale_info(), 'tailscaleError':self.tailscale_issue,
+                'lan': {**self.lan.auth.view(), 'url':self.lan.url, 'qr':self.lan.qr,
                         'port':self.lan.server_port, 'network':str(self.lan.interface.network),
                         'address':str(self.lan.interface)} if self.lan else None,
                 'hasLogin': bool(auth), 'hasPassword':bool(auth), 'passwordError':auth_error,
@@ -645,6 +775,20 @@ class Host:
             self.start_lan(fields.get('address'))
         elif action == 'lan_stop':
             self.stop_lan()
+        elif action == 'tailscale_start' and not fields:
+            self.start_tailscale()
+        elif action == 'tailscale_https' and (not fields or (list(fields)==['publish'] and fields['publish'] is True)):
+            try:
+                self.start_tailscale_https(fields.get('publish',False))
+            except (DirectError, TailscaleError) as exc:
+                raise ActionError(str(exc)) from None
+        elif action == 'tailscale_stop' and not fields:
+            shared = bool(self.shared_tail)
+            self.stop_tailscale()
+            if shared:
+                self.remove_tail_record()
+        elif action == 'tailscale_remove' and not fields and not self.tailscale:
+            self.remove_tail_record()
         elif action in ('lan_allow', 'lan_remove'):
             self.change_firewall(fields.get('address'), action == 'lan_allow')
         elif action == 'start':

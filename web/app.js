@@ -4,33 +4,37 @@ const node = (tag, text = "", className = "") => Object.assign(document.createEl
 const sessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const labels = {accept:"批准本次", decline:"拒绝", cancel:"取消", answer:"提交回答", implement:"执行计划", revise:"提交修改意见"};
 const desktopApproval = "如需审批，请在电脑的 Codex 中处理。";
-const lan = document.documentElement?.dataset.lan === "true";
+const tailscale = document.documentElement?.dataset.tailscale === "true";
 const direct = document.documentElement?.dataset.direct === "true";
+let httpsNetwork = tailscale ? "tailscale" : "ipv6";
+const lan = !direct && (tailscale || document.documentElement?.dataset.lan === "true");
 const signInText = direct || lan ? "配对并登录" : "登录";
 if (direct) {
   document.querySelector(".welcome h2").textContent = "连接家中电脑";
-  document.querySelector(".welcome p").textContent = "IPv6 直连 · HTTPS 加密";
+  document.querySelector(".welcome p").textContent = tailscale ? "Tailscale IPv4 · HTTPS" : "IPv6 直连 · HTTPS 加密";
   document.querySelector("label[for=username]").hidden = $("username").hidden = true;
   $("username").value = "direct";
   $("username").disabled = true;
   document.querySelector("label[for=password]").textContent = "10 位一次性授权码";
   Object.assign($("password"),{inputMode:"numeric",autocomplete:"one-time-code",minLength:10,maxLength:10,
-    pattern:"[0-9]{10}",placeholder:"在电脑的 IPv6 直连窗口查看"});
+    pattern:"[0-9]{10}",placeholder:tailscale ? "新浏览器请在电脑上授权" : "在电脑的 IPv6 直连窗口查看"});
   $("trustOption").hidden = false;
   document.querySelector(".login-help").textContent = "在电脑上点「授权新手机」。仅在自己的浏览器勾选信任，未勾选时最多使用 6 小时。退出即撤销。";
   $("signIn").textContent = signInText;
   $("logout").ariaLabel = $("logout").title = $("quotaLogout").textContent = "退出并撤销";
 }
 if (lan) {
-  document.querySelector(".welcome h2").textContent = "局域网配对";
-  document.querySelector(".welcome p").textContent = "与电脑连接同一可信网络。";
+  document.querySelector(".welcome h2").textContent = tailscale ? "Tailscale 配对" : "局域网配对";
+  document.querySelector(".welcome p").textContent = tailscale ? "IPv4 · 请保持两端在线" : "与电脑连接同一可信网络。";
   document.querySelector("label[for=username]").hidden = $("username").hidden = true;
   $("username").value = "lan";
   $("username").disabled = true;
   document.querySelector("label[for=password]").textContent = "8 位临时配对码";
   Object.assign($("password"),{inputMode:"numeric",autocomplete:"one-time-code",
     minLength:8,maxLength:8,pattern:"[0-9]{8}",placeholder:"输入电脑上显示的数字"});
-  document.querySelector(".login-help").textContent = "在电脑端点「局域网」查看新码。此 HTTP 连接未加密，请勿输入桥接密码，仅在可信网络下使用。";
+  document.querySelector(".login-help").textContent = tailscale
+    ? "请核对电脑「Tailscale IPv4」显示的网址，只输入配对码。网页使用 HTTP，设备间由 Tailscale 加密。"
+    : "在电脑端点「局域网」查看新码。此 HTTP 连接未加密，请勿输入桥接密码，仅在可信网络下使用。";
   $("signIn").textContent = signInText;
 }
 // A desktop turn can start while the phone is looking at an idle page.
@@ -140,6 +144,13 @@ async function api(path, {body, upload, tag, sync, snapshot, previewSignal} = {}
     const timeout=err.name==="TimeoutError";
     throw Object.assign(Error(timeout ? "电脑响应超时，请稍后重试。" : "连不上电脑，请检查网络和漫游终端。"),
       {syncIssue:timeout ? "读取超时" : "连接失败"});
+  }
+  if (direct && current === group && (response.ok || response.status === 304)) {
+    const network = response.headers?.get("X-RoamDeck-Network");
+    if ((network === "ipv6" || network === "tailscale") && network !== httpsNetwork) {
+      httpsNetwork = network;
+      showNetwork();
+    }
   }
   // Even an unchanged thread can carry a desktop renewal. Only /api/auth
   // supplies the new deadline and refreshes the browser's HttpOnly cookie.
@@ -1018,6 +1029,12 @@ function stopQuota(message) {
   clearQuota(message);
 }
 
+function showNetwork() {
+  const route = httpsNetwork === "tailscale" ? "Tailscale IPv4" : "IPv6 直连";
+  $("watchTransport").textContent = route + " · HTTPS";
+  $("pairInfo").lastElementChild.textContent = route + " · HTTPS。可在电脑「已授权浏览器」中续期或撤销。";
+}
+
 function showPair(value) {
   pairUntil = value.deviceUntil || value.pairedUntil || 0;
   $("pairInfo").hidden = !pairUntil;
@@ -1027,11 +1044,15 @@ function showPair(value) {
     const until = (value.trusted ? "信任至 " : "临时授权至 ") + localTime(pairUntil);
     $("watchDeviceState").textContent = (readOnly ? "仅查看 · " : "可收发 · ") + until +
       "。可在电脑「已授权浏览器」中续期。";
-    $("pairInfo").lastElementChild.textContent = "使用 IPv6 和 HTTPS 直连。可在电脑「已授权浏览器」中续期或撤销。";
+    showNetwork();
     $("pairExpiry").textContent = until + "。退出登录会立即撤销。";
   }
-  if (value.pairedUntil) $("pairExpiry").textContent = "最晚 " + localTime(pairUntil) +
-    " 到期。关闭局域网、退出登录或重启漫游终端会提前结束配对。";
+  if (value.pairedUntil) {
+    $("pairExpiry").textContent = "最晚 " + localTime(pairUntil) +
+      (tailscale ? " 到期。关闭 Tailscale 入口、退出登录或重启漫游终端会提前结束配对。"
+        : " 到期。关闭局域网、退出登录或重启漫游终端会提前结束配对。");
+    if (tailscale) $("pairInfo").lastElementChild.textContent = "通过 Tailscale IPv4 连接。换设备时，请在电脑上关闭再开启此入口。";
+  }
   $("quotaPair").textContent = $("pairExpiry").textContent;
 }
 
@@ -3886,7 +3907,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui45"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui46"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);

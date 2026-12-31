@@ -71,6 +71,8 @@ impl Snapshot {
                 "direct" if s["direct"]["error"].as_str().is_some_and(|e| !e.is_empty()) => "直连待重试",
                 "direct" => "直连启动中",
                 "lan" => "局域网已开启",
+                "tailscale" if s["tailscale"]["error"].as_str().is_some_and(|e| !e.is_empty()) => "Tailscale 已暂停",
+                "tailscale" => "Tailscale IPv4 已开启",
                 "ngrok" if s["edge"] == "online" => "ngrok 已开启",
                 "ngrok" => "ngrok 连接中",
                 _ => return None,
@@ -114,6 +116,7 @@ impl Snapshot {
 fn menu_info(s: &Value) -> Option<Value> {
     let snapshot = Snapshot::read(s)?;
     let direct = &s["direct"];
+    let paused = s["tailscale"]["error"].as_str().is_some_and(|e| !e.is_empty());
     let problem = direct["degraded"] == true
         || [&s["startup"]["error"], &s["startup"]["readError"], &direct["error"]]
             .iter().any(|field| field.as_str().is_some_and(|v| !v.is_empty()));
@@ -139,7 +142,8 @@ fn menu_info(s: &Value) -> Option<Value> {
         };
         format!("{first} · 另 {extra} 项")
     } else { line.to_string() };
-    let tone = if problem { "warn" } else if direct["online"] == true || s["lan"].is_object() || s["edge"] == "online" {
+    let tone = if problem || paused { "warn" } else if direct["online"] == true || s["lan"].is_object()
+        || s["tailscale"].is_object() || s["edge"] == "online" {
         "on"
     } else if snapshot.remote || snapshot.waiting { "busy" } else { "off" };
     Some(json!({"line":summary, "detail":line, "badge":badge, "tone":tone, "operation":operation, "label":label,
@@ -348,8 +352,9 @@ mod tests {
     #[test]
     fn warn_on_hosted_tasks_and_each_running_or_starting_entry() {
         for s in [snapshot(&[], true, false, false), snapshot(&["lan"], false, false, false),
+                  snapshot(&["tailscale"], false, false, false),
                   snapshot(&["ngrok"], false, false, false), snapshot(&["direct"], false, false, false),
-                  snapshot(&["lan", "ngrok", "direct"], true, true, false)] {
+                  snapshot(&["lan", "ngrok", "direct", "tailscale"], true, true, false)] {
             assert!(s.keep_running());
             assert!(s.exit_warning().is_some());
             assert_eq!(s.direct, s.line.contains("直连"));

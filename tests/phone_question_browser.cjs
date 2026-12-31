@@ -1,5 +1,5 @@
-// Only for the ephemeral IPv6 server passed by phone_question_browser.py.
-// Forward the actual browser requests over verified TLS to ::1, with its
+// Only for the ephemeral loopback servers passed by phone_question_browser.py.
+// Forward the actual browser requests over verified TLS, with the
 // temporary certificate trusted by this test process only.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -24,6 +24,7 @@ async function run() {
     }));
     page.setDefaultTimeout(4900);
     page.on("pageerror",e=>errors.push(e.message));
+    let address="::1", logins=0;
     await context.route("**/*",async route=>{
       const r=route.request(), url=new URL(r.url());
       if (url.origin!==target.origin) {
@@ -31,11 +32,12 @@ async function run() {
         return route.abort();
       }
       if (url.pathname.endsWith("/respond")) submissions.push(r.postDataJSON());
+      if (url.pathname==="/api/login") logins++;
       try {
         const headers=await r.allHeaders();
         headers.host = target.host;
         const result = await new Promise((resolve,reject)=>{
-          const req=https.request({method:r.method(),host:"::1",port:target.port,path:url.pathname+url.search,
+          const req=https.request({method:r.method(),host:address,port:target.port,path:url.pathname+url.search,
             servername:target.hostname,ca:certificate,headers,agent:false},res=>{
             const body=[];
             res.on("data",chunk=>body.push(chunk));
@@ -63,6 +65,29 @@ async function run() {
     await page.locator("#chat").waitFor();
     const cookies=await context.cookies();
     assert.ok(cookies.some(c=>c.name==="__Host-RoamDeckDevice" && c.httpOnly && c.secure && c.sameSite==="Strict"));
+    if (mode==="tailscale") {
+      const url=origin+"/#"+sid;
+      await page.goto(url);
+      await page.locator('#chat[data-screen="thread"]').waitFor();
+      const stored=cookies.find(c=>c.name==="__Host-RoamDeckDevice");
+      for (const next of ["127.0.0.1","::1"]) {
+        await page.goto("about:blank");
+        address=next;
+        await page.goto(url);
+        await page.locator('#chat[data-screen="thread"]').waitFor();
+        assert.ok(await page.locator("#login").isHidden());
+        assert.equal(await page.locator("html").getAttribute("data-tailscale"),next==="::1"?null:"true");
+        assert.equal(await page.locator("html").getAttribute("data-direct"),"true");
+        assert.match(await page.locator("#watchTransport").textContent(),next==="::1"?/IPv6/:/Tailscale IPv4/);
+        assert.equal(logins,1);
+        assert.deepEqual((await context.cookies()).find(c=>c.name===stored.name),stored);
+        if (next!=="::1" && process.env.ROAMDECK_SHOTS)
+          await page.screenshot({path:require("node:path").join(process.env.ROAMDECK_SHOTS,"switched.png"),animations:"disabled"});
+      }
+      assert.deepEqual(errors,[]);
+      console.log("PASS one trusted browser, same HTTPS bookmark, IPv6 -> Tailscale IPv4 -> IPv6, one login");
+      return;
+    }
     await page.reload();
     // The project fixture lists a synthetic member without a backing thread.
     // Its 404 navigates to the missing screen, closing any drawer opened earlier.

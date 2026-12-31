@@ -73,6 +73,7 @@ async fn control(window: tauri::WebviewWindow, state: tauri::State<'_, Host>, ac
         "startup_configure"|
         "status"|"setup"|"configure"|"start"|"stop"|"publish"|"disconnect"|"dashboard"|"shared_start"|
         "local_page"|"bridge_note"|"unlock_login"|"lan_networks"|"lan_start"|"lan_stop"|"lan_allow"|"lan_remove"|
+        "tailscale_start"|"tailscale_https"|"tailscale_stop"|"tailscale_remove"|
         "direct_configure"|"direct_start"|"direct_stop"|"direct_pair"|"direct_cancel"|"direct_revoke"|"direct_renew"|"direct_approval"|
         "direct_allow"|"direct_remove"|"direct_provider"|"direct_terms"|"direct_retry"|
         "update_check"|"update_download"|"update_configure"|"update_defer"|"update_full"|"update_prepare"|"update_install") {

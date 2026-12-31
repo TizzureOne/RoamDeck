@@ -58,6 +58,14 @@
           </div>
           <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
         </button>
+        <button id="welcomeTailscale" class="choice-card" type="button">
+          <span class="glyph"><svg aria-hidden="true"><use href="#i-shield"/></svg></span>
+          <div class="choice-body">
+            <strong>在外使用 · Tailscale IPv4</strong>
+            <p>手机和电脑连接同一个 Tailscale 网络。无需公网 IP 或域名。</p>
+          </div>
+          <svg class="chev" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
         <button id="welcomeLan" class="choice-card" type="button">
           <span class="glyph"><svg aria-hidden="true"><use href="#i-wifi"/></svg></span>
           <div class="choice-body">
@@ -164,7 +172,7 @@
       </div>
     </section>
 
-    <!-- 二级视图：其他连接方式（IPv6 设置 / 局域网 / ngrok） -->
+    <!-- 二级视图：其他连接方式 -->
     <section id="viewChannels" class="view" hidden aria-label="连接方式管理">
       <!-- IPv6 直连配置与证书 -->
       <div class="sub-card" id="cardDirectConfig">
@@ -209,6 +217,40 @@
             <button id="directAllow" class="small-btn" type="button">允许直连入站</button>
             <button id="directRemove" class="quiet small-btn" type="button">撤销放行</button>
           </div>
+        </details>
+      </div>
+
+      <div class="sub-card" id="cardTailscale">
+        <div class="sub-head">
+          <div>
+            <h3>Tailscale IPv4 <span class="tag">外出使用</span></h3>
+            <p id="tailscaleSummary" class="muted-text" role="status"></p>
+          </div>
+          <button id="tailscaleToggle" class="small-btn" type="button" disabled>开启 IPv4</button>
+        </div>
+        <p id="tailscaleError" class="error-text" role="alert"></p>
+        <label id="tailscaleConfirm" class="check-line" hidden>
+          <input id="tailscaleConsent" type="checkbox">
+          <span>同意给原网址添加备用地址。公开查询此网址时，可以看到电脑的 Tailscale 内部地址。</span>
+        </label>
+        <button id="tailscaleRemove" class="quiet small-btn" type="button" hidden>移除备用地址</button>
+        <div id="tailscaleActiveBox" hidden>
+          <div class="pair-panel">
+            <img id="tailscaleQr" alt="Tailscale IPv4 入口二维码">
+            <div class="pair-info">
+              <span id="tailscaleUrlTitle" class="muted-text">手机开启 Tailscale 后扫码</span>
+              <p id="tailscaleUrl" class="mono-url"></p>
+              <span id="tailscalePinTitle" class="muted-text">8 位临时配对码</span>
+              <strong id="tailscalePin" class="pin-code"></strong>
+            </div>
+            <button id="tailscaleCopy" class="small-btn" type="button">复制网址</button>
+          </div>
+          <p id="tailscaleLifetime" class="muted-text"></p>
+        </div>
+        <details class="fold-block">
+          <summary>连接前需要准备什么？</summary>
+          <p class="muted-text">电脑和手机都要安装并连接 Tailscale，允许手机访问电脑。手机可用移动网络。若有其他 VPN 占用连接，请先检查手机的 VPN 设置。</p>
+          <p id="tailscaleHelp" class="muted-text"></p>
         </details>
       </div>
 
@@ -465,7 +507,7 @@
           <button id="localStartBtn" class="small-btn" type="button">启动本机服务</button>
           <button id="stopAllBtn" class="danger-btn small-btn" type="button" hidden>停止全部连接</button>
         </div>
-        <p class="muted-text small-note">「停止全部连接」会同时关闭本机服务、IPv6 直连、局域网与 ngrok。</p>
+        <p class="muted-text small-note">「停止全部连接」会同时关闭本机服务、IPv6 直连、Tailscale 入口、局域网与 ngrok。</p>
       </div>
     </section>
   </main>
