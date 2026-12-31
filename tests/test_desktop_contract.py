@@ -137,6 +137,36 @@ class DesktopContract(unittest.TestCase):
             self.assertFalse(provider.tail_path.exists())
             self.assertFalse(self.host.direct.auth.closed)
 
+    def test_remove_stale_tailscale_address_offline_keeps_ipv6_grant_on_restart(self):
+        self.start_direct()
+        before = self.host.direct
+        before.auth.pair(False)
+        token, device = before.auth.login('direct', before.auth.code, '::1', remember=True)
+        aaaa = {'name':'rd', 'type':'AAAA', 'id':12, 'data':'2400:1234::1'}
+        a = {'name':'rd', 'type':'A', 'id':45, 'data':'100.99.1.7'}
+        write_private(before.provider.ownership, {'zone':'5', 'id':aaaa['id']})
+        write_private(before.provider.tail_path, {'zone':'5', 'node':'pc', 'id':a['id'], 'address':a['data']})
+        self.act('stop')
+        zone = {'name':self.config['domain'], 'id':5}
+        with patch('desktop_host.tailscale_network', side_effect=TailscaleError('未连接')) as network, \
+                patch('direct.Provider._dyn', side_effect=[zone, [aaaa, a], {}]) as dns:
+            failed = self.act('direct_start')
+            self.assertEqual(failed['activeEntries'], ['direct'])
+            self.assertTrue(failed['direct']['tailscaleLinked'])
+            self.assertTrue(failed['tailscaleError'])
+            cleared = self.act('tailscale_remove')
+            self.assertFalse(cleared['direct']['tailscaleLinked'])
+            self.assertFalse(cleared['tailscaleError'])
+            self.assertEqual(cleared['activeEntries'], ['direct'])
+            self.act('stop')
+            restored = self.act('direct_start')
+            self.assertEqual(restored['activeEntries'], ['direct'])
+            self.assertFalse(restored['direct']['tailscaleLinked'])
+            self.assertEqual(self.host.direct.auth.get(token)['id'], device['id'])
+            network.assert_called_once()
+            self.assertEqual([c.args for c in dns.call_args_list], [
+                ('GET', 'by-name/'+zone['name']), ('GET', '5/records'), ('DELETE', '5/records/45')])
+
     def test_onboarding_without_credentials_and_explicit_password_only(self):
         self.assertFalse(self.act()['setup'])
         fresh = self.act('setup')
