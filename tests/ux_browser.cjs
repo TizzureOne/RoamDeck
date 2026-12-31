@@ -2450,6 +2450,72 @@ for(const [width,height] of [[320,568],[390,844],[1200,810]]) test("drawer conte
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
 });
 
+test("popover motion follows the anchor, releases taps on close, and respects reduced motion",async t=>{
+  const {page,list,geometry}=await drawerMenuFixture(t,390,760);
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  const menu=page.locator("#threadMenu");
+  const motion=async (selector,action)=>{
+    await page.evaluate(sel=>{
+      window.popEvents=[];
+      window.motionAbort=new AbortController();
+      for (const event of ["animationstart","transitionrun"]) document.addEventListener(event,e=>{
+        if (e.target.matches(sel)) window.popEvents.push(e.animationName || e.propertyName);
+      },{signal:window.motionAbort.signal});
+    },selector);
+    await action();
+    return page.evaluate(async()=>{
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      window.motionAbort.abort();
+      return window.popEvents;
+    });
+  };
+  const before=await geometry();
+  for(const top of [true,false]) {
+    const buttons=list.locator(".thread-menu");
+    const indices=await buttons.evaluateAll(all=>all.flatMap((button,i)=>{
+      const rect=button.getBoundingClientRect(), box=button.closest("#scrollList").getBoundingClientRect();
+      return rect.top>=box.top && rect.bottom<=box.bottom ? [i] : [];
+    }));
+    const tap=()=>buttons.nth(top?indices[0]:indices.at(-1)).tap();
+    assert.ok((await motion("#threadMenu",tap)).includes("transform"));
+    assert.equal(await page.locator("#drawerActions").getAttribute("data-above"),String(!top));
+    await menu.evaluate(el=>Promise.allSettled(el.getAnimations().map(a=>a.finished)));
+    const [y,h]=await menu.evaluate(el=>[parseFloat(getComputedStyle(el).transformOrigin.split(" ")[1]),el.offsetHeight]);
+    assert.ok(Math.abs(y-(top?0:h))<1);
+    assert.ok((await motion("#threadMenu",()=>page.keyboard.press("Escape"))).includes("opacity"));
+    assert.ok(await menu.evaluate(el=>el.hidden && getComputedStyle(el).pointerEvents==="none"));
+    await menu.waitFor({state:"hidden"});
+    assert.deepEqual(await geometry(),before);
+  }
+  const sort=page.locator("#drawerManage"),filter=page.locator("#filterThreads");
+  assert.ok((await motion("#sortMenu",()=>sort.tap())).includes("transform"));
+  await sort.tap();
+  assert.ok((await motion("#overview",()=>filter.tap())).includes("transform"));
+  await filter.tap();
+  await page.emulateMedia({reducedMotion:"reduce"});
+  assert.deepEqual(await motion("#sortMenu",()=>sort.tap()),[]);
+  await sort.tap();
+  assert.ok(await page.locator("#sortMenu").isHidden());
+});
+
+test("chat and composer popovers animate from their own edges without stealing focus",async t=>{
+  const {page}=await mobile(t,{thread:one,width:390,height:780,init:()=>{
+    window.popups=[];
+    document.addEventListener("animationstart",e=>window.popups.push(e.target.id));
+  }});
+  await page.locator("article.user").waitFor();
+  await page.locator("#chatMenu").tap();
+  await page.waitForFunction(()=>window.popups.includes("threadMenu"));
+  await page.locator("#menuClose").tap();
+  await page.getByRole("button",{name:"更多回复操作"}).tap();
+  await page.waitForFunction(()=>window.popups.includes("replySheet"));
+  await page.keyboard.press("Escape");
+  await page.locator("#addContent").tap();
+  await page.waitForFunction(()=>window.popups.includes("chatTools"));
+  await page.keyboard.press("Escape");
+  assert.ok(await page.locator("#addContent").evaluate(e=>e===document.activeElement));
+});
+
 test("drawer context menu keeps long search hits and their neighbours still through focus and a tap on more",async t=>{
   const data=rows.map(row=>({...row,title:"周末出行沿湖步行路线和酒店",project:"work",continuous:true,attention:"computer"}));
   const {page}=await mobile(t,{thread:one,width:320,height:700,api(path){
@@ -2536,15 +2602,19 @@ test("drawer sort stays by its button, does not move on reselect and returns str
   const b=await trigger.boundingBox(), m=await menu.boundingBox();
   assert.ok(Math.abs(m.x+m.width-b.x-b.width)<14 && Math.abs(m.y-b.y-b.height)<18 && m.height<=130,JSON.stringify({m,b}));
   await update.tap();
+  assert.equal(await trigger.getAttribute("aria-expanded"),"false");
+  await menu.waitFor({state:"hidden"});
   assert.ok(await menu.isHidden() && await drawer.isVisible());
   assert.equal(await top(),182);
   await trigger.tap(); await create.tap();
+  await menu.waitFor({state:"hidden"});
   assert.ok(await menu.isHidden() && await drawer.isVisible());
   assert.equal(await first.innerText(),data.at(-1).title);
   assert.equal(await top(),0);
   await trigger.tap();
   assert.equal(await create.getAttribute("aria-checked"),"true");
   await page.locator("#drawerRecent").tap();
+  await menu.waitFor({state:"hidden"});
   assert.ok(await menu.isHidden() && await drawer.isVisible());
   assert.equal(new URL(page.url()).hash,"#"+one);
   await trigger.tap();
@@ -2578,6 +2648,7 @@ test("drawer sort fits a short screen and shows the actual fallback if creation 
   assert.equal(await menu.getByRole("menuitemradio",{name:"按更新时间"}).getAttribute("aria-checked"),"true");
   assert.ok(await menu.getByRole("menuitemradio",{name:"按创建时间"}).isDisabled());
   await page.touchscreen.tap(304,237);
+  await menu.waitFor({state:"hidden"});
   assert.ok(await menu.isHidden() && await page.locator("#drawer").isVisible());
 });
 

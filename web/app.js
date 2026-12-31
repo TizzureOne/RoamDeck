@@ -1964,6 +1964,7 @@ function placeDrawerMenu() {
   const layer=$("drawerActions"), bounds=layer.getBoundingClientRect();
   const anchor=(trigger.closest(".thread-row") || trigger).getBoundingClientRect();
   if (!anchor.width || !bounds.width) return;
+  inlineAction.anchorTop ??= trigger.getBoundingClientRect().top;
   const above=anchor.top-bounds.top-4, below=bounds.bottom-anchor.bottom-4;
   const up=below<panel.scrollHeight+2 && above>below;
   const room=Math.min(bounds.height,Math.max(0,up ? above : below));
@@ -1981,11 +1982,21 @@ function hideActions(id,restore=false) {
   inlineAction.observer?.disconnect();
   inlineAction=null;
   watchBack();
+  panel.inert=true;
   panel.hidden=true;
   if (trigger?.isConnected) {
     if (trigger.getAttribute("aria-controls")===id) trigger.ariaExpanded="false";
     if (restore) trigger.focus({preventScroll:true});
   }
+}
+// A closing popover is already inert. Clear its contents when it stops
+// painting, unless another tap has reopened it in the meantime.
+function clearAfterClose(id,clear) {
+  const panel=$(id);
+  const exit=panel.getAnimations?.().find(a=>a.transitionProperty==="display");
+  if (!exit) return clear();
+  const done=()=>{if (panel.hidden) clear();};
+  exit.finished.then(done,done);
 }
 function dismissActions(restore=false) {
   if (!inlineAction) return;
@@ -2005,6 +2016,7 @@ function showActions(id,trigger=document.activeElement) {
     inlineAction={panel,trigger,drawer};
     watchBack();
     slot.append(panel);
+    panel.inert=false;
     panel.hidden=false;
     if (trigger?.getAttribute("aria-controls")===id) trigger.ariaExpanded="true";
     if (drawer && globalThis.ResizeObserver) {
@@ -2178,7 +2190,9 @@ function locateDrawerThread() {
 }
 function drawerPage(event) {
   const area=event.target;
+  // A deferred scroll event from before the tap must not close the new menu.
   if (inlineAction?.drawer && area.contains(inlineAction.trigger) &&
+      inlineAction.trigger.getBoundingClientRect().top!==inlineAction.anchorTop &&
       !inlineAction.panel.querySelector("input")) dismissActions();
   if (!$("drawer").open || drawerClosing || area!==drawerScroll() || !nextList || !listLoaded || listBusy || offline || paused ||
       document.hidden || $("search").value || drawerTab!=="recent" || area.scrollTop<1 ||
@@ -2863,8 +2877,10 @@ function linkedThread(value) {
 function closeThreadMenu() {
   menuThread = null;
   hideActions("threadMenu",true);
-  $("menuTitle").textContent = $("copyStatus").textContent = $("copyValue").value = "";
-  $("copyValue").hidden = true;
+  clearAfterClose("threadMenu",()=>{
+    $("menuTitle").textContent = $("copyStatus").textContent = $("copyValue").value = "";
+    $("copyValue").hidden = true;
+  });
 }
 function menuRow(id) {
   if (sid === id) return lastStatus === "interrupted" ? trackedState : null;
@@ -2884,6 +2900,8 @@ function openThreadMenu(id, title, trigger) {
   $("ignoreLabel").textContent = menuThread.restore ? "恢复中断提醒" : "忽略本次中断";
   $("ignoreInterruption").querySelector("use").setAttribute("href",menuThread.restore ? "#i-bell" : "#i-bell-off");
   $("menuTitle").textContent = title;
+  $("copyValue").value="";
+  $("copyValue").hidden=true;
   $("organizeThread").hidden=false;
   $("pinLabel").textContent=pinnedThread(id) ? "取消置顶" : "置顶";
   $("mapChat").hidden = $("findChat").hidden = sid !== id || !loaded;
@@ -2957,7 +2975,7 @@ $("renameChat").onclick = () => {
 function closeRename() {
   renaming = null;
   hideActions("renameDialog",true);
-  $("renameInput").value = $("renameNote").textContent = "";
+  clearAfterClose("renameDialog",()=>{ $("renameInput").value = $("renameNote").textContent = ""; });
 }
 function renameControls(error = "") {
   if (!renaming) return;
@@ -3993,7 +4011,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui50"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui51"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -5038,8 +5056,10 @@ function replyButton(label,action,icon) {
 
 function closeReply() {
   hideActions("replySheet",true);
-  $("replyOptions").replaceChildren();
-  $("replyHint").textContent = $("replyTitle").textContent = "";
+  clearAfterClose("replySheet",()=>{
+    $("replyOptions").replaceChildren();
+    $("replyHint").textContent = $("replyTitle").textContent = "";
+  });
 }
 function replySheet(title,options,hint="",trigger) {
   $("replyTitle").textContent = title;

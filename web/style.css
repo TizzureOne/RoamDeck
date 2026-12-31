@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui50") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui51") format("woff");
   font-display: swap;
 }
 :root {
@@ -1343,7 +1343,6 @@ dialog:not(#viewer,#drawer)::backdrop { background: #060b2299 }
   position: absolute; z-index: 3; pointer-events: none;
   inset: max(8px,env(safe-area-inset-top)) 8px max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));
 }
-#drawerActions:not(:has(> section:not([hidden]))) { display: none }
 #drawerActions > section {
   position: absolute; pointer-events: auto; left: var(--menu-left,0); bottom: 0;
   width: min(12.5rem,100%); max-height: var(--menu-room,100%); margin: 0; padding: 5px;
@@ -1351,7 +1350,7 @@ dialog:not(#viewer,#drawer)::backdrop { background: #060b2299 }
   box-shadow: 0 3px 8px #0c142417,0 12px 34px #0c142429;
 }
 #drawerActions[data-above=false] > section { top: calc(100% - var(--menu-room)); bottom: auto }
-#drawerActions[data-above=true] > section { bottom: calc(100% - var(--menu-room)) }
+#drawerActions[data-above=true] > section { bottom: calc(100% - var(--menu-room)); transform-origin: right bottom }
 #drawerActions :is(#renameDialog,#replySheet) { width: min(17rem,100%); padding: .75rem }
 .inline-actions .viewer-head { margin: 0 0 .2rem; gap: .25rem }
 .inline-actions .viewer-head h2 { font-size: .95rem }
@@ -1732,7 +1731,36 @@ body.short #chat:has(#findDialog[open][data-mode=map] #findQuery:focus) #compose
   border: 1px solid var(--line); background: var(--composer-bg);
 }
 @keyframes tool-fade { from { opacity: 0 } }
-.draft-tools > section { animation: tool-fade .13s var(--ease) }
+/* Float away from the anchor. Inline panels use smaller movements to keep text steady. */
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(var(--pop-offset)) scale(var(--pop-scale,.985)) }
+}
+.inline-actions > section,.draft-tools,#skillSuggest,#queueDialog,#noteEditor,#noteSelection,#noteUndo {
+  --pop-offset: 7px;
+  transform-origin: center bottom;
+  animation: pop-in .19s var(--ease);
+}
+.inline-actions > section { --pop-offset: -7px; transform-origin: right top }
+#drawerActions > section { --pop-offset: 0px; --pop-scale: .92 }
+#noteSelection { --pop-scale: .94 }
+#noteSelection { transform-origin: right bottom }
+/* Only out-of-flow popovers can remain painted on exit without moving the list. */
+@supports (transition-behavior: allow-discrete) {
+  #drawerActions > section,#noteSelection {
+    animation: none;
+    transition: transform .2s var(--ease),opacity .16s ease-out,display .2s allow-discrete;
+  }
+  #drawerActions > section[hidden],#noteSelection[hidden] {
+    opacity: 0; transform: translateY(var(--pop-offset)) scale(var(--pop-scale));
+    pointer-events: none; transition-duration: .12s; transition-timing-function: ease-in;
+  }
+  @starting-style {
+    #drawerActions > section:not([hidden]),#noteSelection:not([hidden]) {
+      opacity: 0; transform: translateY(var(--pop-offset)) scale(var(--pop-scale));
+    }
+  }
+  #drawerActions:has(> section:not([hidden])) > section[hidden] { transition: none }
+}
 #chatTools #modelDialog { display: flex; flex-direction: column }
 #chatTools .model-foot { order: -1 }
 #modelChoice {
