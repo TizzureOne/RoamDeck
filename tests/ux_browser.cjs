@@ -4754,6 +4754,77 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
   assert.equal("selection" in posts[1] || "live" in posts[1],false);
 });
 
+async function submitDelayedChat(t,read,status="accepted") {
+  const {page,calls}=await mobile(t,{direct:true,thread:one,api(path,req){
+    if(path==="/api/threads")return {json:{threads:[rows[0]],next:null}};
+    if(path.endsWith("/new"))return {json:req.method()==="GET" ? {projects:[]} : {status,thread:two}};
+    if(path.endsWith(two))return read();
+  }});
+  await page.locator("#messages article").first().waitFor();
+  await page.locator("#navNew").tap();
+  await page.locator("#createText").fill("只发送一次");
+  await page.locator("#createSubmit:enabled").tap();
+  await page.waitForURL("**/#"+two);
+  return {page,calls};
+}
+
+test("accepted new chat survives a temporarily missing thread without posting twice",async t=>{
+  let reads=0;
+  const {page,calls}=await submitDelayedChat(t,()=>++reads<=7 ? {status:404,json:{error:"找不到会话或附件"}} :
+    {json:head("新会话的第一条回复")});
+  await page.getByText("等待电脑同步").waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),one);
+  await shot(page,"new-chat-waiting");
+  await page.waitForFunction(()=>document.querySelector("#chat").dataset.screen==="missing" ||
+    document.querySelector("#messages").innerText.includes("新会话的第一条回复"),null,{timeout:15000});
+  assert.notEqual(await page.locator("#chat").getAttribute("data-screen"),"missing");
+  assert.equal(calls.filter(p=>p.startsWith("POST ")).length,1);
+  assert.ok(reads>=8);
+  assert.equal(await page.evaluate(()=>localStorage.getItem("roamdeck.lastThread")),two);
+  assert.equal(await page.evaluate(()=>history.state),null);
+});
+
+test("new chat keeps the same address across reload and offers a read-only retry after one minute",async t=>{
+  let visible=false;
+  const {page,calls}=await submitDelayedChat(t,()=>visible ? {json:head("首条消息已同步")} :
+    {status:404,json:{error:"找不到会话或附件"}},"checkQueue");
+  await page.getByText("等待电脑同步").waitFor();
+  assert.ok(!await page.evaluate(()=>JSON.stringify(history.state).includes("只发送一次")));
+  await page.reload();
+  await page.getByText("等待电脑同步").waitFor();
+  await page.evaluate(()=>{const now=Date.now();Date.now=()=>now+61000;});
+  await page.locator("#retry").waitFor();
+  assert.equal(new URL(page.url()).hash,"#"+two);
+  assert.match(await page.locator("#empty").innerText(),/无需重发/);
+  await shot(page,"new-chat-retry");
+  await page.locator("#text").fill("等待时写的草稿");
+  assert.ok(await page.locator("#send").isDisabled());
+  visible=true;
+  await page.locator("#retry").tap();
+  await page.getByText("首条消息已同步").waitFor();
+  assert.equal(await page.locator("#text").inputValue(),"等待时写的草稿");
+  assert.ok(await page.locator("#send").isEnabled());
+  visible=false;
+  await page.reload();
+  await page.locator('#chat[data-screen="missing"]').waitFor();
+  assert.equal(calls.filter(p=>p.startsWith("POST ")).length,1);
+});
+
+test("leaving a pending new chat discards its late 404",async t=>{
+  let release;
+  const delayed=new Promise(resolve=>{release=resolve;});
+  const {page,calls}=await submitDelayedChat(t,()=>delayed);
+  await page.waitForFunction(()=>document.querySelector("#refresh").disabled);
+  const response=page.waitForResponse(r=>r.url().endsWith(two));
+  await page.evaluate(id=>{location.hash=id;},one);
+  await page.getByText("行程已更新。").waitFor();
+  release({status:404,json:{error:"找不到会话或附件"}});
+  await (await response).finished();
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.equal(await page.locator("#progress").innerText(),"本轮已完成");
+  assert.equal(calls.filter(p=>p.startsWith("POST ")).length,1);
+});
+
 test("new independent chat works in an empty list, read-only cannot create",async t=>{
   for(const readOnly of [true,false]){
     const posts=[];

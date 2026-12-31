@@ -66,7 +66,7 @@ let csrf, scope, logged, hasApproval, approvalReady, readOnly = true, group = 0;
 let sid, nextList, nextPage, headTag, approvalTag, timer;
 let turns = new Map(), busyOlder = false, headBusy = false, listBusy = false, listLoaded = false;
 let lastStatus = "", lastActivity = 0, unchanged = 0, failures = 0, followUntil = 0;
-let justCreated = "", quickSyncUntil = 0;
+let openingSince = 0, quickSyncUntil = 0;
 let paused = false, renewEntry = false, refreshAgain = false, loaded = false, storageBlocked = false;
 let lastTop = 0, unseen = false, startupFailed = false;
 let offline = false, stale = false, listFailed = false;
@@ -2195,7 +2195,7 @@ async function openHome() {
     return chatScreen("empty");
   }
   const fallback=id===last && id!==latest?.id ? latest?.id : null;
-  openThread(id,fallback);
+  openThread(id,{fallback});
 }
 function openDrawer(drag=false) {
   if (wideChat()) { if (!railOpen) toggleRail(); return; }
@@ -2491,12 +2491,13 @@ document.addEventListener("touchend",event=>{
 },{passive:false});
 document.addEventListener("touchcancel",cancelDrawerSwipe);
 
-function openThread(id,fallback=null) {
+function openThread(id,{fallback=null,created=false}={}) {
   if (!sessionId.test(id) || !logged) return;
   closeDrawer();
   if (sid === id) return;
   if (drawerTab === "attention") drawerTab = "recent";
-  window.history.replaceState(null,"","#"+id);
+  // Keep the acknowledgement across reloads of this entry, without storing the message.
+  window.history.replaceState(created ? {newThread:id,createdAt:Date.now()} : null,"","#"+id);
   return navigate({fallback});
 }
 
@@ -2655,8 +2656,7 @@ $("createSubmit").onclick = async () => {
       }
       closePage("create",false);
       listLoaded = false;
-      justCreated = value.thread;
-      openThread(value.thread);
+      openThread(value.thread,{created:true});
     } else {
       panel.unlock = true;
       note = value.status === "missing" ? "还未查到回执，请先核对电脑或最近列表。" :
@@ -3840,7 +3840,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui43"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui44"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -7672,6 +7672,10 @@ function showHead(page) {
   mergeHead(page);
   loaded = true;
   if (first) {
+    if (openingSince) {
+      window.history.replaceState(null,"");
+      openingSince = 0;
+    }
     rememberThread(sid);
     resumeFallback=null;
   }
@@ -7810,11 +7814,14 @@ async function refresh() {
   } catch (err) {
     if (group !== current || offline || paused) return;
     stale = true;
-    // The new thread can take a moment to enter the account's desktop index.
-    // Retry only the read. The create request has already been acknowledged.
-    if (!loaded && err.status === 404 && Date.now() < quickSyncUntil) {
-      delay = 450;
-      progress("正在打开新会话","active");
+    // Desktop can accept the queue before its account index includes the first turn.
+    // Keep the acknowledged URL and retry only the read, never the submission.
+    if (!loaded && err.status === 404 && openingSince) {
+      const age = Date.now() - openingSince;
+      $("empty").textContent = "新会话已创建，无需重发。";
+      if (age >= 60000) return pauseFor(Error("暂时读不到新会话，请检查电脑上的 Codex 后重试。"));
+      delay = age < 3000 ? 450 : age < 10000 ? 1000 : 5000;
+      progress("等待电脑同步","active");
       return;
     }
     if (err.status === 404) {
@@ -7934,8 +7941,9 @@ async function navigate({missing=false,fallback=null}={}) {
   const id = location.hash.slice(1);
   sid = sessionId.test(id) ? id : null;
   resetNoteView();
-  quickSyncUntil = sid && sid === justCreated ? Date.now()+2500 : 0;
-  justCreated = "";
+  const entry = window.history?.state;
+  openingSince = sid && !readOnly && entry?.newThread === sid ? entry.createdAt : 0;
+  quickSyncUntil = openingSince ? openingSince+2500 : 0;
   notice();
   prepareDrawer();
   $("requests").replaceChildren(); $("approvalLogin").reset?.();
@@ -7951,7 +7959,7 @@ async function navigate({missing=false,fallback=null}={}) {
     return openHome();
   }
   chatScreen("thread");
-  $("title").textContent = threads.get(sid)?.title || "原会话";
+  $("title").textContent = threads.get(sid)?.title || (openingSince ? "新会话" : "原会话");
   $("continuous").hidden = !threads.get(sid)?.continuous;
   $("chatProject").textContent = projects.get(threads.get(sid)?.project) || "";
   $("chatProject").hidden = !$("chatProject").textContent;
