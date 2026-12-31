@@ -1199,8 +1199,11 @@ function inDrawerFolder(id) {
 function overview() {
   const show=updates && drawerTab!=="attention" && !$("search").value;
   $("filterThreads").hidden=!show;
-  $("overview").hidden=!show || $("filterThreads").ariaExpanded!=="true";
-  if (!show) return;
+  if (!show) {
+    $("search").placeholder="搜索项目或会话";
+    if (!$("overview").hidden) dismissActions();
+    return;
+  }
   const counts = {all:0};
   draftMatches.clear();
   for (const row of threads.values()) {
@@ -1212,6 +1215,10 @@ function overview() {
   }
   counts.draft=draftMatches.size;
   if (!counts[statusFilter]) statusFilter = "all";
+  const label=statusFilter==="all" ? "" : filters[statusFilter];
+  $("filterLabel").textContent=label;
+  $("filterThreads").ariaLabel=label ? "筛选会话状态，当前"+label : "筛选会话状态";
+  $("search").placeholder=label ? "搜索会话" : "搜索项目或会话";
   const box = $("filters");
   for (const [id,label] of Object.entries(filters)) {
     let button = box.querySelector('[data-filter="'+id+'"]');
@@ -1220,10 +1227,11 @@ function overview() {
       button.type = "button";
       button.dataset.filter = id;
       button.onclick = () => {
+        dismissActions(true);
+        if (statusFilter === id) return;
         statusFilter = id;
         renderList();
         drawerScroll().scrollTop = 0;
-        button.scrollIntoView({block:"nearest",inline:"nearest"});
       };
       box.append(button);
     }
@@ -1233,11 +1241,9 @@ function overview() {
   }
 }
 $("filterThreads").onclick=()=>{
-  const wasOpen=$("filterThreads").ariaExpanded==="true";
-  $("filterThreads").ariaExpanded=String(!wasOpen);
-  if (wasOpen) statusFilter="all";
-  renderList();
-  drawerScroll().scrollTop=0;
+  if (!$("overview").hidden) return dismissActions(true);
+  showActions("overview",$("filterThreads"));
+  $("filters").querySelector('[aria-pressed="true"]').focus({preventScroll:true});
 };
 
 // Appearance belongs to this browser. Drafts and selected files stay in memory.
@@ -1613,6 +1619,7 @@ function syncDesktop() {
   $("desktopReport").ariaExpanded=String(tool==="report");
   if (railOpen!==pin) {
     if (railOpen) {
+      if (inlineAction?.drawer) dismissActions();
       drawerTops.set(drawerTab,drawerScroll().scrollTop);
       if (!shareOp?.submitted) clearShareAction();
     }
@@ -1849,7 +1856,7 @@ function editFolder(folder,thread) {
   name.focus();
   name.select();
 }
-function folderOptions(folder) {
+function folderOptions(folder,trigger) {
   replySheet(folder.name,[
     replyButton("重命名文件夹",()=>editFolder(folder)),
     replyButton("删除文件夹",()=>{
@@ -1864,7 +1871,7 @@ function folderOptions(folder) {
       confirm.className="folder-delete";
       replySheet("删除「"+folder.name+"」？",[confirm,replyButton("取消",closeReply)],"里面的会话回到未归类，聊天记录和电脑项目都会保留。");
     })
-  ],"仅整理这个浏览器的会话列表。");
+  ],"仅整理这个浏览器的会话列表。",trigger);
 }
 function moveToFolder(id) {
   function choose(folder) {
@@ -1889,12 +1896,30 @@ function hasCreationTime() {
 function drawerOrder() {
   return shelf.sort==="createdAt" && hasCreationTime() ? "createdAt" : "updatedAt";
 }
-// Menus belong to their current view. Only one can be expanded, including
-// inside the drawer, where Escape first collapses the row and then goes back.
+// Drawer menus share one layer outside both scrolling lists. Keep the source
+// row visible, even when the panel grows or the on-screen keyboard appears.
 let inlineAction=null;
+function placeDrawerMenu() {
+  if (!inlineAction?.drawer) return;
+  const {panel,trigger}=inlineAction;
+  const layer=$("drawerActions"), bounds=layer.getBoundingClientRect();
+  const anchor=(trigger.closest(".thread-row") || trigger).getBoundingClientRect();
+  if (!anchor.width || !bounds.width) return;
+  const above=anchor.top-bounds.top-4, below=bounds.bottom-anchor.bottom-4;
+  const up=below<panel.scrollHeight+2 && above>below;
+  const room=Math.min(bounds.height,Math.max(0,up ? above : below));
+  // Align both list controls to the same edge. A narrow strip of the sort
+  // button would otherwise remain tappable behind the open filter.
+  const right=panel.id==="overview" ? bounds.right : Math.min(anchor.right,bounds.right);
+  const left=Math.max(0,right-bounds.left-panel.offsetWidth);
+  layer.style.setProperty("--menu-left",left+"px");
+  layer.style.setProperty("--menu-room",room+"px");
+  layer.dataset.above=String(up);
+}
 function hideActions(id,restore=false) {
   if (!inlineAction || inlineAction.panel.id!==id) return;
   const {panel,trigger}=inlineAction;
+  inlineAction.observer?.disconnect();
   inlineAction=null;
   watchBack();
   panel.hidden=true;
@@ -1912,25 +1937,38 @@ function dismissActions(restore=false) {
   if (panel.id==="renameDialog") closeRename();
 }
 function showActions(id,trigger=document.activeElement) {
-  const panel=$(id), slot=$(drawerOpen || (railOpen && $("drawer").contains(trigger)) ? "drawerActions" : "chatActions");
+  if (inlineAction?.panel.contains(trigger)) trigger=inlineAction.trigger;
+  const drawer=drawerOpen || (railOpen && $("drawer").contains(trigger));
+  const panel=$(id), slot=$(drawer ? "drawerActions" : "chatActions");
   if (inlineAction?.panel!==panel) {
     dismissActions();
     closeEditing();
-    inlineAction={panel,trigger};
+    inlineAction={panel,trigger,drawer};
     watchBack();
     slot.append(panel);
     panel.hidden=false;
     if (trigger?.getAttribute("aria-controls")===id) trigger.ariaExpanded="true";
+    if (drawer && globalThis.ResizeObserver) {
+      const observer=inlineAction.observer=new ResizeObserver(placeDrawerMenu);
+      observer.observe(slot);
+      observer.observe(panel);
+    }
   }
+  if (drawer) placeDrawerMenu();
   panel.scrollTop=0;
   panel.querySelector("button:enabled,input")?.focus({preventScroll:true});
-  panel.scrollIntoView({block:"nearest"});
+  if (!drawer) panel.scrollIntoView({block:"nearest"});
 }
 document.addEventListener("click",event=>{
   if (!inlineAction || heldTouch || event.defaultPrevented) return;
-  const {panel,trigger}=inlineAction;
+  const {panel,trigger,drawer}=inlineAction;
   if (panel.contains(event.target) || (trigger?.matches("button") && trigger.contains(event.target))) return;
   if (panel.id==="renameDialog" || panel.querySelector("#folderName")) return;
+  // A tap to dismiss must not switch chats or close the entire drawer.
+  if (drawer && event.target.closest(".thread,#drawerShade")) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
   dismissActions();
 },true);
 
@@ -1962,13 +2000,15 @@ $("sortMenu").onclick=event=>{
   locatedThread[drawerTab]=sid;
   saveShelf(true);
 };
-$("sortMenu").onkeydown=event=>{
+$("sortMenu").onkeydown=$("filters").onkeydown=event=>{
   if (!["ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Home","End"].includes(event.key)) return;
   event.preventDefault();
-  const items=[...$("sortMenu").querySelectorAll("button:enabled")];
+  const items=[...event.currentTarget.querySelectorAll("button:enabled:not([hidden])")];
+  const step=["ArrowDown","ArrowRight"].includes(event.key) ? 1 : -1;
   const next=event.key==="Home" ? items[0] : event.key==="End" ? items.at(-1) :
-    items.find(el=>el!==document.activeElement) || items[0];
+    items[(items.indexOf(document.activeElement)+step+items.length)%items.length];
   next.focus({preventScroll:true});
+  next.scrollIntoView({block:"nearest"});
 };
 $("drawerAdd").onclick=()=>editFolder();
 $("pinChat").onclick=()=>{
@@ -2064,8 +2104,8 @@ function bindHold(area,match,action,context=true) {
 bindHold($("drawer"),target=>target.closest("[data-thread],[data-folder]"),item=>{
   const row=threads.get(item.dataset.thread);
   const folder=shelf.folders.find(f=>f.id===item.dataset.folder);
-  if (row) openThreadMenu(row.id,row.title,item);
-  else if (folder) folderOptions(folder);
+  if (row) openThreadMenu(row.id,row.title,item.parentElement.querySelector(".thread-menu") || item);
+  else if (folder) folderOptions(folder,item);
 });
 function locateDrawerThread() {
   if (!$("drawer").open || !sid || locatedThread[drawerTab]===sid || $("search").value ||
@@ -2079,6 +2119,8 @@ function locateDrawerThread() {
 }
 function drawerPage(event) {
   const area=event.target;
+  if (inlineAction?.drawer && area.contains(inlineAction.trigger) &&
+      !inlineAction.panel.querySelector("input")) dismissActions();
   if (!$("drawer").open || drawerClosing || area!==drawerScroll() || !nextList || !listLoaded || listBusy || offline || paused ||
       document.hidden || $("search").value || drawerTab!=="recent" || area.scrollTop<1 ||
       area.scrollHeight-area.scrollTop-area.clientHeight>96 || $("listState").dataset.disconnected==="true") return;
@@ -2404,7 +2446,7 @@ document.addEventListener("touchstart",event=>{
   const inMap=$("findDialog").open && $("findDialog").dataset.mode==="map" && !!target.closest(".timeline");
   if (wideChat() || !logged || quotaPage || event.touches.length !== 1 || window.visualViewport?.scale > 1.05 ||
       (!inMap && !target.closest(drawerOpen ? "#drawer" : "#chat")) ||
-      target.closest("input,textarea,select,audio,video,.compare-stage,#documentViewer,#reportRestore") || window.getSelection()?.type === "Range") return;
+      target.closest("input,textarea,select,audio,video,.compare-stage,#documentViewer,#reportRestore,#drawerActions") || window.getSelection()?.type === "Range") return;
   const scroller = target.closest("pre,.table-wrap,.math-block,.math-inline,.picks,#drawerRail,#filters");
   const p = event.touches[0];
   if (scroller && scroller.scrollWidth > scroller.clientWidth+1) {
@@ -2740,7 +2782,7 @@ function openThreadMenu(id, title, trigger) {
   $("mapChat").hidden = $("findChat").hidden = sid !== id || !loaded;
   $("noteHere").hidden = wideChat() || drawerOpen || sid!==id || !loaded || !!editingNote || $("desktopNote").hidden;
   $("renameChat").hidden = readOnly;
-  $("copyStatus").textContent = "网页链接包含当前入口地址，不含配对码。";
+  $("copyStatus").textContent = trigger ? "" : "网页链接包含当前入口地址，不含配对码。";
   showActions("threadMenu",trigger || (drawerOpen ? document.activeElement : $("chatMenu")));
 }
 function refreshInterruption() {
@@ -2877,7 +2919,7 @@ $("renameForm").onsubmit = async event => {
 
 function refreshDraftLabel(id) {
   // Recount only on entering or leaving the draft set, never on every keystroke.
-  if (!$("overview").hidden && threads.has(id) && inDrawerFolder(id) && draftMatches.has(id)!==editableDraft(id)) {
+  if (!$("filterThreads").hidden && threads.has(id) && inDrawerFolder(id) && draftMatches.has(id)!==editableDraft(id)) {
     if (statusFilter==="draft") return renderList();
     overview();
   }
@@ -2895,6 +2937,8 @@ function drawerRowKey(row) {
 }
 function reorderList(top) {
   const scroll=drawerScroll();
+  const anchor=inlineAction?.drawer && inlineAction.panel.id==="threadMenu" && inlineAction.trigger;
+  const anchorTop=anchor && anchor.getBoundingClientRect().top;
   const move=(drawerOpen || railOpen) && $("drawer").open && !swipeStart && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   const positions=()=>{
     const visible=new Map(), box=scroll.getBoundingClientRect();
@@ -2908,6 +2952,7 @@ function reorderList(top) {
   const before=move && positions();
   renderList();
   if (top!=null) scroll.scrollTop=top;
+  if (anchor && (!anchor.isConnected || Math.abs(anchor.getBoundingClientRect().top-anchorTop)>1)) dismissActions();
   if (!before?.size) return;
   const after=positions();
   if ([...before.keys()].join() === [...after.keys()].join()) return;
@@ -2995,7 +3040,8 @@ function renderList() {
     more.setAttribute("aria-label","会话操作「"+row.title+"」");
     more.setAttribute("aria-controls","threadMenu");
     more.innerHTML = '<svg aria-hidden="true"><use href="#i-more"/></svg>';
-    more.onclick = () => openThreadMenu(row.id,row.title,more);
+    more.ariaExpanded="false";
+    more.onclick = () => inlineAction?.trigger===more ? dismissActions(true) : openThreadMenu(row.id,row.title,more);
     line.rowKey=key;
     line.append(button,more);
     return line;
@@ -3840,7 +3886,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui44"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui45"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -4888,12 +4934,12 @@ function closeReply() {
   $("replyOptions").replaceChildren();
   $("replyHint").textContent = $("replyTitle").textContent = "";
 }
-function replySheet(title,options,hint="") {
+function replySheet(title,options,hint="",trigger) {
   $("replyTitle").textContent = title;
   $("replyClose").ariaLabel = drawerOpen ? "关闭菜单" : "关闭回复操作";
   $("replyOptions").replaceChildren(...options);
   $("replyHint").textContent = hint;
-  showActions("replySheet");
+  showActions("replySheet",trigger);
 }
 $("replyClose").onclick = closeReply;
 function appendDraft(value) {

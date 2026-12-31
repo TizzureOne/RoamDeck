@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.2-ui44">
+  <link rel="stylesheet" href="/style.css?v=0.27.2-ui45">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.2-ui44" defer></script>
+  <script src="/app.js?v=0.27.2-ui45" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -412,6 +412,7 @@
           <svg aria-hidden="true"><use href="#i-search"/></svg>
           <input id="search" type="search" enterkeyhint="search" placeholder="搜索项目或会话" aria-label="搜索项目、会话或粘贴会话链接" autocomplete="off" maxlength="512">
           <button id="filterThreads" type="button" class="circle plain" aria-expanded="false" aria-controls="overview" aria-label="筛选会话状态" title="筛选会话状态" hidden>
+            <span id="filterLabel"></span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>
           </button>
           <button id="clearSearch" type="button" aria-label="清空搜索" class="circle plain" hidden>×</button>
@@ -426,10 +427,6 @@
           </div>
           <button type="button" id="drawerManage" class="plain circle" aria-label="会话排序" title="会话排序" aria-haspopup="menu" aria-expanded="false" aria-controls="sortMenu"><svg aria-hidden="true"><use href="#i-sort"/></svg></button>
         </div>
-        <div id="overview" hidden>
-          <div id="filters" role="group" aria-label="按任务状态筛选"></div>
-        </div>
-        <div id="drawerActions" class="inline-actions"></div>
         <p id="listState" role="status"></p>
         <div class="scroll-list" id="scrollList">
           <div id="threads"></div>
@@ -453,6 +450,11 @@
         <button id="logout" type="button" class="plain circle" title="退出登录" aria-label="退出登录" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-13 5 5-5 5m5-5H9"/></svg>
         </button>
+      </div>
+      <div id="drawerActions" class="inline-actions">
+        <section id="overview" hidden>
+          <div id="filters" role="group" aria-label="按任务状态筛选"></div>
+        </section>
       </div>
     </div>
   </dialog>

@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui44") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui45") format("woff");
   font-display: swap;
 }
 :root {
@@ -347,13 +347,15 @@ main:has(#login:not([hidden])) { padding: 6px 0 24px; min-height: min-content }
 #clearSearch,#filterThreads { position: absolute; right: 3px; inset-block: 0; margin-block: auto; font-size: 1.35rem }
 #filterThreads { color: var(--muted) }
 #filterThreads[aria-expanded=true] { color: var(--accent) }
+#filterLabel:empty { display: none }
+#filterThreads:has(#filterLabel:not(:empty)) {
+  width: auto; padding: 0 .65rem; gap: .22rem; border-radius: 22px;
+  color: var(--accent); font-size: .82rem; font-weight: 600;
+}
+#filterLabel:not(:empty) { background: var(--tint); border-radius: 1rem; padding: .22em .55em }
+.search:has(#filterThreads:not([hidden]) #filterLabel:not(:empty)) #search { padding-right: 6rem }
 #empty,#listState { color: var(--muted); overflow-wrap: anywhere; font-size: .9rem }
 #listState { margin-bottom: .7rem }
-#overview { display: flex; align-items: center; margin: 0 12px 6px }
-#filters { flex: 1; display: flex; gap: .2rem; min-width: 0; overflow-x: auto; scrollbar-width: none }
-#filters button { font-size: .82rem; border-radius: 22px; gap: .25rem; border: 0; background: transparent; padding: .45rem .54rem; white-space: nowrap; flex: none; color: var(--muted); font-variant-numeric: tabular-nums }
-#filters button:focus-visible { outline-offset: -3px }
-#filters [aria-pressed=true] { color: var(--accent); font-weight: 650; background: var(--tint) }
 #filters button[data-filter=attention]:not([aria-pressed=true]),.thread-meta .attention,.folder-head .attention { color: var(--warn); font-weight: 650 }
 .thread-meta .attention-mobile {
   background: color-mix(in srgb,var(--warn) 10%,transparent);
@@ -610,7 +612,7 @@ main .folder:has(.folder-head[aria-expanded=true]) { background: var(--surface) 
 .drawer-pins { min-width: 0 }
 #drawer .thread-row,#drawer .thread,#drawer .folder { background: none; border: 0; border-radius: 15px }
 #drawer .thread-row { position: relative; transition: background .14s var(--ease) }
-#drawer .thread-row:has([aria-current]) { background: var(--tint) }
+#drawer .thread-row:has([aria-current]),#drawer .thread-row:has(.thread-menu[aria-expanded=true]) { background: var(--tint) }
 #drawer .thread-row:not(:has([aria-current])):active { background: color-mix(in srgb,var(--soft) 80%,var(--bg)) }
 #drawer [aria-current] .thread-name { color: var(--accent); font-weight: 650 }
 #openDrawer { position: relative }
@@ -630,11 +632,12 @@ main .folder:has(.folder-head[aria-expanded=true]) { background: var(--surface) 
 #drawer .thread-meta .project-tag { max-width: 48% }
 #drawer .thread-menu { position: absolute; right: 2px; margin-right: 0; opacity: 0; pointer-events: none }
 #drawer .thread-row:focus-within .thread-menu { opacity: 1; pointer-events: auto }
-#drawer .thread-row:focus-within .thread { padding-right: 46px }
+/* Only a single-line title can give up width to the ellipsis without reflow. */
+#drawer .thread-meta,#drawer .thread-name:has(mark),#drawer .thread-row:focus-within .thread-name { margin-right: 33px }
 @media (hover:hover) {
   #drawer .thread-row:not(:has([aria-current])):hover { background: color-mix(in srgb,var(--soft) 72%,transparent) }
   #drawer .thread-row:hover .thread-menu { opacity: 1; pointer-events: auto }
-  #drawer .thread-row:hover .thread { padding-right: 46px }
+  #drawer .thread-row:hover .thread-name { margin-right: 33px }
 }
 #drawer .folder-head { padding: 0 12px; min-height: 48px }
 #drawer .folder-head::before { width: 17px; height: 15px; background: var(--muted) }
@@ -1302,24 +1305,36 @@ dialog:not(#viewer,#drawer)::backdrop { background: #060b2299 }
   padding: 0 .15rem .65rem; border-bottom: 1px solid var(--line);
   scrollbar-width: thin;
 }
-#drawerActions > section { margin-inline: .75rem; max-height: min(41dvh,21rem) }
+#drawerActions {
+  position: absolute; z-index: 3; pointer-events: none;
+  inset: max(8px,env(safe-area-inset-top)) 8px max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));
+}
+#drawerActions:not(:has(> section:not([hidden]))) { display: none }
+#drawerActions > section {
+  position: absolute; pointer-events: auto; left: var(--menu-left,0); bottom: 0;
+  width: min(12.5rem,100%); max-height: var(--menu-room,100%); margin: 0; padding: 5px;
+  border: 1px solid var(--line); border-radius: 16px; background: var(--surface);
+  box-shadow: 0 3px 8px #0c142417,0 12px 34px #0c142429;
+}
+#drawerActions[data-above=false] > section { top: calc(100% - var(--menu-room)); bottom: auto }
+#drawerActions[data-above=true] > section { bottom: calc(100% - var(--menu-room)) }
+#drawerActions :is(#renameDialog,#replySheet) { width: min(17rem,100%); padding: .75rem }
 .inline-actions .viewer-head { margin: 0 0 .2rem; gap: .25rem }
 .inline-actions .viewer-head h2 { font-size: .95rem }
 .inline-actions .viewer-head button { color: var(--muted) }
-#drawerActions #sortMenu { padding: 0 0 4px }
-#sortMenu [role=menu] { display: flex; gap: .2rem }
-#sortMenu button {
-  flex: 1; min-height: 44px; padding: 4px 2px; border: 0; border-radius: 10px;
-  background: none; font-weight: 500; font-size: .84rem; gap: .45rem;
+#drawerActions :is(#sortMenu,#overview) { width: min(10.5rem,100%) }
+:is(#filters,#sortMenu) button {
+  width: 100%; min-height: 44px; padding: 6px 12px; border: 0; border-radius: 10px;
+  justify-content: flex-start; background: none; font-size: .9rem; font-variant-numeric: tabular-nums;
 }
-#sortMenu button[aria-checked=true] { color: var(--accent); background: var(--tint); font-weight: 600 }
-#sortMenu button[aria-checked=true]::after {
-  content: ""; width: 7px; height: 13px; margin: -3px 4px 0 0;
+#sortMenu button[aria-checked=true],#filters button[aria-pressed=true] { color: var(--accent); background: var(--tint); font-weight: 600 }
+#sortMenu button[aria-checked=true]::after,#filters button[aria-pressed=true]::after {
+  content: ""; width: 7px; height: 13px; margin: -3px 4px 0 auto;
   border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
-#sortMenu button:focus-visible { outline-offset: -3px }
-#sortMenu button:enabled:active { background: var(--tint) }
-@media (hover:hover) { #sortMenu button:enabled:hover { background: var(--soft) } }
+#drawerActions button:focus-visible { outline-offset: -3px }
+#drawerActions button:enabled:active { background: var(--tint) }
+@media (hover:hover) { #drawerActions button:enabled:hover { background: var(--soft) } }
 #documentViewer[open] {
   display: flex; flex-direction: column; width: min(96vw,56rem);
   height: min(94dvh,calc(var(--view-height,100dvh) - .8rem)); max-height: none;
@@ -1526,8 +1541,23 @@ body.short #documentViewer[data-floating] .doc-foot { padding-block: 0 }
 }
 .thread-actions button svg { color: var(--accent); width: 1.05rem; height: 1.05rem }
 .thread-actions small { display: none }
-#drawerActions .thread-actions button,#drawerActions #organizeThread button { font-size: .8rem }
-#drawerActions #copyDeepLink svg { display: none }
+#drawerActions #threadMenu .viewer-head { position: absolute; top: 4px; right: 4px; padding: 0 }
+#drawerActions #menuHeading { display: none }
+#drawerActions #menuTitle {
+  margin: 0 42px 4px 0; padding: 0 0 0 10px; min-height: 44px;
+  font-size: .8rem; line-height: 1.55; align-content: center;
+}
+#drawerActions #organizeThread,#drawerActions .thread-actions { display: grid; grid-template-columns: 1fr; gap: 0; margin: 0 }
+#drawerActions #organizeThread { border-block: 1px solid var(--line); padding-block: 3px; margin-bottom: 3px }
+#drawerActions #threadMenu :is(.thread-actions,#organizeThread) button {
+  justify-content: flex-start; gap: .72rem; padding: 6px 12px;
+  font-size: .9rem; font-weight: 500; background: transparent; color: var(--ink); border-radius: 10px;
+}
+#drawerActions #threadMenu :is(.thread-actions,#organizeThread) button:is(:hover,:active,:focus-visible) { background: var(--soft) }
+#drawerActions #threadMenu :is(.thread-actions,#organizeThread) svg { color: var(--muted); width: 18px; height: 18px }
+#drawerActions #threadMenu .thread-actions #interrupt { color: var(--warn) }
+#drawerActions #copyStatus:empty { display: none }
+#drawerActions #copyStatus { padding: 0 .6rem .4rem }
 #threadMenu:has(#ignoreInterruption[hidden]):has(#interrupt[hidden]) #renameChat { grid-column: 1 / -1 }
 #threadMenu #interrupt { color: var(--warn) }
 #copyStatus { font-size: .84rem; color: var(--muted); margin-top: .48rem }
@@ -2098,7 +2128,7 @@ body[data-workspace]:not([data-side=""]) { padding-right: var(--tool-width) }
 [data-workspace] #drawer .thread-row { margin-inline: 9px }
 [data-workspace] #drawer .thread-row:hover { background: var(--soft) }
 [data-workspace] #drawer .thread-row:hover .thread-menu { opacity: 1; pointer-events: auto }
-[data-workspace] #drawer .thread-row:hover .thread { padding-right: 46px }
+[data-workspace] #drawer .thread-row:hover .thread-name { margin-right: 33px }
 [data-workspace] #drawer .thread-row:has(.thread[aria-current=page]) { background: var(--tint) }
 [data-workspace] #drawerFoot { padding-inline: 12px }
 [data-workspace] .timeline:has(#findDialog[open][data-mode=map]) { overflow: visible; touch-action: auto }

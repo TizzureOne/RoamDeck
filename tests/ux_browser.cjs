@@ -2368,6 +2368,115 @@ test("activity card shows only recorded steps when there is no summary",async t=
   assert.equal(calls.filter(x=>x.includes("/summary?")).length,0);
 });
 
+async function drawerMenuFixture(t,width,height) {
+  const tasks=["周末旅行计划","确认返程时间","整理上周的项目进度","沿湖步行路线","整理旅行照片","核对酒店预订","晚餐地点推荐","整理行程并导出一份方便在手机查看的清单"];
+  const data=Array.from({length:28},(_,i)=>({id:one.slice(0,-3)+String(i+1).padStart(3,"0"),
+    title:tasks[i%tasks.length],updatedAt:1777777777-i,createdAt:1700000000+i,
+    workState:["inProgress","completed","failed","completed"][i%4]}));
+  const {page,calls}=await mobile(t,{thread:one,width,height,touch:width<960,colorScheme:width===320?"dark":"light",api(path){
+    if(path==="/api/auth")return {json:{csrf:"fixture",updates:true,readOnly:false}};
+    if(path==="/api/threads")return {json:{threads:data,next:null}};
+  }});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  if(width<960)await showSidebar(page);
+  const list=page.locator("#scrollList");
+  await list.locator(".thread").first().waitFor();
+  const picker=page.locator("#picker");
+  const viewport=await picker.evaluate(el=>el.scrollHeight>el.clientHeight+1)?picker:list;
+  await viewport.evaluate(el=>el.scrollTop=208);
+  const geometry=()=>viewport.evaluate(el=>[el.scrollTop,el.clientHeight,el.getBoundingClientRect().top,
+    ...Array.from(el.querySelectorAll(".thread-row"),r=>r.getBoundingClientRect().top)]);
+  return {page,calls,list,geometry,data};
+}
+
+for(const [width,height] of [[320,568],[390,844],[1200,810]]) test("drawer context menu floats at its row without moving the list at "+width+"px",async t=>{
+  const {page,calls,list,geometry}=await drawerMenuFixture(t,width,height);
+  const target=list.locator(".thread-row").nth(7), item=target.locator(".thread"), menu=page.locator("#threadMenu");
+  const before=await geometry();
+  if(width<960)await longTouch(page,item,()=>menu.waitFor());
+  else { await target.hover();await target.locator(".thread-menu").click(); }
+  await shot(page,"row-menu-"+width);
+  assert.deepEqual(await geometry(),before);
+  const anchor=await target.boundingBox(),box=await menu.boundingBox(),panel=await page.locator("#drawerPanel").boundingBox();
+  assert.ok(box.x>=panel.x && box.x+box.width<=panel.x+panel.width && box.y>=0 && box.y+box.height<=height);
+  assert.ok(box.y>=anchor.y+anchor.height-1 || box.y+box.height<=anchor.y+1,JSON.stringify({anchor,box}));
+  assert.equal(await page.locator("#menuTitle").textContent(),await item.locator(".thread-name").textContent());
+  await page.keyboard.press("Escape");
+  await menu.waitFor({state:"hidden"});
+  assert.deepEqual(await geometry(),before);
+  await item.dispatchEvent("contextmenu");
+  await menu.waitFor();
+  await page.mouse.click(panel.x+22,anchor.y+anchor.height+20);
+  await menu.waitFor({state:"hidden"});
+  assert.ok(await page.locator("#drawer").isVisible());
+  assert.deepEqual(await geometry(),before);
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("drawer context menu keeps long search hits and their neighbours still through focus and a tap on more",async t=>{
+  const data=rows.map(row=>({...row,title:"周末出行沿湖步行路线和酒店",project:"work",continuous:true,attention:"computer"}));
+  const {page}=await mobile(t,{thread:one,width:320,height:700,api(path){
+    if(path==="/api/threads")return {json:{threads:data,sidebar:{projects:[{id:"work",name:"出行计划"}],sections:[]}}};
+  }});
+  await showSidebar(page);
+  await page.locator("#search").fill("周末");
+  await page.locator(".thread-row mark").first().waitFor();
+  const more=page.locator(".thread-menu").first(), second=page.locator(".thread-row").nth(1);
+  const before=await second.boundingBox();
+  await more.focus();
+  assert.deepEqual(await second.boundingBox(),before);
+  await more.tap();
+  await page.locator("#threadMenu").waitFor();
+  assert.deepEqual(await second.boundingBox(),before);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await second.boundingBox(),before);
+  assert.equal(await page.locator("#search").inputValue(),"周末");
+});
+
+test("drawer context menu never stays over a different row after scrolling or a list refresh",async t=>{
+  const {page,calls,list,data}=await drawerMenuFixture(t,390,844);
+  const menu=page.locator("#threadMenu"), target=page.locator('[data-thread="'+data[7].id+'"]');
+  await target.dispatchEvent("contextmenu");
+  await menu.waitFor();
+  await list.evaluate(el=>el.scrollTop+=80);
+  await menu.waitFor({state:"hidden"});
+  await target.dispatchEvent("contextmenu");
+  await menu.waitFor();
+  data[7].title="电脑上刚刚改过的标题";
+  await page.evaluate(()=>list(false,true));
+  await target.filter({hasText:data[7].title}).waitFor();
+  assert.ok(await menu.isHidden());
+  assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("drawer filter and sort open over the list, preserving scroll and selection until a different choice",async t=>{
+  const {page,geometry,list}=await drawerMenuFixture(t,390,844);
+  const filter=page.locator("#filterThreads"), selected=page.locator('[data-filter="inProgress"]');
+  const before=await geometry();
+  await filter.tap();
+  await shot(page,"filter-menu");
+  assert.deepEqual(await geometry(),before);
+  await page.keyboard.press("Escape");
+  assert.ok(await page.locator("#overview").isHidden());
+  await page.locator("#drawerManage").tap();
+  assert.deepEqual(await geometry(),before);
+  await page.keyboard.press("Escape");
+  await filter.tap();
+  await selected.tap();
+  assert.equal(await filter.getAttribute("aria-expanded"),"false");
+  assert.match(await filter.innerText(),/进行中/);
+  assert.equal(await list.locator(".thread").count(),7);
+  await shot(page,"filter-applied");
+  await filter.tap();
+  await filter.tap();
+  assert.equal(await list.locator(".thread").count(),7);
+  await filter.tap();
+  await page.locator('[data-filter="all"]').tap();
+  assert.equal(await list.locator(".thread").count(),28);
+});
+
 test("drawer sort stays by its button, does not move on reselect and returns straight to the same list",async t=>{
   const data=Array.from({length:18},(_,i)=>({id:one.slice(0,-3)+String(i+1).padStart(3,"0"),
     title:"周末路线 "+(i+1),updatedAt:1777777777-i,createdAt:1700000000+i}));
@@ -4569,6 +4678,7 @@ test("foreground list discovers work, opens collapsed matches and clears complet
   for(let i=0;i<16;i++)assert.ok(await tick()<=10000);
   data.threads[1].workState="completed";revision++;
   await tick();
+  await page.locator("#filterThreads").tap();
   assert.ok(await filter.isHidden());
   assert.equal(await page.locator('[data-filter="completed"]').innerText(),"已完成 1");
   assert.equal(await page.locator(".group-head").getAttribute("aria-expanded"),"false");
@@ -4601,6 +4711,7 @@ test("project overview filters pending work, remembers scroll and never asks for
     assert.equal(await page.evaluate(()=>window.permissionAttempts),1);
   }
   await page.locator("#watchClose").tap();
+  await page.locator("#filterThreads").tap();
   await page.locator('[data-filter="failed"]').tap();
   assert.equal(await page.locator(".thread").count(),1);
   assert.match(await page.locator(".thread-name").innerText(),/步行距离/);
@@ -5278,16 +5389,19 @@ test("dismiss one interruption across list and chat, restore it, and alert on th
   await interrupted.dispatchEvent("contextmenu");
   await shot(page,"ignore-interruption");
   await toggle.tap();
+  await page.locator("#filterThreads").tap();
   assert.equal(await stopped.innerText(),"已中断 1");
   assert.deepEqual(await order(),[two]);
   await all.tap();
   assert.deepEqual(await order(),[two,one]);
+  await page.locator("#filterThreads").tap();
   assert.equal(await page.locator('[data-filter="completed"]').isHidden(),true);
   index[0].updatedAt++;
   index[0].title="已改名的会话";
   await page.reload();
   await showSidebar(page,{filters:true});
   assert.equal(await stopped.innerText(),"已中断 1");
+  await page.locator("#filterThreads").tap();
   await page.locator('[data-thread="'+one+'"]').tap();
   await page.locator("#progress").getByText("空闲").waitFor();
   await page.getByText("第一轮记录仍在。").waitFor();
@@ -5303,7 +5417,7 @@ test("dismiss one interruption across list and chat, restore it, and alert on th
   index[0].interruptedTurn="stop-2";
   await page.locator("#refresh").tap();
   await page.getByText("本轮已中断").waitFor();
-  await showSidebar(page);
+  await showSidebar(page,{filters:true});
   await stopped.waitFor();
   assert.equal(await stopped.innerText(),"已中断 2");
   assert.equal(calls.some(s=>!s.startsWith("GET ")),false);
@@ -5326,10 +5440,12 @@ test("dismissing the last interruption returns to all and synchronizes with anot
   await stopped.tap();
   await page.locator(".thread").dispatchEvent("contextmenu");
   await page.locator("#ignoreInterruption").tap();
+  await page.locator("#filterThreads").tap();
   assert.ok(await stopped.isHidden());
   assert.equal(await page.locator('[data-filter="all"]').getAttribute("aria-pressed"),"true");
   assert.equal(await page.locator(".thread:visible").count(),2);
   assert.equal(await page.locator('[data-filter="attention"]').innerText(),"待处理 1");
+  await page.locator("#filterThreads").tap();
   await page.locator('[data-thread="'+two+'"]').dispatchEvent("contextmenu");
   assert.ok(await page.locator("#ignoreInterruption").isHidden());
   await page.locator("#menuClose").tap();
@@ -5339,6 +5455,7 @@ test("dismissing the last interruption returns to all and synchronizes with anot
   await chat.locator("#progress",{hasText:"空闲"}).waitFor();
   await chat.locator("#chatMenu").tap();
   await chat.locator("#ignoreInterruption").tap();
+  await page.locator("#filterThreads").tap();
   await stopped.waitFor();
   assert.equal(await stopped.innerText(),"已中断 1");
 });
@@ -8314,8 +8431,9 @@ test("folder filters count only that folder, drafts overlap work states and sear
   }});
   const filter=name=>page.locator('[data-filter="'+name+'"]'), ids=()=>page.locator(".thread").evaluateAll(els=>els.map(el=>el.dataset.thread));
   await page.locator("#text").fill("查一下沿湖的日落时间");
-  await showSidebar(page,{filters:true});
+  await showSidebar(page);
   await page.locator('[data-folder="'+folder+'"]').tap();
+  await page.locator("#filterThreads").tap();
   await shot(page,"folder-counts");
   assert.equal(await filter("all").innerText(),"全部 2");
   assert.equal(await filter("inProgress").innerText(),"进行中 1");
@@ -8329,15 +8447,17 @@ test("folder filters count only that folder, drafts overlap work states and sear
   await page.locator("#clearSearch").tap();
   assert.deepEqual(await ids(),[one]);
   await page.locator('[data-folder="unfiled"]').tap();
+  await page.locator("#filterThreads").tap();
   assert.equal(await filter("all").innerText(),"全部 4");
   assert.ok(await filter("draft").isHidden());
   await filter("failed").tap();
   assert.deepEqual(await ids(),[two]);
   await page.locator('[data-folder="'+folder+'"]').tap();
+  await page.locator("#filterThreads").tap();
   await filter("draft").tap();
   await page.locator('[data-thread="'+one+'"]').tap();
   await page.locator("#text").fill("");
-  await showSidebar(page);
+  await showSidebar(page,{filters:true});
   assert.equal(await filter("all").getAttribute("aria-pressed"),"true");
   assert.ok(await filter("draft").isHidden());
   assert.equal((await ids()).length,2);
@@ -8359,7 +8479,7 @@ test("draft filter tracks attachment-only drafts and excludes submissions awaiti
   await page.locator(".thread").tap();
   await page.locator("#send").tap();
   await page.locator("#unlock").waitFor();
-  await showSidebar(page);
+  await showSidebar(page,{filters:true});
   assert.ok(await draft.isHidden());
   assert.equal(await page.locator(".draft-label").innerText(),"待核对");
   assert.equal(calls.filter(s=>s.endsWith("/send")).length,1);
@@ -8565,6 +8685,7 @@ for (const switched of [false,true]) test("a failed send while reading "+(switch
     await page.locator("#send").tap();
     await showSidebar(page,{filters:true});
     if (switched) {
+      await page.locator("#filterThreads").tap();
       await page.locator('[data-thread="'+two+'"]').tap();
       await page.waitForURL("**/#"+two);
       await showSidebar(page,{filters:true});
@@ -8601,6 +8722,7 @@ test("draft filter follows another tab's pending and rejected submissions withou
   try {
     await other.locator("#send").evaluate(button=>button.click());
     await label.filter({hasText:"待核对"}).waitFor();
+    await page.locator("#filterThreads").tap();
     assert.ok(await draft.isHidden());
   } finally { finish(); }
   await label.filter({hasText:"有草稿"}).waitFor();
