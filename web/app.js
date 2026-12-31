@@ -874,13 +874,34 @@ function windowLabel(minutes) {
   if (minutes % 1440 === 0) return minutes / 1440 + " 天";
   return minutes % 60 === 0 ? minutes / 60 + " 小时" : minutes + " 分钟";
 }
+function showCredits(row, data) {
+  row.replaceChildren();
+  row.hidden = !("credits" in data);
+  if (row.hidden) return;
+  const credits = data.credits, raw = credits?.balance;
+  let full = credits?.unlimited ? "不限额" : credits?.available ? "有可用积分" : "暂不可用";
+  let short = credits?.available ? "可用" : full;
+  if (typeof raw === "string" && /^[0-9]+(?:\.[0-9]+)?$/.test(raw)) {
+    const [whole, fraction] = raw.split(".");
+    full = whole.replace(/\B(?=(\d{3})+(?!\d))/g,",") + (fraction ? "."+fraction : "");
+    const value = Number(raw);
+    if (value >= 100000) short = "≈"+value.toLocaleString("zh-CN",{notation:"compact",maximumFractionDigits:1});
+    else if (value > 0 && value < 1) short = "<1";
+    else short = fraction ? "≈"+Math.round(value).toLocaleString("zh-CN") : full;
+  }
+  row.append(node("h3","额外积分"),node("strong",full));
+  if (credits?.checkedAt) row.append(node("small","漫游终端查询 · "+localTime(credits.checkedAt)));
+  return {full,short};
+}
+
 function displayQuota(data) {
   const rows = $("quotaRows"), button = $("quotaButton");
+  const credits = showCredits($("quotaCredits"),data);
   rows.replaceChildren();
   let lowest = null;
   for (const item of data.windows) {
     const line = node("section"), heading = node("h3");
-    const label = item.name + " · " + windowLabel(item.minutes);
+    const label = (credits && item.name==="Codex" ? "套餐" : item.name) + " · " + windowLabel(item.minutes);
     heading.append(node("span",label), node("strong",item.remaining+"%"));
     const meter = node("progress");
     meter.max = 100; meter.value = item.remaining;
@@ -890,12 +911,15 @@ function displayQuota(data) {
     rows.append(line);
     if (item.name === "Codex" && (!lowest || item.remaining < lowest.remaining)) lowest = item;
   }
-  button.textContent = data.restricted ? "使用受限" : lowest ? "剩余 " + lowest.remaining + "%" : "额度";
+  const plan = data.restricted ? (credits ? "套餐受限" : "使用受限") :
+    lowest ? (credits ? "套餐剩余 " : "剩余 ") + lowest.remaining + "%" : "额度";
+  if (credits) button.replaceChildren(node("span",plan),node("small","积分 "+credits.short));
+  else button.textContent = plan;
   button.dataset.warn = String(data.restricted || !!lowest && lowest.remaining <= 10);
-  button.ariaLabel = data.restricted ? "使用受限，查看额度详情" :
-    "剩余额度详情" + (lowest ? "，"+windowLabel(lowest.minutes)+"剩余 "+lowest.remaining+"%" : "");
+  button.ariaLabel = "剩余额度详情，" + (lowest && !data.restricted ? windowLabel(lowest.minutes) : "") +
+    plan + (credits ? "，额外积分 "+credits.full : "");
   $("quotaWarning").textContent = data.restricted ? "当前常规用量受限，请在桌面查看账号状态。" :
-    !data.windows.length ? "当前账号未提供可显示的额度。" : "";
+    !data.windows.length ? "当前账号未提供套餐余量。" : "";
   $("quotaState").textContent = quotaSource(data);
 }
 function quotaSource(data) {
@@ -949,7 +973,8 @@ function selectPeriod(index) {
   const trend = data.source === "desktop" ? data.trends?.[index] : null;
   quotaIndex = index;
   Array.from($("quotaPeriods").children).forEach((button,i)=>button.setAttribute("aria-pressed",String(i === index)));
-  $("quotaPeriod").textContent = item.name + " · " + windowLabel(item.minutes) + "剩余";
+  const label = "credits" in data && item.name==="Codex" ? "套餐" : item.name;
+  $("quotaPeriod").textContent = label + " · " + windowLabel(item.minutes) + "剩余";
   $("quotaPercent").textContent = item.remaining+"%";
   $("quotaBalance").dataset.warn = String(data.restricted || item.remaining <= 10);
   $("quotaMeter").value = item.remaining;
@@ -980,16 +1005,22 @@ function selectPeriod(index) {
 function displayOverview(data) {
   if (!data.windows.length) {
     clearQuota("使用受限，当前账号未提供可显示的额度。");
-    return;
+    if (!data.credits) return;
   }
   const old = quotaData?.windows[quotaIndex];
   quotaData = data;
   $("overviewState").textContent = quotaSource(data);
   $("overviewState").dataset.warn = "false";
   $("quotaContent").hidden = false;
+  showCredits($("overviewCredits"),data);
+  $("quotaBalance").hidden = $("quotaTrend").hidden = !data.windows.length;
   const choices = $("quotaPeriods");
   choices.replaceChildren();
   choices.hidden = data.windows.length < 2;
+  if (!data.windows.length) {
+    $("overviewState").textContent = data.restricted ? "当前常规用量受限。" : "当前账号未提供套餐余量。";
+    return;
+  }
   data.windows.forEach((item,i) => {
     const label = (item.name === "Codex" ? "" : item.name+" · ") + windowLabel(item.minutes);
     const button = node("button",label+"  "+item.remaining+"%");
@@ -1015,6 +1046,10 @@ function clearQuota(message = "") {
   $("quotaButton").ariaLabel = "剩余额度详情";
   $("quotaButton").dataset.warn = "false";
   $("quotaContent").hidden = true;
+  for (const id of ["quotaCredits","overviewCredits"]) {
+    $(id).replaceChildren();
+    $(id).hidden = true;
+  }
   $("quotaMeter").value = 0;
   for (const id of ["quotaRows","quotaPeriods","quotaPlot"]) $(id).replaceChildren();
   for (const id of ["quotaWarning","quotaPeriod","quotaPercent","quotaLeft","quotaWhen",
@@ -1094,7 +1129,7 @@ function tickQuota(expires) {
     refreshQuota();
     return;
   }
-  if (quotaData) $("quotaLeft").textContent = quotaCountdown(quotaData.windows[quotaIndex].resetsAt);
+  if (quotaData?.windows.length) $("quotaLeft").textContent = quotaCountdown(quotaData.windows[quotaIndex].resetsAt);
   quotaClock = setTimeout(()=>tickQuota(expires),quotaData ? Math.min(60000,delay) : delay);
 }
 
@@ -1110,8 +1145,9 @@ async function refreshQuota(manual = false) {
     const route = page && quotaOverview ? "/api/quota/overview" : "/api/quota";
     const {value} = await api(route + (manual && quotaOverview ? "?refresh=1" : ""));
     if (!active()) return;
-    const expires = Math.min(value.checkedAt+360,...value.windows.map(w=>w.resetsAt || Infinity))*1000;
-    if ((!value.windows.length && !value.restricted) || !(expires > Date.now())) throw Error();
+    const expires = Math.min(value.checkedAt+360,(value.credits?.checkedAt || Infinity)+360,
+      ...value.windows.map(w=>w.resetsAt || Infinity))*1000;
+    if ((!value.windows.length && !value.restricted && !value.credits) || !(expires > Date.now())) throw Error();
     if (page) displayOverview(value);
     else displayQuota(value);
     quotaTime = Date.now();
@@ -3957,7 +3993,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui48"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui49"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);

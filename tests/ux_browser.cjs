@@ -1250,7 +1250,7 @@ test("mark all read includes filtered conversations, preserves drafts and reques
   const three=one.slice(0,-1)+"3", now=Math.floor(Date.now()/1000);
   const {page,calls}=await mobile(t,{thread:one,width:320,height:710,api(path){
     if(path==="/api/auth") return {json:quotaSession()};
-    if(path==="/api/quota") return {json:quotaSample()};
+    if(path==="/api/quota") return {json:{...quotaSample(),credits:{balance:"12345.6789",checkedAt:now}}};
     if(path==="/api/threads") return {json:{threads:[{...rows[0],updatedAt:now-600},
       {...rows[1],updatedAt:now,replyAt:stage?now:now-480,replyTurn:stage?"reply-"+stage:"old",attention:"question"},
       {id:three,title:"明天的安排",updatedAt:now-60,replyAt:stage?now-60:now-540,replyTurn:stage?"other":"first"}]}};
@@ -1269,7 +1269,13 @@ test("mark all read includes filtered conversations, preserves drafts and reques
   await mark.waitFor();
   assert.equal(await dots.count(),2);
   await checkTouchTargets(mark);
-  await page.waitForFunction(()=>document.getElementById("quotaButton").textContent==="剩余 22%");
+  await page.locator("#quotaButton").filter({hasText:"积分"}).waitFor();
+  for (const width of [375,390,412,320]) {
+    await page.setViewportSize({width,height:710});
+    await page.evaluate(()=>document.documentElement.dataset.drawerWidth="74");
+    assert.ok(await page.locator("#quotaButton").evaluate(b=>b.scrollWidth<=b.clientWidth+1 &&
+      [...b.children].every(line=>line.clientHeight<=parseFloat(getComputedStyle(line).lineHeight)+1)),String(width));
+  }
   assert.ok(await mark.evaluate(b=>b.getBoundingClientRect().left>=document.getElementById("quotaButton").getBoundingClientRect().right));
   await shot(page,"mark-all-read");
   await page.locator("#search").fill("明天");
@@ -3804,6 +3810,102 @@ function quotaSample() {
   return {source:"desktop",restricted:false,checkedAt:now,windows,trends};
 }
 
+test("phone credits stay separate from plan windows and clear on failure and logout",async t=>{
+  let balance="12345.6789", restricted=false, failure=false, noWindows=false;
+  const {page,calls}=await mobile(t,{thread:one,direct:true,width:360,height:720,api(path){
+    if(path==="/api/auth") return {json:{...quotaSession(),approval:false,approvalLogin:false,
+      pairedUntil:undefined,deviceUntil:Math.floor(Date.now()/1000)+3600,trusted:true}};
+    if(path.startsWith("/api/quota")){
+      if(failure) return {status:503,json:{error:"unavailable"}};
+      const data=quotaSample();
+      data.windows[1].remaining=8;
+      if(noWindows) data.windows=data.trends=[];
+      data.restricted=restricted;
+      data.credits=balance===null ? null : {balance,checkedAt:data.checkedAt};
+      return {json:data};
+    }
+  }});
+  await showSidebar(page);
+  const button=page.locator("#quotaButton"), detail=page.locator("#quotaCredits");
+  await button.filter({hasText:"积分"}).waitFor();
+  assert.match(await button.innerText(),/套餐剩余 8%[\s\S]*积分 ≈12,346/);
+  assert.equal(await button.getAttribute("data-warn"),"true");
+  await shot(page,"credits-drawer");
+  await button.tap();
+  await detail.waitFor();
+  assert.match(await detail.innerText(),/额外积分[\s\S]*12,345\.6789/);
+  assert.deepEqual(await page.locator("#quotaRows progress").evaluateAll(ps=>ps.map(p=>p.value)),[68,8,3]);
+  await shot(page,"credits-details");
+  await page.locator("#quotaOpen").tap();
+  const card=page.locator("#overviewCredits");
+  await card.waitFor();
+  assert.match(await card.innerText(),/12,345\.6789/);
+  assert.equal(await page.locator("#quotaPercent").innerText(),"8%");
+  assert.equal(await page.locator("#quotaPeriods button").count(),3);
+  await page.locator("#quotaPeriods button").first().tap();
+  assert.equal(await page.locator("#quotaPercent").innerText(),"68%");
+  assert.match(await card.innerText(),/12,345\.6789/);
+  await shot(page,"credits-overview");
+  const refresh=async()=>{
+    await page.locator("#overviewRefresh").tap();
+    await page.locator("#overviewRefresh:enabled").waitFor({state:"attached"});
+  };
+  balance="0";
+  await refresh();
+  assert.equal(await card.locator("strong").innerText(),"0");
+  balance="0.000012";
+  restricted=true;
+  await refresh();
+  assert.equal(await card.locator("strong").innerText(),"0.000012");
+  assert.ok(await page.locator("#quotaRestriction").isVisible());
+  noWindows=true;
+  await refresh();
+  assert.equal(await card.locator("strong").innerText(),"0.000012");
+  assert.equal(await page.locator("#quotaPercent").textContent(),"");
+  assert.equal(await page.locator("#quotaPlot svg").count(),0);
+  noWindows=false;
+  balance=null;
+  await refresh();
+  assert.match(await card.innerText(),/暂不可用/);
+  assert.doesNotMatch(await card.innerText(),/0\.000012/);
+  failure=true;
+  await refresh();
+  assert.equal(await card.textContent(),"");
+  assert.equal(await detail.textContent(),"");
+  failure=false;balance="42.5";
+  await refresh();
+  page.once("dialog",dialog=>dialog.accept());
+  await page.locator("#quotaLogout").tap();
+  await page.locator("#login").waitFor();
+  assert.equal(await card.textContent(),"");
+  assert.ok(calls.filter(v=>v.includes("/api/quota")).every(v=>v.startsWith("GET ")));
+});
+
+test("phone credits distinguish tiny, unavailable and unlimited balances on a narrow drawer",async t=>{
+  let credits={balance:"0.4"};
+  const {page}=await mobile(t,{thread:one,width:320,height:640,colorScheme:"dark",api(path){
+    if(path==="/api/auth") return {json:{...quotaSession(),approval:false}};
+    if(path==="/api/quota") return {json:{...quotaSample(),credits}};
+  }});
+  await showSidebar(page);
+  const button=page.locator("#quotaButton");
+  await button.filter({hasText:"积分 <1"}).waitFor();
+  for(const [next,short,full] of [
+    [{balance:"0"},"0","0"], [{unlimited:true},"不限额","不限额"],
+    [{available:true},"可用","有可用积分"], [null,"暂不可用","暂不可用"],
+    [{balance:"1234567.123456"},"≈123.5万","1,234,567.123456"]
+  ]){
+    await button.tap();
+    credits=next;
+    await page.locator("#quotaRefresh").tap();
+    await page.locator("#quotaRefresh:enabled").waitFor();
+    assert.equal(await page.locator("#quotaCredits strong").innerText(),full);
+    await page.locator("#quotaClose").tap();
+    assert.equal(await button.locator("small").innerText(),"积分 "+short);
+    assert.ok(await button.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  }
+});
+
 test("quota bookmark fetches only auth and overview, including reconnect, visibility and login",async t=>{
   let authorized=false;
   const {page,calls}=await mobile(t,{thread:"quota",api(path){
@@ -3965,14 +4067,17 @@ test("quota bookmark denies a read-only device and ignores a late response after
 test("quota layouts fit at 320, 360, 390, 412 and desktop widths in light and dark themes",async t=>{
   const {page,calls}=await mobile(t,{thread:"quota",api(path){
     if (path==="/api/auth") return {json:quotaSession()};
-    if (path==="/api/quota/overview") return {json:quotaSample()};
+    if (path==="/api/quota/overview") {
+      const data=quotaSample();
+      return {json:{...data,credits:{balance:"12345.678901",checkedAt:data.checkedAt}}};
+    }
   }});
   await page.locator("#quotaPlot svg").waitFor();
   for (const width of [320,360,390,412,1024]) for (const colorScheme of ["light","dark"]) {
     await page.emulateMedia({colorScheme});
     await page.setViewportSize({width,height:width===320 ? 568 : 844});
     await page.evaluate(()=>document.fonts.ready);
-    const clipped=await page.evaluate(()=>["html","body","#quotaPage","#quotaPeriods","#quotaBalance","#quotaTrend"]
+    const clipped=await page.evaluate(()=>["html","body","#quotaPage","#quotaPeriods","#quotaBalance","#overviewCredits","#quotaTrend"]
       .filter(s=>{const el=document.querySelector(s);return el.scrollWidth>el.clientWidth+1;}));
     assert.deepEqual(clipped,[],width+" "+colorScheme);
     await shot(page,"quota-"+width+"-"+colorScheme);

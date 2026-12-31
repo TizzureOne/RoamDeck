@@ -27,6 +27,7 @@ from preview import PLAYABLE, RestrictedDocument, Unavailable, asset_signature, 
 from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
 from native import Native, NativeError, NativeReader, NotSent, input_parts
+from quota_bridge import login_state
 from sidebar import _recent_lines, creation_projects, history_prefix, label, lifecycle, session_log, sidebar, work_status
 from sync_view import Updates, encoded
 from vendor.bridge_auth import Auth, LoginRejected, password_record
@@ -93,6 +94,71 @@ def read_only_allows(method, path, query):
 
 def action_key(sid, fp):
     return str(uuid.uuid5(uuid.UUID(sid), 'respond:' + fp))
+
+
+def credit_view(snapshot):
+    """Keep only a displayable Codex balance. Never forward a raw billing record."""
+    buckets = snapshot.get('rateLimitsByLimitId') or {}
+    if not isinstance(buckets, dict):
+        return
+    bucket = buckets.get('codex', snapshot.get('rateLimits'))
+    if not isinstance(bucket, dict) or bucket.get('limitId') not in (None, 'codex'):
+        return
+    credits = bucket.get('credits')
+    if not isinstance(credits, dict):
+        return
+    if credits.get('unlimited') is True:
+        return {'unlimited':True}
+    balance = credits.get('balance')
+    if isinstance(balance, str) and re.fullmatch(r'[0-9]{1,18}(?:\.[0-9]{1,18})?', balance):
+        whole, _, fraction = balance.partition('.')
+        amount = (whole.lstrip('0') or '0') + '.' + fraction
+        return {'balance':amount.rstrip('0').rstrip('.')}
+    if balance is None and credits.get('hasCredits') is True:
+        return {'available':True}
+
+
+def phone_quota(native, overview, refresh):
+    """Pair the existing usage/trend snapshot with separately timed, same-account credits."""
+    state = login_state(native.executable) if isinstance(native, Native) else None
+    fetch = native.quota_overview if overview else native.quota
+    view = fetch(refresh=True) if refresh else fetch()
+    if not state:
+        return view
+    # The desktop trend feed deliberately excludes balances. Reuse one private
+    # account read across the drawer, detail page and concurrent phone tabs.
+    with native.quota_lock:
+        if state != login_state(native.executable):
+            raise NativeError('额度暂时不可用')
+        account = native.quota_account
+        if not account:
+            return view
+        if state != native.quota_state:
+            raise NativeError('额度暂时不可用')
+        cached = getattr(native, 'phone_credits', None)
+        if cached and cached[:2] == (state, account) and time.monotonic() < cached[2]:
+            credits = cached[3]
+        else:
+            reader = NativeReader(native.executable)
+            reader.timeout = 5
+            try:
+                data = reader._call('account/rateLimits/read', {'excludeResetCreditDetails':True})
+            except (NativeError, OSError):
+                data = {}
+            finally:
+                reader.close()
+            if state != login_state(native.executable):
+                raise NativeError('额度暂时不可用')
+            owner = data.get('accountId') if isinstance(data,dict) else None
+            credits = None
+            if isinstance(owner, str) and owner and reader.codex_home:
+                if hashlib.sha256(owner.encode()).hexdigest() != account or Path(reader.codex_home) != state[1]:
+                    raise NativeError('额度暂时不可用')
+                credits = credit_view(data)
+                if credits:
+                    credits['checkedAt'] = int(time.time())
+            native.phone_credits = (state, account, time.monotonic()+30, credits)
+        return {**view, 'credits':credits}
 
 
 def preview_project_roots(app):
@@ -827,9 +893,8 @@ class Handler(BaseHTTPRequestHandler):
                         and (not overview or flags.get('quotaOverview')))
             if not allowed(session):
                 return self.reply(403, {'error':'此设备无权查看额度'})
-            fetch = app.native.quota_overview if overview else app.native.quota
             try:
-                result = fetch(refresh=True) if url.query else fetch()
+                result = phone_quota(app.native, overview, bool(url.query))
             except (NativeError, OSError, KeyError, ValueError, TypeError, AttributeError):
                 result = None
             fresh = app.auth.get(token, client)

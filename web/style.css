@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui48") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui49") format("woff");
   font-display: swap;
 }
 :root {
@@ -206,6 +206,14 @@ input::placeholder,textarea::placeholder { color: var(--muted); opacity: 1 }
 #quotaReset { display: grid; gap: .12rem; text-align: right }
 #quotaLeft { color: var(--ink); font-size: .94rem; font-weight: 550 }
 #quotaRestriction { margin-top: .72rem; font-size: .87rem }
+.credit-row {
+  display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: .18rem .6rem;
+  padding: .85rem 1rem; margin-top: .8rem; background: var(--tint); border-radius: 14px;
+}
+.credit-row h3 { font-weight: 550; font-size: .96rem }
+.credit-row strong { text-align: right; overflow-wrap: anywhere; color: var(--accent); font-size: 1.2rem; font-variant-numeric: tabular-nums }
+.credit-row small { grid-column: 1/-1; color: var(--muted); font-size: .8rem }
+#quotaCredits { margin-bottom: .5rem }
 #quotaTrend { margin-top: .8rem }
 #quotaLegend { display: flex; gap: .75rem; color: var(--muted); font-size: .78rem }
 #quotaLegend span::before { content: ""; display: inline-block; width: 1.2rem; border-top: 2px solid var(--accent); vertical-align: middle; margin: 0 .32rem .15rem 0 }
@@ -656,10 +664,21 @@ main .folder:has(.folder-head[aria-expanded=true]) { background: var(--surface) 
 #drawerStatus #quotaButton::before { content: ""; width: 7px; height: 7px; background: var(--good); border-radius: 50%; box-shadow: 0 0 0 3px color-mix(in srgb,var(--good) 18%,transparent) }
 #drawerStatus #quotaButton[data-warn=true] { color: var(--warn); box-shadow: none }
 #drawerStatus #quotaButton[data-warn=true]::before { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb,var(--warn) 18%,transparent) }
+#drawerStatus #quotaButton:has(small) {
+  display: grid; gap: 2px; justify-items: start; justify-content: start; line-height: 1.35;
+  white-space: normal; text-align: left; padding: 3px 0; overflow-wrap: anywhere;
+}
+#drawerStatus #quotaButton:has(small)::before { display: none }
+#quotaButton small { font-size: 12px; color: var(--muted); font-weight: 500 }
 #drawerAlert { font-size: 12px; color: var(--warn) }
 #markAllRead { flex: none; color: var(--accent); background: var(--tint); font-size: 14px; font-weight: 600; padding-inline: 9px }
 @media (max-width: 374px) {
   #drawer #drawerFoot:has(#markAllRead:not([hidden])) { padding-inline: 8px; gap: 2px }
+}
+@media (max-width: 430px) {
+  #drawer #drawerFoot:has(#quotaButton small):has(#markAllRead:not([hidden])) { padding-inline: 8px; gap: 2px }
+  #drawerFoot:has(#quotaButton small) #markAllRead { padding-inline: 4px }
+  #drawerFoot:has(#markAllRead:not([hidden])) #quotaButton:has(small) { font-size: 12px }
 }
 @media (max-width:365px) {
   #drawer #drawerTabs { gap: 1px; padding-inline: 9px }

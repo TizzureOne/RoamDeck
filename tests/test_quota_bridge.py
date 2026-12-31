@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from desktop_smoke import Gateway, Phone, password_record
-from mobile import read_only_allows
+from mobile import credit_view, phone_quota, read_only_allows
 from native import Native, NativeError, NativeReader, quota_view
 from quota_bridge import phone_view, read_snapshot, same_windows
 
@@ -37,6 +37,25 @@ def snapshot():
 
 
 class ContractTests(unittest.TestCase):
+    def test_credit_view_only_exports_the_codex_balance(self):
+        basic = {'balance':'12345.6789000000','hasCredits':True,'unlimited':False,'id':'private'}
+        direct = {'credits':basic, 'private':'private'}
+        other = {'limitId':'other','credits':dict(basic,balance='999')}
+        self.assertEqual(credit_view({'rateLimits':direct}),{'balance':'12345.6789'})
+        self.assertEqual(credit_view({'rateLimits':other,'rateLimitsByLimitId':{'codex':direct}}),
+                         {'balance':'12345.6789'})
+        self.assertIsNone(credit_view({'rateLimits':other}))
+        self.assertIsNone(credit_view({'rateLimits':direct,'rateLimitsByLimitId':{'codex':{}}}))
+        def view(**changes):
+            return credit_view({'rateLimits':{'credits':{**basic,**changes}}})
+        self.assertEqual(view(balance='0.0000',hasCredits=False),{'balance':'0'})
+        self.assertEqual(view(balance='0.0000001'),{'balance':'0.0000001'})
+        self.assertEqual(view(unlimited=True),{'unlimited':True})
+        self.assertEqual(view(balance=None),{'available':True})
+        self.assertIsNone(view(balance=None,hasCredits=False))
+        for value in [True, -1, 'private', '1e6', '9'*200, '3\n', '1.0 USD', '1,000']:
+            self.assertIsNone(view(balance=value))
+
     def test_shared_examples(self):
         path = Path(__file__).parent/'fixtures'/'quota-views.json'
         for name, data, restricted, windows in json.loads(path.read_text(encoding='utf-8')):
@@ -140,6 +159,7 @@ class NativeTests(unittest.TestCase):
         self.addCleanup(self.native.close)
         self.calls = 0
         self.account = 'alpha'
+        self.balance = '12345.6700'
         self.used = 23
         self.local = snapshot()
         self.marker = marker()
@@ -149,12 +169,67 @@ class NativeTests(unittest.TestCase):
             self.assertEqual((method,params),('account/rateLimits/read',{'excludeResetCreditDetails':True}))
             reader.codex_home = str(self.home)
             data = raw(self.account,self.used)
+            if self.balance is not None:
+                data['rateLimits']['credits']={'balance':self.balance,'hasCredits':self.balance!='0',
+                                                'unlimited':False,'id':'private'}
             data['rateLimits']['primary']['resetsAt'] = self.local['windows'][0]['resetsAt']
             return data
 
+        self.rpc = query
         self.enterContext(patch.object(NativeReader,'_call',query))
         self.read = self.enterContext(patch('native.read_snapshot',
             side_effect=lambda overview:(self.marker,phone_view(self.local,overview))))
+
+    def test_credit_timeout_only_hides_the_balance(self):
+        self.native.quota()
+        with patch.object(NativeReader,'_call',side_effect=NativeError('private')) as request:
+            view=phone_quota(self.native,True,False)
+            self.assertEqual(view['trends'],self.local['trends'])
+            self.assertIsNone(view['credits'])
+            self.assertNotIn('private',repr(view))
+            self.assertIsNone(phone_quota(self.native,False,False)['credits'])
+            request.assert_called_once()
+
+    def test_credit_lookup_rejects_switched_account_or_login(self):
+        self.native.quota()
+        self.account='beta'
+        with self.assertRaises(NativeError):
+            phone_quota(self.native,True,False)
+        self.account='alpha'
+        def switch(reader,method,params):
+            self.login.write_text('switched in flight')
+            return self.rpc(reader,method,params)
+        with patch.object(NativeReader,'_call',switch), self.assertRaises(NativeError):
+            phone_quota(self.native,True,False)
+
+    def test_phone_credits_match_the_account_and_keep_the_desktop_chart(self):
+        self.local['credits']={'balance':'999999'}
+        data=phone_quota(self.native,False,False)
+        self.assertEqual(data['credits']['balance'],'12345.67')
+        self.assertEqual(data['source'],'desktop')
+        self.assertNotIn('private',repr(data))
+        first_calls=self.calls
+        overview=phone_quota(self.native,True,False)
+        self.assertEqual(overview['credits'],data['credits'])
+        self.assertEqual(overview['trends'],self.local['trends'])
+        self.assertEqual(self.calls,first_calls)
+        self.read.side_effect=lambda _:None
+        native=phone_quota(self.native,True,False)
+        self.assertEqual(native['source'],'native')
+        self.assertEqual(native['credits'],data['credits'])
+        self.assertNotIn('trends',native)
+        self.login.write_text('other user')
+        self.account='beta'
+        self.balance='0'
+        self.assertEqual(phone_quota(self.native,False,True)['credits']['balance'],'0')
+
+    def test_credit_refresh_never_reuses_a_missing_balance(self):
+        self.assertIn('credits',phone_quota(self.native,False,False))
+        self.balance=None
+        with patch('time.monotonic',return_value=time.monotonic()+31):
+            data=phone_quota(self.native,True,False)
+            self.assertIsNone(data['credits'])
+            self.assertIn('trends',data)
 
     def test_only_first_connection_calls_cli_then_disable_and_recover(self):
         self.assertEqual(self.native.quota()['source'],'desktop')
