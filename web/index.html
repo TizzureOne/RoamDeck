@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.2-ui46">
+  <link rel="stylesheet" href="/style.css?v=0.27.2-ui47">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.2-ui46" defer></script>
+  <script src="/app.js?v=0.27.2-ui47" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -515,9 +515,13 @@
       <button type="button" id="createClose" class="plain circle" aria-label="返回"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
       <h2 id="createTitle">新建会话</h2>
     </div>
-    <label for="createProject">工作位置</label>
+    <label for="createProject">所属项目</label>
     <select id="createProject" aria-describedby="createLocation"></select>
-    <p id="createLocation"></p>
+    <div id="createRootField" hidden>
+      <label for="createRoot">工作目录</label>
+      <select id="createRoot" aria-describedby="createLocation"></select>
+    </div>
+    <p id="createLocation" aria-live="polite"></p>
     <label for="createText">首条消息</label>
     <input hidden multiple type="file" id="firstFiles" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.markdown,.csv,.tsv,.log,.json,.yaml,.yml">
     <div id="firstTools" class="draft-tools"></div>

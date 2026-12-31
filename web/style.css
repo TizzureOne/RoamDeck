@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui46") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui47") format("woff");
   font-display: swap;
 }
 :root {
@@ -407,7 +407,8 @@ body:has(> .task-page:not([hidden])) {
 #watchDialog #watchToggle:disabled { color: var(--muted) }
 .new-chat.plain { justify-content: start; color: var(--accent); font-size: .87rem }
 #createDialog label { display: block; font-size: .9rem; font-weight: 600; margin-bottom: .3rem }
-#createProject { width: 100%; text-overflow: ellipsis }
+#createDialog select { text-overflow: ellipsis; min-height: 44px }
+#createRootField { margin-top: .65rem }
 #createText {
   display: block; height: calc(var(--input-height,64px) + 36px); min-height: 58px;
   max-height: max(58px,calc(var(--view-height,100dvh) * .36)); resize: vertical;

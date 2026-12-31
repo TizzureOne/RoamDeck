@@ -4874,7 +4874,8 @@ test("new project thread uses the server reference, checks lost reply and never 
   await showSidebar(page,{projects:true});
   await page.locator(".new-chat").first().tap();
   await page.locator("#createText").fill("帮我列一个行程");
-  await page.waitForFunction(()=>document.querySelector("#createProject").value==="0".repeat(64));
+  await page.waitForFunction(()=>document.querySelector("#createRoot").value==="0".repeat(64));
+  assert.ok(await page.locator("#createRoot").isHidden());
   assert.match(await page.locator("#createLocation").innerText(),/沿用.*项目文件夹/);
   await page.locator("#createSubmit").tap();
   await page.getByRole("button",{name:"核对上次提交"}).waitFor();
@@ -4889,6 +4890,74 @@ test("new project thread uses the server reference, checks lost reply and never 
   assert.equal(posts[0].text,"帮我列一个行程");
 });
 
+test("new chat lists each project once and targets its own folder even when two projects share roots",async t=>{
+  const index=projectIndex(), posts=[], reads=[];
+  const entries=[
+    ["trail","旅行计划","1 · 旅行计划"],["trail","旅行计划","2 · 相册整理"],
+    ["photo","相册整理","1 · 旅行计划"],["photo","相册整理","2 · 相册整理"]
+  ].map(([project,name,folder],i)=>({project,name,folder,projectKey:String(i+1).repeat(64)}));
+  const {page}=await mobile(t,{last:one,width:360,height:720,api(path,req,url){
+    if(path==="/api/threads")return {json:index};
+    if(path==="/api/skills"){reads.push(url.searchParams.get("projectKey"));return {json:{skills:skillRows}};}
+    if(path.endsWith("/new")&&req.method()==="GET")return {json:{projects:entries}};
+    if(path.endsWith("/new")){posts.push(req.postDataJSON());return {json:{status:"accepted",thread:two}};}
+  }});
+  await showSidebar(page,{projects:true});
+  await page.locator('.folder:has([data-project="trail"]) .new-chat').tap();
+  const project=page.locator("#createProject"), root=page.locator("#createRoot");
+  await page.locator("#createProject:enabled").waitFor();
+  assert.deepEqual(await project.locator("option").allTextContents(),["不选项目 · 新文件夹","旅行计划","相册整理"]);
+  assert.equal(await project.locator("option:checked").innerText(),"旅行计划");
+  assert.deepEqual(await root.locator("option").allTextContents(),["旅行计划","相册整理"]);
+  assert.equal(await root.inputValue(),entries[0].projectKey);
+  await shot(page,"project-own-folder");
+  await project.selectOption({label:"相册整理"});
+  assert.equal(await root.inputValue(),entries[3].projectKey);
+  await page.locator("#createText").fill("检查目录");
+  await page.locator("#firstAdd").tap();
+  await page.locator("#chatSkill").tap();
+  await page.locator(".skill-row").first().tap();
+  await page.locator("#skillApply").tap();
+  assert.deepEqual(reads,[entries[3].projectKey]);
+  await root.selectOption({label:"旅行计划"});
+  assert.equal(await page.locator("#firstSkills button").count(),0);
+  await page.locator("#createClose").tap();
+  await page.locator("#newChat").tap();
+  await page.locator("#createProject:enabled").waitFor();
+  assert.equal(await project.locator("option:checked").innerText(),"相册整理");
+  assert.equal(await root.inputValue(),entries[2].projectKey);
+  assert.match(await page.locator("#createLocation").innerText(),/相册整理.*旅行计划/);
+  await shot(page,"project-other-folder");
+  await page.locator("#createSubmit").tap();
+  await page.waitForURL("**/#"+two);
+  assert.deepEqual(posts.map(p=>p.projectKey),[entries[2].projectKey]);
+});
+
+test("identical project and folder names do not merge destinations or guess a directory",async t=>{
+  const entries=["one","one","two"].map((project,i)=>({
+    project,name:"旅行计划",folder:i<2 ? (i+1)+" · 旅行计划" : undefined,projectKey:String(i+1).repeat(64)
+  }));
+  const {page}=await mobile(t,{width:320,height:568,api(path){
+    if(path.endsWith("/new"))return {json:{projects:entries}};
+  }});
+  await page.locator("#navNew").tap();
+  const project=page.locator("#createProject"),root=page.locator("#createRoot");
+  await project.selectOption({index:1});
+  assert.equal(await project.locator("option").count(),3);
+  assert.equal(new Set(await project.locator("option").allTextContents()).size,3);
+  assert.equal(await root.inputValue(),"");
+  assert.deepEqual(await root.locator("option").allTextContents(),["请选择工作目录","旅行计划（目录 1）","旅行计划（目录 2）"]);
+  await page.locator("#createText").fill("核对路线");
+  assert.ok(await page.locator("#createSubmit").isDisabled());
+  await root.selectOption(entries[1].projectKey);
+  assert.ok(await page.locator("#createSubmit").isEnabled());
+  await project.selectOption({index:2});
+  assert.ok(await root.isHidden());
+  assert.equal(await root.inputValue(),entries[2].projectKey);
+  await project.selectOption("standalone");
+  assert.equal(await root.inputValue(),"standalone");
+});
+
 test("new chat from recent, search and project with two roots opens the created conversation once",async t=>{
   const index=projectIndex(), posts=[];
   const entries=["手机版","桌面版"].map((folder,i)=>({name:"旅行计划",project:"trail",folder,projectKey:String(i+1).repeat(64)}));
@@ -4899,17 +4968,19 @@ test("new chat from recent, search and project with two roots opens the created 
   }});
   await showSidebar(page,{projects:true});
   await page.locator(".new-chat").first().tap();
-  await page.waitForFunction(()=>document.querySelector("#createProject").options.length===4);
+  await page.locator("#createRoot:visible").waitFor();
+  assert.deepEqual(await page.locator("#createProject option").allTextContents(),["不选项目 · 新文件夹","旅行计划"]);
+  assert.equal(await page.locator("#createRoot").inputValue(),"");
   await page.locator("#createText").fill("规划第二天的路线");
   assert.ok(await page.locator("#createSubmit").isDisabled());
-  await page.locator("#createProject").selectOption(entries[1].projectKey);
+  await page.locator("#createRoot").selectOption(entries[1].projectKey);
   await page.locator("#createClose").tap();
   await page.locator("#drawerRecent").tap();
   await page.locator("#search").fill("计划");
   await shot(page,"new-chat");
   await page.locator("#newChat").tap();
   await page.waitForFunction(()=>!document.querySelector("#createSubmit").disabled);
-  assert.equal(await page.locator("#createProject").inputValue(),entries[1].projectKey);
+  assert.equal(await page.locator("#createRoot").inputValue(),entries[1].projectKey);
   assert.equal(await page.locator("#createText").inputValue(),"规划第二天的路线");
   await shot(page,"new-chat-project");
   await page.locator("#createSubmit").evaluate(b=>{b.click();b.click();});
@@ -4935,7 +5006,8 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
     }
   }});
   await page.locator("#navNew").tap();
-  await page.locator("#createProject").selectOption(projectKey);
+  await page.locator("#createProject").selectOption({label:"旅行计划"});
+  await page.locator("#createRoot").selectOption(projectKey);
   await page.locator("#createText").fill("帮我安排周末的行程");
   await page.locator("#createModel").tap();
   await page.locator("#tierChoice input").first().waitFor({state:"attached"});
@@ -4960,7 +5032,7 @@ test("new chat keeps model, effort, speed and project on rejection, and can foll
   assert.equal(posts[0].projectKey,projectKey);
   await page.locator("#createClose").tap();
   await page.locator("#navNew").tap();
-  await page.waitForFunction(key=>document.querySelector("#createProject").value===key,projectKey);
+  await page.waitForFunction(key=>document.querySelector("#createRoot").value===key,projectKey);
   assert.equal(await page.locator("#createText").inputValue(),posts[0].text);
   await page.locator("#firstTune").tap();
   await page.locator("#tierChoice input[value=priority]").waitFor({state:"attached"});
@@ -7757,7 +7829,7 @@ test("first draft dollar picker respects the selected project and never submits 
   await page.locator("#createProject:enabled").waitFor();
   await field.fill("请检查 $");
   await matches.first().waitFor();
-  await page.locator("#createProject").selectOption(ref);
+  await page.locator("#createProject").selectOption({label:"样例"});
   assert.ok(await page.locator("#skillSuggest").isHidden());
   await field.fill("请检查 $发布");
   await matches.first().waitFor();
@@ -8253,7 +8325,7 @@ test("mobile skills in new conversations follow the chosen project, reset on cha
   await page.locator(".skill-row").nth(1).tap();
   await page.locator("#skillApply").tap();
   assert.equal(await page.locator("#firstSkills button").count(),1);
-  await page.locator("#createProject").selectOption(ref);
+  await page.locator("#createProject").selectOption({label:"示例项目"});
   assert.equal(await page.locator("#firstSkills button").count(),0);
   await page.locator("#firstAdd").tap();
   await page.locator("#chatSkill").tap();
@@ -8376,7 +8448,7 @@ test("first draft keeps its exact project with just an attachment and never sile
     }
     if(path.endsWith("/new"))return {json:{projects:entries}};
   }});
-  const select=page.locator("#createProject"), submit=page.locator("#createSubmit");
+  const select=page.locator("#createRoot"), submit=page.locator("#createSubmit");
   const open=async button=>{
     await button.tap();
     await page.locator("#createProject:enabled").waitFor();
@@ -8385,6 +8457,8 @@ test("first draft keeps its exact project with just an attachment and never sile
   const trail=page.locator('.folder:has([data-project="trail"]) .new-chat');
   const general=page.locator("#newChat");
   await open(trail);
+  assert.equal(await select.inputValue(),"");
+  await select.selectOption(root);
   assert.equal(await select.inputValue(),root);
   await page.locator("#firstFiles").setInputFiles({name:"沿湖路线.txt",mimeType:"text/plain",buffer:Buffer.from("walk")});
   await page.locator("#createClose").tap();
@@ -8410,6 +8484,8 @@ test("first draft keeps its exact project with just an attachment and never sile
   assert.ok(await submit.isDisabled());
   assert.match(await page.locator("#firstPicks").innerText(),/沿湖路线/);
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  await page.locator("#createProject").selectOption({label:"旅行计划"});
+  assert.ok(await submit.isDisabled());
   await select.selectOption(other);
   await submit.tap();
   await page.waitForURL("**/#"+two);
@@ -8446,7 +8522,7 @@ test("first draft survives typing while projects load and a lost lookup never re
   unavailable=false;
   await page.locator("#newChat").tap();
   await page.locator("#createProject:enabled").waitFor();
-  assert.equal(await page.locator("#createProject").inputValue(),root);
+  assert.equal(await page.locator("#createRoot").inputValue(),root);
   assert.equal(await page.locator("#createText").inputValue(),"保留这个计划和路线");
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
 });
@@ -8703,7 +8779,7 @@ test("oversized first message converts only on request, keeps the project and ne
   }});
   const field=page.locator("#createText"), btn=page.locator("#firstToFile"), submit=page.locator("#createSubmit");
   await page.locator("#navNew").tap();
-  await page.locator("#createProject").selectOption(root);
+  await page.locator("#createProject").selectOption({label:"旅行计划"});
   await field.fill("字".repeat(15999)+"🌏");
   assert.ok(await btn.isHidden());
   assert.ok(await submit.isEnabled());
@@ -8736,7 +8812,7 @@ test("oversized first message converts only on request, keeps the project and ne
   await page.locator("#createClose").tap();
   await page.locator("#navNew").tap();
   await page.locator("#createProject:enabled").waitFor();
-  assert.equal(await page.locator("#createProject").inputValue(),root);
+  assert.equal(await page.locator("#createRoot").inputValue(),root);
   await page.locator("#firstPicks").getByRole("button",{name:/长文本\.txt\s*还原正文/}).tap();
   assert.equal(await field.inputValue(),text);
   await btn.tap();
@@ -8759,7 +8835,7 @@ test("checking another tab's new conversation leaves this page's original projec
     return {json:{projects:[{name:"旅行计划",project:"trail",projectKey}]}};
   }});
   await page.locator("#navNew").tap();
-  await page.locator("#createProject").selectOption(projectKey);
+  await page.locator("#createProject").selectOption({label:"旅行计划"});
   await page.locator("#createText").fill("甲页的行程草稿");
   await page.locator("#firstFiles").setInputFiles({name:"路线.txt",mimeType:"text/plain",buffer:Buffer.from("draft")});
   await page.locator("#createClose").tap();
@@ -8775,7 +8851,7 @@ test("checking another tab's new conversation leaves this page's original projec
   await page.waitForURL("**/#"+two);
   await page.locator("#navNew").tap();
   await page.locator("#createProject:enabled").waitFor();
-  assert.equal(await page.locator("#createProject").inputValue(),projectKey);
+  assert.equal(await page.locator("#createRoot").inputValue(),projectKey);
   assert.equal(await page.locator("#createText").inputValue(),"甲页的行程草稿");
   assert.match(await page.locator("#firstPicks").innerText(),/路线\.txt/);
   assert.deepEqual(posts.map(body=>body.text),["乙页的独立任务"]);
@@ -8849,7 +8925,7 @@ test("a new draft waiting for another tab's receipt reloads projects when the ot
     if(path.endsWith("/new"))return {json:{projects:[{name:"旅行计划",project:"trail",projectKey}]}};
   }});
   await page.locator("#navNew").tap();
-  await page.locator("#createProject").selectOption(projectKey);
+  await page.locator("#createProject").selectOption({label:"旅行计划"});
   await page.locator("#createText").fill("暂存的要求");
   await page.locator("#createClose").tap();
   const other=await page.context().newPage();
@@ -8860,7 +8936,7 @@ test("a new draft waiting for another tab's receipt reloads projects when the ot
   await page.getByRole("button",{name:"核对上次提交"}).waitFor();
   await other.evaluate(()=>localStorage.removeItem("neko.mobile.pending.new"));
   await page.locator("#createProject:enabled").waitFor();
-  assert.equal(await page.locator("#createProject").inputValue(),projectKey);
+  assert.equal(await page.locator("#createRoot").inputValue(),projectKey);
   assert.equal(await page.locator("#createText").inputValue(),"暂存的要求");
   assert.ok(await page.locator("#createSubmit").isEnabled());
   assert.ok(!calls.some(s=>s.startsWith("POST ")));

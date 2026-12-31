@@ -284,7 +284,7 @@ function chooseSkill(panel,skill) {
   if (panel!==suggestion || panel.group!==group) return;
   const {field,key,project,start,end,term}=panel;
   const here=skillShortcut(field);
-  if (readOnly || field.readOnly || (project ? !creating || project!==$("createProject").value : sid!==key) ||
+  if (readOnly || field.readOnly || (project ? !creating || project!==$("createRoot").value : sid!==key) ||
       here?.start!==start || here.end!==end || here.term!==term) return closeSuggest();
   closeSuggest();
   field.setRangeText("",start,end,"end");
@@ -319,7 +319,7 @@ function renderSuggestions() {
   highlightSkill(0);
 }
 async function suggestSkills(key,event) {
-  const first=key==="new", field=$(first?"createText":"text"), project=first ? $("createProject").value : null;
+  const first=key==="new", field=$(first?"createText":"text"), project=first ? $("createRoot").value : null;
   if (event?.isComposing) return;
   const match=event && skillShortcut(field);
   if (!match || !key || readOnly || !logged || field.readOnly || offline || document.activeElement!==field ||
@@ -476,7 +476,7 @@ async function fetchSkills() {
 }
 function openSkills(key) {
   const first=key==="new", field=$(first?"createText":"text");
-  const project=first ? $("createProject").value : null;
+  const project=first ? $("createRoot").value : null;
   if (!key || readOnly || !logged || field.readOnly || (first && (!project || creating?.loading))) return;
   if (!toggleTool("skillDialog",$(first?"firstAdd":"addContent"),first)) return;
   skillPanel={key,project,field,group,selected:new Map((pickedSkills.get(key)||[]).map(s=>[s.id,s]))};
@@ -486,7 +486,7 @@ function openSkills(key) {
 function applySkills() {
   const panel=skillPanel;
   if (!panel || panel.group!==group || panel.field.readOnly || readOnly ||
-      (panel.project ? panel.project!==$("createProject").value || !creating : sid!==panel.key)) return;
+      (panel.project ? panel.project!==$("createRoot").value || !creating : sid!==panel.key)) return;
   const {key}=panel;
   selectSkills(key,[...panel.selected.values()]);
   skillCounts();
@@ -721,6 +721,8 @@ function showLogin(expired) {
   creating = newSelection = modelPanel = null; newLocation = newDraft = $("createText").value = "";
   newLive = false;
   $("createProject").replaceChildren();
+  $("createRoot").replaceChildren();
+  $("createRootField").hidden=true;
   $("newChat").hidden = true;
   clearTimeout(listTimer);
   alerts = updates = false;
@@ -2565,13 +2567,49 @@ function openThread(id,{fallback=null,created=false}={}) {
 }
 
 let filingNew=null;
+// A project owns the conversation. Only a specific root's key can fetch skills or start it.
+function showCreateRoots() {
+  const project=$("createProject").value, select=$("createRoot");
+  const roots=creating.projects.get(project) || [];
+  select.replaceChildren();
+  $("createRootField").hidden=roots.length<2 && !roots[0]?.folder;
+  if (project==="standalone") {
+    select.add(new Option("新文件夹","standalone"));
+    return;
+  }
+  if (!roots.length) return;
+  const saved=roots.find(item=>item.projectKey===newLocation);
+  const matches=roots.filter(item=>item.folder===item.name);
+  const target=saved || ($("createRootField").hidden ? roots[0] : matches.length===1 ? matches[0] : null);
+  if (!target) {
+    const hint=new Option("请选择工作目录","");
+    hint.disabled=true;
+    select.add(hint);
+  }
+  for (const item of roots) select.add(new Option(item.label,item.projectKey));
+  select.value=target?.projectKey || "";
+}
+
+function createLocationText() {
+  const key=$("createRoot").value;
+  if (key==="standalone") return "将在电脑的「文档 / Codex / RoamDeck」下新建文件夹。要沿用已有目录，请选择项目。";
+  const roots=creating.projects.get($("createProject").value);
+  if (!roots) return "选好工作位置后再发送。";
+  if (!key) return "请选择这次会话要使用的文件夹。";
+  if ($("createRootField").hidden) return "沿用电脑上的项目文件夹，只新建会话。";
+  const item=roots.find(row=>row.projectKey===key);
+  if (item.label===item.name) return "已选与项目同名的文件夹。";
+  return "会话归入「"+item.name+"」，在「"+item.label+"」中工作。";
+}
+
 async function newDialog(project = "") {
   if (readOnly || !logged || quotaPage || creating?.busy) return;
   const pending = pendingId("new");
   const folder=(drawerOpen || railOpen || taskPage?.drawer) && shelf.folders.some(f=>f.id===drawerTab) ? drawerTab : null;
-  const panel = creating = {group, folder, project, waiting:!!pending, busy:false, loading:!pending, unlock:false, error:""};
+  const panel = creating = {group, folder, project, projects:new Map(), waiting:!!pending, busy:false, loading:!pending, unlock:false, error:""};
   const select = $("createProject");
   select.replaceChildren(new Option(pending ? "正在核对的会话" : "正在读取项目…",""));
+  showCreateRoots();
   $("createText").value = newDraft;
   const resume=!!newDraft || hasSkills("new") || hasFiles("new");
   if (!resume) { newLocation=""; newSelection=null; newLive=false; }
@@ -2588,44 +2626,56 @@ async function newDialog(project = "") {
     panel.error = "未能读取项目。可关闭后重试，或手动选择独立会话。";
   }
   select.replaceChildren(new Option("不选项目 · 新文件夹","standalone"));
-  const names = new Map();
+  const names = new Map(), projects=panel.projects;
   for (const item of entries) {
-    const title = item.name + (item.folder ? " / "+item.folder : "");
-    names.set(title,(names.get(title) || 0)+1);
+    const id="p:"+item.project;
+    if (!projects.has(id)) {
+      projects.set(id,[]);
+      names.set(item.name,(names.get(item.name) || 0)+1);
+    }
+    // The bridge prefixes multi-root folder names with their desktop position.
+    const folder=(item.folder || "").replace(/^\d+ · /,"");
+    projects.get(id).push({...item,folder,label:folder || item.name});
   }
-  for (const item of entries) {
-    const title = item.name + (item.folder ? " / "+item.folder : "");
-    select.add(new Option(title+(names.get(title)>1 ? " · "+item.project.slice(-6) : ""),item.projectKey));
+  let previous;
+  for (const [id,roots] of projects) {
+    const {name,project}=roots[0];
+    const title=name+(names.get(name)>1 ? " · "+project.slice(-6) : "");
+    select.add(new Option(title,id));
+    for (const [i,item] of roots.entries()) {
+      if (roots.some(other=>other!==item && other.folder===item.folder)) item.label+="（目录 "+(i+1)+"）";
+      if (item.projectKey===newLocation) previous={id,text:"「"+title+"」"+(item.folder ? "，工作目录为「"+item.label+"」" : "")};
+    }
   }
-  const candidates = project ? entries.filter(item=>item.project===project) : [];
+  if (newLocation==="standalone") previous={id:"standalone",text:"「不选项目 · 新文件夹」"};
+  const requested=project ? "p:"+project : "";
   // The location belongs to the whole draft. An empty/loading select is never a new choice.
   if (resume) {
-    const conflict=project && !candidates.some(item=>item.projectKey===newLocation);
-    select.value=conflict ? "" : newLocation;
+    select.value=previous && (!requested || requested===previous.id) ? previous.id : "";
     if (!select.value && !panel.error) {
-      const previous=Array.from(select.options).find(option=>option.value===newLocation);
-      panel.error=previous ? "草稿来自「"+previous.text+"」，请确认要使用的工作位置。" :
+      panel.error=previous ? "草稿来自"+previous.text+"。请确认要使用的工作位置。" :
         "请为保留的草稿重新选择工作位置。";
     }
   } else {
-    select.value=project ? candidates.length===1 ? candidates[0].projectKey : "" : panel.error ? "" : "standalone";
+    select.value=requested || (panel.error ? "" : "standalone");
   }
   if (!select.value) {
-    const hint = new Option(candidates.length > 1 ? "请选择项目的工作目录" : "请选择工作位置","");
+    const hint = new Option("请选择所属项目","");
     hint.disabled = true;
     select.add(hint,0);
     select.value = "";
-    if (project && !candidates.length && !panel.error)
+    if (requested && !projects.has(requested) && !panel.error)
       panel.error = "这个项目暂无可用的本机目录，请选择其他位置。";
   }
+  showCreateRoots();
   panel.loading = false;
-  if (select.value) newLocation=select.value;
+  if ($("createRoot").value) newLocation=$("createRoot").value;
   createControls();
 }
 function createControls(note = "") {
   if (!creating) return;
   const {busy,loading,unlock,error} = creating;
-  const pending = !!pendingId("new"), select = $("createProject");
+  const pending = !!pendingId("new"), select = $("createRoot");
   const text = $("createText").value.trim(), tooLong = skillLength("new",text) > messageLimit;
   offerTextFile("new",pending || busy,tooLong);
   showFiles("new",pending || busy);
@@ -2637,10 +2687,8 @@ function createControls(note = "") {
   $("createModel").hidden = pending;
   $("createModel").disabled = busy || offline;
   modelControls(true,newSelection,newLive || !!newSelection);
-  select.disabled = busy || loading || pending;
-  $("createLocation").textContent = pending || loading ? "" : error ||
-    (select.value === "standalone" ? "将在电脑的「文档 / Codex / RoamDeck」下新建文件夹。要沿用已有目录，请选择项目。" :
-      select.value ? "沿用电脑上的项目文件夹，只新建会话。" : "选好工作位置后再发送。");
+  $("createProject").disabled = select.disabled = busy || loading || pending;
+  $("createLocation").textContent = pending || loading ? "" : error || createLocationText();
   $("createSubmit").textContent = busy ? "正在处理…" : pending ? "核对上次提交" : "新建并发送";
   $("createSubmit").disabled = busy || offline || modelIncomplete(true) || (!pending && (loading || !select.value || (!text && !hasFiles("new") && !hasSkills("new")) || tooLong || storageBlocked));
   $("createUnlock").hidden = !pending || !unlock || busy;
@@ -2659,13 +2707,15 @@ $("createText").oninput = event => {
   createControls();
   suggestSkills("new",event);
 };
-$("createProject").onchange = () => {
+$("createProject").onchange = () => { showCreateRoots(); changeCreateLocation(); };
+$("createRoot").onchange = changeCreateLocation;
+function changeCreateLocation() {
   closeEditing();
   if (creating) creating.error = "";
-  const removed=newLocation!==$("createProject").value && pickedSkills.delete("new");
-  newLocation = $("createProject").value;
+  const removed=newLocation!==$("createRoot").value && pickedSkills.delete("new");
+  newLocation = $("createRoot").value;
   createControls(removed ? "工作位置已更改，请重新选择技能。" : "");
-};
+}
 $("createClose").onclick = () => { if (!creating?.busy) closePage("create"); };
 $("createUnlock").onclick = () => {
   const op = pendingId("new");
@@ -2679,7 +2729,7 @@ $("createSubmit").onclick = async () => {
   closeEditing();
   const panel = creating;
   if (!panel || panel.busy || readOnly || panel.group !== group || offline || $("createSubmit").disabled) return;
-  const text = $("createText").value.trim(), projectKey = $("createProject").value;
+  const text = $("createText").value.trim(), projectKey = $("createRoot").value;
   const previous = pendingId("new");
   let id = previous;
   if (!id) {
@@ -3907,7 +3957,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui46"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui47"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -7084,7 +7134,7 @@ function addTools(first) {
   const trigger=$(first ? "firstAdd" : "addContent");
   if (draftTool?.trigger===trigger) return closeEditing(true);
   if (readOnly || (first ? !creating : !sid) || $(first?"createText":"text").readOnly) return;
-  $("chatSkill").disabled=first && (creating.loading || !$("createProject").value || offline);
+  $("chatSkill").disabled=first && (creating.loading || !$("createRoot").value || offline);
   toggleTool("addDialog",trigger,first);
 }
 $("addContent").onclick=()=>addTools(false);

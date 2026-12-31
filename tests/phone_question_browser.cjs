@@ -142,8 +142,9 @@ async function run() {
       const select=page.locator("#createProject");
       assert.equal(await select.inputValue(),"standalone");
       if (mode==="new-project") {
-        assert.equal(await select.locator("option").count(),3);
-        await select.selectOption({index:2});
+        assert.equal(await select.locator("option").count(),2);
+        await select.selectOption({label:"临时项目"});
+        await page.locator("#createRoot").selectOption({label:"extra"});
       }
       await page.locator("#createText").fill("ROAM-NEW 新建会话测试");
       assert.equal(await page.locator("#createModelValue").innerText(),"桌面默认");
