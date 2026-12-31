@@ -2852,12 +2852,14 @@ async function desktop(t,overrides={},width=740,height=680) {
         state.activeEntries.push("tailscale");
       }
       if (action==="tailscale_https") {
-        if (!state.direct.tailscaleLinked && fields.publish!==true) throw Error("未确认给原网址添加备用地址");
+        if (Object.keys(fields).length) throw Error("不能写入公网备用地址");
         state.direct.tailscaleLinked=true;
-        state.tailscale={shared:true,url:state.direct.url,port:48673,qr:"/icon.png",error:""};
+        state.tailscale={shared:true,url:state.direct.url,port:48673,qr:"/icon.png",error:"",
+          dnsAddress:"100.99.1.7",dnsDomain:state.direct.host,lastQuery:0,lastSeen:0};
         state.activeEntries.push("tailscale");
       }
-      if (action==="tailscale_stop" && state.tailscale?.shared || action==="tailscale_remove") state.direct.tailscaleLinked=false;
+      if (action==="tailscale_stop" && state.tailscale?.shared || action==="tailscale_remove")
+        Object.assign(state.direct,{tailscaleLinked:false,tailscaleLegacy:false});
       if (action==="tailscale_stop" || action==="stop") {
         state.tailscale=null;
         state.activeEntries=state.activeEntries.filter(e=>e!=="tailscale");
@@ -3260,7 +3262,7 @@ test("desktop Tailscale IPv4 is independent, clears hidden codes and pauses on i
   assert.deepEqual(await actions(page),["setup"]);
   await toggle.click();
   await card.getByText("00428163",{exact:true}).waitFor();
-  assert.ok(await page.locator("#tailscaleConsent").isHidden());
+  assert.ok(await page.locator("#tailscaleDnsSetup").isHidden());
   assert.equal(await page.locator("#tailscaleUrl").innerText(),"http://100.99.1.7:8792");
   assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth));
   await shot(page,"tailscale-on");
@@ -3288,18 +3290,33 @@ test("desktop Tailscale keeps the authorized HTTPS bookmark without requesting a
   const page=await desktop(t,{direct:activeDirect,bridge:"write",activeEntries:["direct"]},560,620);
   await page.locator("#openChannels").click();
   const card=page.locator("#cardTailscale"), toggle=card.locator("#tailscaleToggle");
-  await page.locator("#tailscaleConsent").waitFor();
-  assert.ok(await toggle.isDisabled());
-  await page.locator("#tailscaleConsent").check();
+  assert.ok(await toggle.isEnabled());
+  assert.match(await card.innerText(),/分流/);
   await toggle.click();
   await card.getByText(activeDirect.url,{exact:true}).waitFor();
-  assert.ok(await page.locator("#tailscaleConsent").isHidden());
+  assert.equal(await page.locator("#tailscaleAddress").innerText(),"100.99.1.7");
+  assert.equal(await page.locator("#tailscaleDomain").innerText(),activeDirect.host);
+  assert.match(await card.innerText(),/等待/);
   assert.match(await card.innerText(),/原来的收藏/);
   assert.ok(await page.locator("#tailscaleQr").isHidden());
   assert.doesNotMatch(await card.innerText(),/临时配对码|6 小时/);
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async t=>window.dnsCopy=t}}));
+  for (const [name,value] of [["Address","100.99.1.7"],["Domain",activeDirect.host]]) {
+    await page.locator("#tailscaleCopy"+name).click();
+    assert.equal(await page.evaluate(()=>window.dnsCopy),value);
+  }
+  await page.locator("#tailscaleAdmin").click();
+  await page.setViewportSize({width:510,height:555});
+  assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await card.evaluate(el=>el.scrollIntoView({block:"start"}));
   await shot(page,"tailscale-https");
+  await page.evaluate(()=>{fixture.tailscale.lastQuery=Math.floor(Date.now()/1000);return poll();});
+  assert.match(await page.locator("#tailscaleSummary").innerText(),/收到.*查询/);
+  await page.evaluate(()=>{fixture.tailscale.lastSeen=Math.floor(Date.now()/1000);return poll();});
+  assert.match(await page.locator("#tailscaleSummary").innerText(),/已通过.*访问/);
   await changeDesktop(page,{direct:{...activeDirect,active:false,online:false,tailscaleLinked:true,qr:"",url:""}});
   await page.locator("#backBtn").click();
+  assert.equal(await page.locator("#tailscaleAddress").textContent(),"");
   await page.locator("#rowDevices").click();
   await page.locator("#btnAuthorizeNew").click();
   assert.equal(await page.locator("#pairUrl").textContent(),activeDirect.url);
@@ -3308,9 +3325,21 @@ test("desktop Tailscale keeps the authorized HTTPS bookmark without requesting a
   await page.locator("#extraEntriesBadge").click();
   await toggle.click();
   assert.ok(await page.locator("#tailscaleActiveBox").isHidden());
-  assert.ok(await toggle.isDisabled());
+  assert.ok(await toggle.isEnabled());
   assert.deepEqual((await actions(page)).filter(action=>action.startsWith("tailscale") || action==="direct_pair"),
-    ["tailscale_https","tailscale_stop"]);
+    ["tailscale_https","tailscale_admin","tailscale_stop"]);
+});
+
+test("desktop Tailscale does not restore a legacy public record as a private route",async t=>{
+  const page=await desktop(t,{direct:{...activeDirect,tailscaleLinked:true,tailscaleLegacy:true},bridge:"write",activeEntries:["direct"]});
+  await page.locator("#openChannels").click();
+  const toggle=page.locator("#tailscaleToggle");
+  assert.ok(await toggle.isDisabled());
+  assert.match(await page.locator("#tailscaleRemove").innerText(),/旧.*地址/);
+  await page.locator("#tailscaleRemove").click();
+  await page.locator("#tailscaleRemove").waitFor({state:"hidden"});
+  assert.ok(await toggle.isEnabled());
+  assert.deepEqual((await actions(page)).filter(action=>action.startsWith("tailscale")),["tailscale_remove"]);
 });
 
 test("desktop LAN is opt-in, uses the actual fallback port and keeps pairing out of the QR URL",async t=>{

@@ -229,11 +229,7 @@
           <button id="tailscaleToggle" class="small-btn" type="button" disabled>开启 IPv4</button>
         </div>
         <p id="tailscaleError" class="error-text" role="alert"></p>
-        <label id="tailscaleConfirm" class="check-line" hidden>
-          <input id="tailscaleConsent" type="checkbox">
-          <span>同意给原网址添加备用地址。公开查询此网址时，可以看到电脑的 Tailscale 内部地址。</span>
-        </label>
-        <button id="tailscaleRemove" class="quiet small-btn" type="button" hidden>移除备用地址</button>
+        <button id="tailscaleRemove" class="quiet small-btn" type="button" hidden>清除本机分流设置</button>
         <div id="tailscaleActiveBox" hidden>
           <div class="pair-panel">
             <img id="tailscaleQr" alt="Tailscale IPv4 入口二维码">
@@ -246,6 +242,20 @@
             <button id="tailscaleCopy" class="small-btn" type="button">复制网址</button>
           </div>
           <p id="tailscaleLifetime" class="muted-text"></p>
+          <details id="tailscaleDnsSetup" class="fold-block" hidden>
+            <summary>分流 DNS · 首次使用时设置一次</summary>
+            <div class="dns-step">
+              <p class="muted-text">选 Add nameserver → Custom，打开 Restrict to domain，填入下方两项。</p>
+              <button id="tailscaleAdmin" type="button" class="small-btn quiet">打开 DNS 管理</button>
+            </div>
+            <div class="dns-values">
+              <span>服务器地址</span><code id="tailscaleAddress" class="mono-url"></code>
+              <button id="tailscaleCopyAddress" class="textbtn" type="button" aria-label="复制 DNS 服务器地址">复制</button>
+              <span>限定域名</span><code id="tailscaleDomain" class="mono-url"></code>
+              <button id="tailscaleCopyDomain" class="textbtn" type="button" aria-label="复制限定域名">复制</button>
+            </div>
+            <p class="muted-text">无需更改全局 DNS。保存后，手机连上 Tailscale 再打开原收藏。停用分流时，请一并移除后台这条规则。</p>
+          </details>
         </div>
         <details class="fold-block">
           <summary>连接前需要准备什么？</summary>

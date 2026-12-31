@@ -92,6 +92,7 @@ class Demo:
 
 def verify_switch(local, root, demo):
     from direct import Devices, DirectGateway, TailscaleHTTPS
+    from lan import TailscaleDNS
     from phone_question_browser import DOMAIN, fixture_context, tap
     devices = Devices(root,DOMAIN,local.auth)
     ctx,verify = fixture_context(root)
@@ -101,10 +102,14 @@ def verify_switch(local, root, demo):
             patch('lan.tailscale_network', return_value=network):
         for server in (ipv6,ipv4):
             threading.Thread(target=server.serve_forever, args=(.05,),daemon=True).start()
+        dns = TailscaleDNS(ipv4.network, DOMAIN, port=0)
         try:
-            tap(ipv6,verify,demo.thread_id,'tailscale')
+            dns.start()
+            tap(ipv6,verify,demo.thread_id,'tailscale',dns_port=dns.port)
             assert len(devices.view()['devices'])==1
+            assert dns.last_query and ipv4.last_seen
         finally:
+            dns.close()
             ipv4.shutdown()
             ipv6.shutdown()
             devices.close()

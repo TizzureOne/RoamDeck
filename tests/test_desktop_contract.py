@@ -16,7 +16,7 @@ from desktop_smoke import Phone
 from direct import Devices, PairingError
 from direct_cert import cert_path
 from direct_settings import TERMS, write_private
-from lan import TailscaleError
+from lan import TailscaleDNS, TailscaleError
 from mobile import Gateway
 from native import NativeReader
 from test_direct import DOMAIN, fixture_certificate
@@ -109,17 +109,22 @@ class DesktopContract(unittest.TestCase):
         original=self.host.direct.auth
         original.pair(False)
         token,device=original.login('direct',original.code,'::1',remember=True)
-        entry={'id':45, 'zone':'5', 'node':'pc', 'address':'127.0.0.1'}
         provider=self.host.direct.provider
         with patch('desktop_host.tailscale_network',return_value=('127.0.0.1',{'127.0.0.1':'pc'})), \
-             patch('direct.Provider.link_tailscale', side_effect=lambda *args:write_private(provider.tail_path,entry)), \
-             patch('direct.Provider.unlink_tailscale', side_effect=lambda:provider.tail_path.unlink()):
+             patch('lan.TAILNET',ipaddress.IPv4Network('127.0.0.0/8')), \
+             patch('desktop_host.TailscaleDNS',side_effect=lambda *args:TailscaleDNS(*args, port=0)), \
+             patch('direct.Provider._dyn',side_effect=AssertionError('Do not change public DNS')) as public:
             with self.assertRaises(ActionError):
-                self.act('tailscale_https')
+                self.act('tailscale_https',publish=True)
             self.assertFalse(self.host.tailscale)
-            snap=self.act('tailscale_https',publish=True)
+            snap=self.act('tailscale_https')
             self.assertTrue(snap['tailscale']['shared'])
             self.assertEqual(snap['tailscale']['url'],f'https://{DOMAIN}:48673/')
+            self.assertEqual(snap['tailscale']['dnsAddress'],'127.0.0.1')
+            self.assertEqual(snap['tailscale']['dnsDomain'],DOMAIN)
+            self.assertEqual(snap['tailscale']['lastQuery'],0)
+            first_dns=self.host.tailscale.dns
+            self.assertTrue(all(t.is_alive() for t in first_dns.threads))
             self.assertNotIn('code',snap['tailscale'])
             self.assertTrue(snap['direct']['tailscaleLinked'])
             self.assertEqual(len(snap['direct']['devices']),1)
@@ -131,11 +136,30 @@ class DesktopContract(unittest.TestCase):
             self.act('direct_revoke',id=device['id'])
             self.assertIsNone(self.host.tailscale.auth.get(token))
             self.act('stop')
+            self.assertTrue(first_dns.closed)
             self.assertTrue(provider.tail_path.is_file())
             self.assertEqual(self.act('direct_start')['activeEntries'],['direct','tailscale'])
+            restored_dns=self.host.tailscale.dns
             self.assertEqual(self.act('tailscale_stop')['activeEntries'],['direct'])
+            self.assertTrue(restored_dns.closed)
             self.assertFalse(provider.tail_path.exists())
             self.assertFalse(self.host.direct.auth.closed)
+            public.assert_not_called()
+
+    def test_split_dns_bind_failure_does_not_break_original_ipv6(self):
+        self.start_direct()
+        write_private(cert_path(self.state,DOMAIN),fixture_certificate(days=40))
+        before=self.host.direct
+        with patch('desktop_host.tailscale_network',return_value=('127.0.0.1',{'127.0.0.1':'pc'})), \
+                patch('desktop_host.TailscaleDNS',side_effect=OSError('occupied')), \
+                patch('direct.Provider._dyn',side_effect=AssertionError('Do not publish')):
+            with self.assertRaisesRegex(ActionError,'53'):
+                self.act('tailscale_https')
+        self.assertEqual(self.act()['activeEntries'],['direct'])
+        self.assertIs(self.host.direct,before)
+        self.assertIsNone(before.companion)
+        self.assertFalse(before.auth.closed)
+        self.assertFalse(before.provider.tail_path.exists())
 
     def test_remove_stale_tailscale_address_offline_keeps_ipv6_grant_on_restart(self):
         self.start_direct()
@@ -153,6 +177,7 @@ class DesktopContract(unittest.TestCase):
             failed = self.act('direct_start')
             self.assertEqual(failed['activeEntries'], ['direct'])
             self.assertTrue(failed['direct']['tailscaleLinked'])
+            self.assertTrue(failed['direct']['tailscaleLegacy'])
             self.assertTrue(failed['tailscaleError'])
             cleared = self.act('tailscale_remove')
             self.assertFalse(cleared['direct']['tailscaleLinked'])
@@ -163,7 +188,7 @@ class DesktopContract(unittest.TestCase):
             self.assertEqual(restored['activeEntries'], ['direct'])
             self.assertFalse(restored['direct']['tailscaleLinked'])
             self.assertEqual(self.host.direct.auth.get(token)['id'], device['id'])
-            network.assert_called_once()
+            network.assert_not_called()
             self.assertEqual([c.args for c in dns.call_args_list], [
                 ('GET', 'by-name/'+zone['name']), ('GET', '5/records'), ('DELETE', '5/records/45')])
 

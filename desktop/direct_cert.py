@@ -116,35 +116,23 @@ class Provider:
                 and type(saved.get('id')) is int and row.get('id')==saved['id']
                 and self.zone==saved.get('zone') and row.get('data')==saved.get('address'))
 
-    def link_tailscale(self,address,node):
-        """Publish only on explicit desktop opt-in, never adopt a pre-existing record."""
+    def save_split_dns(self,address,node):
+        """Only remember this node locally. The public hostname stays IPv6-only."""
         from lan import TAILNET
         if self.duck or not node or ipaddress.IPv4Address(address) not in TAILNET:
             raise DirectError('请确认专用 dynv6 域名和 Tailscale IPv4 地址。')
-        endpoint=self._zone()+'/records'
-        own=read_private(self.ownership,{})
-        rows=[r for r in self._dyn('GET',endpoint) if r.get('name') in ('rd',self.domain)]
-        if (own.get('zone')!=self.zone or type(own.get('id')) is not int or
-                [r.get('id') for r in rows if r.get('type')=='AAAA']!=[own['id']]):
-            raise DirectError('未能确认原 IPv6 记录，请先检查直连。')
-        if self.tailscale_record() or any(r.get('type') in ('A','CNAME') for r in rows):
-            raise DirectError('原网址已有 IPv4 地址或别名，未覆盖。请先核对域名设置。')
-        result=self._dyn('POST',endpoint,{'name':'rd','type':'A','data':address})
-        if type(result.get('id')) is not int:
-            raise DirectError('无法确认备用地址，请在 dynv6 核对 rd 的 A 记录。')
-        record={'id':result['id'],'zone':self.zone,'address':address,'node':node}
-        try:
-            write_private(self.tail_path,record)
-        except (OSError, DirectError):
-            # Roll back only the record just created, and only if it still matches.
-            if any(self._owned_ipv4(r,record) for r in self._dyn('GET',endpoint)):
-                self._dyn('DELETE',endpoint+'/'+str(record['id']))
-            raise DirectError('未能保存备用地址，请核对 dynv6 的 A 记录。') from None
+        if self.tail_path.exists():
+            raise DirectError('请先移除旧的 Tailscale 设置。')
+        write_private(self.tail_path,{'mode':'split','address':address,'node':node})
 
     def unlink_tailscale(self):
         record=self.tailscale_record()
         if not record:
             return
+        if record.get('mode')=='split':
+            self.tail_path.unlink(missing_ok=True)
+            return
+        # Earlier builds added an A record. Only an explicit removal can delete it.
         if self.duck or record.get('zone')!=self._zone():
             raise DirectError('域名设置已变化，未移除备用地址。')
         endpoint=self.zone+'/records'

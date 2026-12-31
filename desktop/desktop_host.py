@@ -20,7 +20,7 @@ from direct import Direct, Devices, TailscaleHTTPS
 from direct_cert import Provider, cert_path, certificate_state, certificate_summary, context_for
 from direct_network import change_firewall as ipv6_firewall
 from direct_settings import DirectError, TERMS, PORT, read_config, read_private, configure as configure_direct
-from lan import LanGateway, TailscaleGateway, TailscaleError, firewall, private_networks, tailscale_network
+from lan import LanGateway, TailscaleDNS, TailscaleGateway, TailscaleError, firewall, private_networks, tailscale_network
 from native import Native, NativeReader, NotSent
 from desktop_switch import DesktopSwitch
 from ngrok_link import account_settings
@@ -216,7 +216,7 @@ class Host:
     def shared_tail(self):
         return self.tailscale if isinstance(self.tailscale, TailscaleHTTPS) else None
 
-    def start_tailscale_https(self, publish=False):
+    def start_tailscale_https(self, restore=False):
         if self.shared_tail:
             return
         if self.tailscale:
@@ -226,12 +226,14 @@ class Host:
             raise ActionError('请先检查原网址的 dynv6 直连设置。')
         provider = Provider(cfg, self.state)
         record = provider.tailscale_record()
-        if not record and not publish:
-            raise ActionError('请先确认给原网址添加备用地址。')
+        if record and record.get('mode') != 'split':
+            raise ActionError('检测到旧版公网备用地址，请先移除，再开启分流。')
+        if restore and not record:
+            return
         network = tailscale_network()
         address, peers = network
         if record and (record.get('address') != address or record.get('node') != peers[address]):
-            raise ActionError('Tailscale 设备或地址已变化，请先移除旧的备用地址，再重新开启。')
+            raise ActionError('Tailscale 设备或地址已变化，请清除本机分流设置，重新开启并更新管理后台。')
         saved = read_private(cert_path(self.state, provider.domain))
         if not saved:
             raise ActionError('请先开启 IPv6 直连，取得原网址的 HTTPS 证书。')
@@ -240,21 +242,32 @@ class Host:
             raise ActionError('请先开启 IPv6 直连，更新原网址的 HTTPS 证书。')
         started_here = not self.gateway
         self.start(False, backup=True, pairing=True)
-        server = None
+        server = dns = None
         try:
             auth = self.direct.auth if self.direct else Devices(self.state, provider.domain, self.gateway.auth)
             try:
                 server = TailscaleHTTPS(self.gateway, auth, network, provider.domain, context, expires)
             except OSError:
                 raise ActionError(f'无法监听 Tailscale IPv4，请核对网卡和 TCP {PORT} 端口。') from None
+            try:
+                dns = TailscaleDNS(server.network, provider.domain)
+            except OSError:
+                raise ActionError('无法在 Tailscale 网卡上启动分流，请检查 TCP 和 UDP 53 端口是否被占用。') from None
+            server.dns = dns
             server.qr = qr_for(server.url + '/')
-            if not record:
-                self.change_tail_record(provider, (address, peers[address]))
+            dns.start()
             server.thread = threading.Thread(target=server.serve_forever, args=(.15,), daemon=True)
             server.thread.start()
+            if not record:
+                provider.save_split_dns(address, peers[address])
         except Exception:
+            if dns:
+                dns.close()
             if server:
-                server.server_close()
+                if getattr(server, 'thread', None) and server.thread.is_alive():
+                    self.close_entry(server)
+                else:
+                    server.server_close()
             if started_here:
                 self.stop()
             raise
@@ -266,27 +279,24 @@ class Host:
         self.tailscale = server
         self.tailscale_issue = ''
 
-    @staticmethod
-    def change_tail_record(provider, node=None):
-        if not Direct.provider_lock.acquire(blocking=False):
-            raise ActionError('正在更新直连地址或证书，请稍后重试。')
-        try:
-            if node:
-                provider.link_tailscale(*node)
-            else:
-                provider.unlink_tailscale()
-        finally:
-            Direct.provider_lock.release()
-
     def remove_tail_record(self):
         try:
             cfg = read_config(self.state)
             if cfg:
-                self.change_tail_record(Provider(cfg,self.state))
+                provider = Provider(cfg, self.state)
+                if provider.tailscale_record().get('mode') == 'split':
+                    provider.unlink_tailscale()
+                elif Direct.provider_lock.acquire(blocking=False):
+                    try:
+                        provider.unlink_tailscale()
+                    finally:
+                        Direct.provider_lock.release()
+                else:
+                    raise ActionError('正在更新直连地址或证书，请稍后重试。')
             self.tailscale_issue = ''
         except (DirectError, ActionError, OSError) as exc:
             reason = str(exc) if isinstance(exc, (DirectError, ActionError)) else '请检查网络与本机设置。'
-            raise ActionError('IPv4 入口已关，备用地址未确认移除。'+reason) from None
+            raise ActionError('IPv4 入口已关，分流设置未确认移除。'+reason) from None
 
     def tailscale_info(self):
         server = self.tailscale
@@ -294,6 +304,7 @@ class Host:
             return None
         if self.shared_tail:
             return {'shared':True, 'url':server.url+'/', 'qr':server.qr, 'lastSeen':server.last_seen,
+                    'dnsAddress':server.network.address, 'dnsDomain':server.domain, 'lastQuery':server.dns.last_query,
                     'port':server.server_port, 'error':server.problem()}
         return {**server.auth.view(), 'shared':False, 'url':server.url, 'qr':server.qr, 'port':server.server_port}
 
@@ -333,6 +344,8 @@ class Host:
 
     def stop_tailscale(self):
         if self.tailscale:
+            if self.shared_tail:
+                self.tailscale.dns.close()
             self.close_entry(self.tailscale)
             if self.shared_tail:
                 if self.direct:
@@ -404,6 +417,11 @@ class Host:
         provider = Provider(cfg, self.state)
         host = provider.domain
         result['tailscaleLinked'] = provider.tail_path.is_file()
+        if result['tailscaleLinked'] and not self.shared_tail:
+            try:
+                result['tailscaleLegacy'] = provider.tailscale_record().get('mode') != 'split'
+            except DirectError:
+                result['tailscaleLegacy'] = False  # Broken opt-in must not disable IPv6.
         result.update(configured=True, host=host, domain=cfg['domain'], provider=cfg['provider'])
         if self.direct:
             result.update(self.direct.view())
@@ -433,7 +451,7 @@ class Host:
                 if old and (fields.get('provider')!=old['provider'] or
                             str(fields.get('domain','')).strip().lower().rstrip('.')!=old['domain']):
                     if Provider(old,self.state).tail_path.is_file():
-                        raise DirectError('更换域名前，请先移除原网址的 Tailscale 备用地址。')
+                        raise DirectError('更换域名前，请先移除原网址的 Tailscale 设置。')
                     if Devices(self.state,Provider(old,self.state).domain,None).view()['devices']:
                         raise DirectError('更换域名前，请先在已授权的浏览器中撤销旧域名的授权。')
                 configure_direct(self.state, fields)
@@ -457,11 +475,11 @@ class Host:
                     self.direct = direct
                     if not self.tailscale and direct.provider.tail_path.is_file():
                         try:
-                            self.start_tailscale_https()
+                            self.start_tailscale_https(restore=True)
                         except (ActionError, DirectError, TailscaleError) as exc:
                             self.tailscale_issue = str(exc)
                         except (OSError, ValueError, KeyError, TypeError):
-                            self.tailscale_issue = '未恢复备用路线，请检查 Tailscale 和原网址证书。'
+                            self.tailscale_issue = '未恢复分流，请检查 Tailscale 和原网址证书。'
             elif action == 'direct_stop':
                 self.stop_direct()
                 self.startup.forget()
@@ -777,11 +795,13 @@ class Host:
             self.stop_lan()
         elif action == 'tailscale_start' and not fields:
             self.start_tailscale()
-        elif action == 'tailscale_https' and (not fields or (list(fields)==['publish'] and fields['publish'] is True)):
+        elif action == 'tailscale_https' and not fields:
             try:
-                self.start_tailscale_https(fields.get('publish',False))
+                self.start_tailscale_https()
             except (DirectError, TailscaleError) as exc:
                 raise ActionError(str(exc)) from None
+        elif action == 'tailscale_admin' and not fields and self.shared_tail:
+            os.startfile('https://console.tailscale.com/admin/dns')
         elif action == 'tailscale_stop' and not fields:
             shared = bool(self.shared_tail)
             self.stop_tailscale()

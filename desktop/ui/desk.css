@@ -636,6 +636,14 @@ button svg, .glyph svg, .chev, .ver svg {
 #cardTailscale .pair-info { flex: 1 1 185px }
 #tailscaleCopy { margin-left: auto }
 #cardTailscale { scroll-margin-block: 68px 16px }
+#tailscaleDnsSetup .dns-step { display: flex; align-items: center; gap: 12px; margin-block: 7px 10px }
+#tailscaleAdmin { flex: none }
+.dns-values {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center;
+  column-gap: 12px; padding: 4px 10px; margin-bottom: 8px; font-size: 13px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 12px; color: var(--muted);
+}
+.dns-values .textbtn { min-height: 34px }
 .pair-info { min-width: 0; display: grid; gap: 3px }
 .mono-url {
   font-family: "Cascadia Mono",Consolas,monospace;

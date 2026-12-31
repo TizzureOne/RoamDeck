@@ -105,7 +105,6 @@ function showView(view) {
     el("lanQr").removeAttribute("src");
     write("lanPin", "");
     clearTailscalePair();
-    el("tailscaleConsent").checked = false;
     tailscaleIssue = "";
   }
   if (view !== "settings") {
@@ -663,49 +662,56 @@ function clearTailscalePair() {
   el("tailscaleQr").removeAttribute("src");
   write("tailscalePin", "");
   write("tailscaleUrl", "");
+  write("tailscaleAddress", "");
+  write("tailscaleDomain", "");
+  el("tailscaleDnsSetup").hidden = true;
 }
 
 function renderTailscale(s, locked) {
   const ts = s.tailscale, d = s.direct || {};
   const shared = ts ? ts.shared : d.provider === "dynv6";
-  const confirm = shared && !ts && !d.tailscaleLinked;
-  const consent = el("tailscaleConsent");
-  el("tailscaleConfirm").hidden = !confirm;
-  if (!confirm || consent.dataset.host !== d.host) consent.checked = false;
-  consent.dataset.host = d.host || "";
-  consent.disabled = locked;
   el("tailscaleRemove").hidden = !!ts || !d.tailscaleLinked;
   el("tailscaleRemove").disabled = locked;
-  const reason = s.desktop !== "running" ? "请先打开电脑上的 Codex。"
+  write("tailscaleRemove", d.tailscaleLegacy ? "移除旧版公网备用地址" : "清除本机分流设置");
+  const reason = d.tailscaleLegacy ? "旧版曾给原网址添加公网备用地址。请先移除，以免影响 IPv6 访问。"
+    : s.desktop !== "running" ? "请先打开电脑上的 Codex。"
     : s.bridge === "read" ? "请先停止只读桥，再开启手机入口。"
     : shared && !["valid","expiring"].includes(d.certStatus) ? "请先开启 IPv6 直连，取得原网址的有效证书。"
     : shared && (d.configError || d.devicesError) ? d.configError || d.devicesError
     : s.passwordError || "";
   const toggle = el("tailscaleToggle");
-  toggle.disabled = locked || (!ts && !!reason) || (confirm && !consent.checked);
+  toggle.disabled = locked || (!ts && !!reason);
   write("tailscaleToggle", busy === "tailscale_start" ? "正在检测…" : busy === "tailscale_https" ? "正在连接…"
     : busy === "tailscale_stop" ? "正在关闭…"
     : ts ? "关闭 IPv4" : "开启 IPv4");
   write("tailscaleError", ts?.error || tailscaleIssue || s.tailscaleError || (!ts ? reason : ""));
-  write("tailscaleSummary", !ts ? shared ? "沿用原来的收藏和浏览器授权，无需再次配对。"
+  write("tailscaleSummary", !ts ? shared ? "通过分流 DNS 沿用原来的收藏和授权。首次使用需在 Tailscale 后台设置一次。"
     : "手机和电脑连接同一个 Tailscale 网络，无需公网地址或域名。"
     : ts.error ? "入口已暂停，正在重新检测。"
-    : shared ? "备用路线已开启。手机连上 Tailscale，用原浏览器打开原来的收藏即可。"
+    : shared && ts.lastSeen ? "已通过 Tailscale IPv4 访问 · " + formatRelative(ts.lastSeen)
+    : shared && ts.lastQuery ? "已收到分流查询，等待已授权浏览器访问。"
+    : shared ? "电脑端已开启，等待分流查询。"
     : ts.paired ? "已配对 · " + ts.device : ts.device ? "等待原设备重新登录" : "入口已开启，等待手机配对。");
-  write("tailscaleHelp", shared ? "原网址继续使用 HTTPS，授权期限和权限保持不变。关闭 IPv4 将移除本程序添加的备用地址，保留 IPv6 和浏览器授权。"
+  write("tailscaleHelp", shared ? "手机需要接受 Tailscale DNS 设置。只在 Tailscale 网卡上使用 TCP 和 UDP 53、HTTPS 48673。关闭 IPv4 不会更改公网 IPv6 或浏览器授权。"
     : "核对网址为电脑显示的 100 开头地址。网页使用 HTTP，设备之间由 Tailscale 加密。只输入临时配对码，不要输入电脑密码。");
   if (!ts || ts.error) return clearTailscalePair();
   el("tailscaleActiveBox").hidden = false;
   el("tailscaleQr").hidden = el("tailscalePinTitle").hidden = !!shared;
   if (shared) el("tailscaleQr").removeAttribute("src");
   else if (el("tailscaleQr").getAttribute("src") !== ts.qr) el("tailscaleQr").src = ts.qr;
-  write("tailscaleUrlTitle", shared ? (ts.lastSeen ? "最近通过 IPv4 访问 · " + formatRelative(ts.lastSeen) : "原网址 · HTTPS")
+  write("tailscaleUrlTitle", shared ? "原网址 · HTTPS"
     : "手机开启 Tailscale 后扫码");
   write("tailscaleUrl", ts.url);
   write("tailscalePinTitle", ts.paired ? "再次登录请用新码" : "8 位临时配对码");
   write("tailscalePin", shared ? "" : ts.code);
-  write("tailscaleLifetime", shared ? "无需再次配对。关闭 IPv4 会移除备用地址，保留 IPv6 和浏览器授权。"
+  write("tailscaleLifetime", shared ? "继续使用原来的收藏，授权不变。断开 Tailscale 后走 IPv6。"
     : "一次配对限一台设备，最长 6 小时。关闭入口或重启漫游终端会结束配对。");
+  const setup = el("tailscaleDnsSetup");
+  if (shared && setup.hidden) setup.open = !ts.lastSeen && !ts.lastQuery;
+  setup.hidden = !shared;
+  write("tailscaleAddress", shared ? ts.dnsAddress : "");
+  write("tailscaleDomain", shared ? ts.dnsDomain : "");
+  for (const id of ["tailscaleAdmin","tailscaleCopyAddress","tailscaleCopyDomain"]) el(id).disabled = locked;
   el("tailscaleCopy").disabled = locked;
 }
 
@@ -1532,7 +1538,19 @@ el("directRemove").onclick = async () => {
   if (await act("direct_remove")) feedback("已撤销 IPv6 直连防火墙放行。");
 };
 
-el("tailscaleConsent").onchange = () => renderTailscale(state, !!busy || unavailable);
+el("tailscaleAdmin").onclick = () => act("tailscale_admin");
+for (const [key, field, label] of [["Address","dnsAddress","服务器地址"],["Domain","dnsDomain","限定域名"]]) {
+  el("tailscaleCopy"+key).onclick = async () => {
+    const value = state?.tailscale?.[field];
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      feedback("已复制"+label+"。");
+    } catch {
+      feedback("请选中"+label+"手动复制。", true);
+    }
+  };
+}
 el("tailscaleRemove").onclick = () => {
   tailscaleIssue = "";
   return act("tailscale_remove");
@@ -1541,8 +1559,7 @@ el("tailscaleToggle").onclick = async () => {
   tailscaleIssue = "";
   const start = !state?.tailscale;
   const reuse = start && state.direct?.provider === "dynv6";
-  const fields = reuse && !state.direct.tailscaleLinked && el("tailscaleConsent").checked ? {publish:true} : {};
-  if (await act(!start ? "tailscale_stop" : reuse ? "tailscale_https" : "tailscale_start", fields) && start && currentView === "channels")
+  if (await act(!start ? "tailscale_stop" : reuse ? "tailscale_https" : "tailscale_start") && start && currentView === "channels")
     el("cardTailscale").scrollIntoView({block:"nearest"});
 };
 el("tailscaleCopy").onclick = async () => {

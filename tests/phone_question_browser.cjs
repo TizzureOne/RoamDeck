@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const https = require("node:https");
 const {chromium} = require("playwright-core");
-const {origin, certificate, code, sid,mode} = JSON.parse(fs.readFileSync(0,"utf8"));
+const {origin, certificate, code, sid,mode,dnsPort} = JSON.parse(fs.readFileSync(0,"utf8"));
 const target = new URL(origin);
 assert.equal(target.hostname,"rd.phone.example.test");
 assert.equal(target.protocol,"https:");
@@ -70,7 +70,13 @@ async function run() {
       await page.goto(url);
       await page.locator('#chat[data-screen="thread"]').waitFor();
       const stored=cookies.find(c=>c.name==="__Host-RoamDeckDevice");
-      for (const next of ["127.0.0.1","::1"]) {
+      assert.ok(Number.isInteger(dnsPort) && dnsPort > 0);
+      const resolver = new (require("node:dns").promises.Resolver)({timeout:1500, tries:1});
+      resolver.setServers(["127.0.0.1:"+dnsPort]);
+      const answers = await resolver.resolve4(target.hostname);
+      assert.deepEqual(answers, ["127.0.0.1"]);
+      await assert.rejects(resolver.resolve6(target.hostname), {code:"ENODATA"});
+      for (const next of [answers[0],"::1"]) {
         await page.goto("about:blank");
         address=next;
         await page.goto(url);
@@ -85,7 +91,7 @@ async function run() {
           await page.screenshot({path:require("node:path").join(process.env.ROAMDECK_SHOTS,"switched.png"),animations:"disabled"});
       }
       assert.deepEqual(errors,[]);
-      console.log("PASS one trusted browser, same HTTPS bookmark, IPv6 -> Tailscale IPv4 -> IPv6, one login");
+      console.log("PASS one trusted browser, same HTTPS bookmark, IPv6 -> split DNS + Tailscale IPv4 -> IPv6, one login");
       return;
     }
     await page.reload();

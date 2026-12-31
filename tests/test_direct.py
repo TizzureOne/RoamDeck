@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'desktop'))
 from direct import Direct, DirectGateway, Devices, PairingError
 from direct_cert import Provider, context_for, prepare_certificate, cert_path
-from direct_settings import DirectError, TERMS, checked_config,configure,read_config
+from direct_settings import DirectError, TERMS, checked_config,configure,read_config,write_private
 import direct_network
 from direct_network import pick_address, rule_args
 from vendor.bridge_auth import Auth
@@ -163,7 +163,20 @@ class DirectTests(unittest.TestCase):
         p.update('2400:1234::2')
         self.assertEqual(p._dyn.call_args.args,('PATCH','5/records/123',dict(name='rd',type='AAAA',data='2400:1234::2')))
 
-    def test_secondary_a_record_preserves_ipv6_and_refuses_unowned_or_edited_records(self):
+    def test_split_dns_opt_in_and_removal_never_write_public_addresses(self):
+        provider=Provider(dict(provider='dynv6',domain='phone.example.test',token='fake'),self.state)
+        provider._dyn=Mock(side_effect=AssertionError('Public DNS must not change'))
+        with self.assertRaises(DirectError):
+            provider.save_split_dns('192.168.1.2','pc')
+        provider.save_split_dns('100.99.1.7','pc')
+        self.assertEqual(provider.tailscale_record(),
+                         {'mode':'split', 'address':'100.99.1.7', 'node':'pc'})
+        self.assertNotIn(b'100.99.1.7',provider.tail_path.read_bytes())
+        provider.unlink_tailscale()
+        self.assertFalse(provider.tail_path.exists())
+        provider._dyn.assert_not_called()
+
+    def test_legacy_a_record_preserves_ipv6_and_refuses_unowned_or_edited_records(self):
         provider=Provider(dict(provider='dynv6',domain='phone.example.test',token='fake'),self.state)
         provider.zone='5'
         aaaa={'type':'AAAA','name':'rd','id':123,'data':'2400:1234::1'}
@@ -173,12 +186,11 @@ class DirectTests(unittest.TestCase):
         for record in (a, {**a,'type':'CNAME'}, {**a,'data':'192.168.1.7'}):
             provider._dyn=Mock(return_value=[aaaa,record])
             with self.assertRaises(DirectError):
-                provider.link_tailscale(a['data'],'pc')
+                provider.update('2400:1234::2')
             provider._dyn.assert_called_once_with('GET','5/records')
-        provider._dyn=Mock(side_effect=[[aaaa],a])
-        provider.link_tailscale(a['data'],'pc')
-        self.assertEqual(provider._dyn.call_args.args,('POST','5/records',dict(name='rd',type='A',data=a['data'])))
-        self.assertEqual(provider.tailscale_record()['node'],'pc')
+        write_private(provider.tail_path,dict(id=456,zone='5',address=a['data'],node='pc'))
+        with self.assertRaises(DirectError):
+            provider.save_split_dns(a['data'],'pc')
         provider._dyn=Mock(side_effect=[[a,aaaa],{}])
         provider.update('2400:1234::2')
         self.assertEqual(provider._dyn.call_args.args[1],'5/records/123')
