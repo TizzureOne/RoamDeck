@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.2-ui51">
+  <link rel="stylesheet" href="/style.css?v=0.27.2-ui52">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.2-ui51" defer></script>
+  <script src="/app.js?v=0.27.2-ui52" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -294,6 +294,12 @@
         <input hidden multiple type="file" id="chatFiles" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.markdown,.csv,.tsv,.log,.json,.yaml,.yml">
         <div id="chatTools" class="draft-tools"></div>
         <div class="input-row">
+          <div id="revisionBar" hidden>
+            <strong id="revisionTitle">编辑消息</strong>
+            <span class="msg-tools" id="revisionCopy"><button type="button" class="copy plain" id="copyRevision" aria-label="复制编辑后的文本" title="复制编辑后的文本">复制编辑后的文本</button></span>
+            <button id="cancelRevision" type="button" class="plain" aria-label="取消编辑">取消</button>
+            <small id="revisionHint" role="status"></small>
+          </div>
           <div class="picks" id="chatPicks" aria-live="polite"></div>
           <div class="picks skill-picks" id="chatSkills" aria-live="polite"></div>
           <div class="picks note-picks" id="notePicks" role="group" aria-label="待发注释" aria-live="polite"></div>
@@ -326,7 +332,7 @@
             </section>
           </div>
           <div class="editor-line">
-            <textarea id="text" rows="1" aria-label="后续消息" placeholder="输入后续消息…" aria-describedby="desktopHint sendState count"></textarea>
+            <textarea id="text" rows="1" aria-label="后续消息" placeholder="输入后续消息…" aria-describedby="revisionHint desktopHint sendState count"></textarea>
             <small id="desktopHint" hidden>可能切换电脑会话</small>
             <button id="expandText" type="button" class="plain circle" aria-label="展开编辑" aria-controls="editDialog" aria-expanded="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6"/></svg>
@@ -665,6 +671,14 @@
       <div id="changeBody"></div>
       <p id="changeState" role="status"></p>
       <button id="changeRetry" type="button" hidden>重新加载</button>
+    </div>
+  </dialog>
+  <dialog id="revisionDialog" class="action-sheet" aria-labelledby="revisionQuestion" aria-describedby="revisionImpact">
+    <h2 id="revisionQuestion">编辑期间收到了新消息</h2>
+    <p id="revisionImpact">发送修改会替换原回复，移除之后的所有消息，包括刚收到的内容。文件改动和已执行的命令不会撤销。</p>
+    <div class="undo-buttons">
+      <button id="reviewRevision" type="button" autofocus>先查看</button>
+      <button id="confirmRevision" type="button">发送并移除后续消息</button>
     </div>
   </dialog>
   <dialog id="undoDialog" class="action-sheet" aria-labelledby="undoTitle">

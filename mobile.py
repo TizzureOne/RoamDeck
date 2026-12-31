@@ -14,7 +14,7 @@ import time
 import uuid
 import phone_files
 import turn_edits
-from message_format import display_text, FILES
+from message_format import display_text, FILES, REQUEST
 from functools import lru_cache
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,11 +22,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from approvals import ApprovalBridge, ApprovalOffline
-from chat import Conflict, MissingAttachment, MissingSnapshot, OutsideProject, Receipts, annotated_request, attachment, attachment_root, compaction_message, file_change, mobile_preview_path, page_view, public_summary
+from chat import Conflict, MissingAttachment, MissingSnapshot, OutsideProject, Receipts, annotated_request, attachment, attachment_root, compaction_message, edit_token, file_change, mobile_preview_path, page_view, public_summary
 from preview import PLAYABLE, RestrictedDocument, Unavailable, asset_signature, preview
 from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
-from native import Native, NativeError, NativeReader, NotSent, input_parts
+from native import Native, NativeError, NativeReader, NotSent, RpcRejected, WriterBusy, input_parts
 from quota_bridge import login_state
 from sidebar import _recent_lines, creation_projects, history_prefix, label, lifecycle, session_log, sidebar, work_status
 from sync_view import Updates, encoded
@@ -461,6 +461,101 @@ def undo_request(app,thread,session_key,body,authorize):
 def finished_turn(turn):
     return (turn.get('status') in ('completed','failed','interrupted')
             and type(turn.get('completedAt')) is int and turn['completedAt'] > 0)
+
+
+def edited_input(item, replacement):
+    """Replace the visible text. Keep the original rich input on the computer."""
+    parts = input_parts(replacement)
+    text = parts[0]['text']
+    result = []
+    for part in item['content']:
+        kind = part['type']
+        if kind == 'text':
+            original = part['text'].lstrip()
+            if original.startswith(FILES) and REQUEST in original and display_text(original) != original.strip():
+                header, sep, _ = original.partition(REQUEST)
+                if text.startswith(FILES) and REQUEST in text:
+                    text = header + text[len(FILES):].lstrip()
+                else:
+                    text = header + sep + '\n' + text
+            result.extend(input_parts(text))
+        elif kind in ('localImage','localAudio','image','audio','skill','mention'):
+            if kind == 'skill' and ('$'+part['name'] not in text or part in parts[1:]):
+                continue
+            if kind in ('localImage','localAudio') and not Path(part['path']).is_file():
+                raise NotSent('原消息中的附件已失效，未修改会话。')
+            result.append(part)
+        else:
+            raise NotSent('这条消息含有暂时无法保留的内容，请在电脑上编辑。')
+    return result + parts[1:]
+
+
+def edit_sent(app, sid, op, target, text, choice, authorize):
+    """Use the same history boundary as Codex. Never apply a workspace undo."""
+    native = app.native
+    with native.lock:
+        reader = None
+        ready = False
+        try:
+            native._release_finished(sid)
+            if sid in native.live or native.waiting(sid) or (
+                    work_status(app.codex_home, native.thread(sid)).get('workState') == 'inProgress'):
+                raise NotSent('请等本轮和排队消息结束后再发送修改。')
+            item = native.item(sid, target['turn'], target['item'])
+            if item.get('type') != 'userMessage' or not hmac.compare_digest(target['token'],
+                    edit_token(app.receipts.edit_key(sid), target['turn'], item)):
+                raise NotSent('原消息已变化，请刷新后重新编辑。')
+            params = {'threadId':sid, 'turnTrigger':'edit_user_message', 'clientUserMessageId':op,
+                      'input':edited_input(item, text)}
+            if choice is not None:
+                params.update(model=choice['model'], effort=choice['effort'], serviceTier=choice['tier'])
+            reader = native._turn_reader(sid)
+            if reader is native.shared and len(json.dumps(params, ensure_ascii=False).encode()) > 8*1024*1024-1024:
+                raise NotSent('原消息的附件超过共享连接限制，未修改会话。')
+            resumed = reader._call('thread/resume', {'threadId':sid, 'excludeTurns':True})['thread']
+            if resumed['id'] != sid or resumed['status']['type'] != 'idle' or reader.waiting(sid):
+                raise NotSent('请等本轮和排队消息结束后再发送修改。')
+            # Compare the head again after resume, just before the destructive RPC.
+            latest = reader._call('thread/turns/list', {'threadId':sid, 'limit':1,
+                                  'sortDirection':'desc', 'itemsView':'summary'})['data']
+            if not latest or latest[0]['id'] != target['latest'] or not finished_turn(latest[0]):
+                raise NotSent('会话有新消息，请核对后再发送修改。')
+            authorize()
+            ready = True
+        except WriterBusy:
+            raise NotSent('电脑仍独占此会话，请切换到共享后台后再编辑。') from None
+        except (NativeError, KeyError, OSError) as exc:
+            if isinstance(exc, NotSent):
+                raise
+            raise NotSent('无法核对原消息，未修改会话。请刷新后重试。') from None
+        finally:
+            if not ready and reader is not None and reader is not native.shared:
+                reader.close()
+
+        try:
+            try:
+                result = reader._call('thread/revert', {'threadId':sid, 'beforeTurnId':target['turn']})
+            except RpcRejected:
+                raise NotSent('Codex 未接受这次编辑，请刷新后核对原会话。') from None
+            if result.get('thread',{}).get('id') != sid:
+                raise NativeError('未确认编辑结果，请先核对原会话。')
+            # Once reverted, never report a simple send failure or retry the edit.
+            if reader is not native.shared:
+                native.live[sid] = reader
+            try:
+                started = reader._call('turn/start', params)
+            except RpcRejected:
+                if reader is not native.shared:
+                    native.live.pop(sid)
+                return 'reverted'
+            turn = started.get('turn',{}).get('id')
+            if not turn:
+                raise NativeError('未收到新回复的启动回执，请先核对原会话。')
+            if reader is not native.shared:
+                native.owned_turns[sid] = turn
+        finally:
+            if reader is not native.shared and native.live.get(sid) is not reader:
+                reader.close()
 
 
 def wake_idle_desktop(app, sid, op, text, authorize):
@@ -1015,7 +1110,8 @@ class Handler(BaseHTTPRequestHandler):
             copies = None
             if not read_only and (app.codex_home/'mobile-previews'/sid).is_dir():
                 copies = lambda src: mobile_preview_path(app.codex_home,sid,src).is_file()
-            page = page_view(history, read_only=read_only, cwd=thread.get('cwd'),media_copy=copies)
+            page = page_view(history, read_only=read_only, cwd=thread.get('cwd'),media_copy=copies,
+                             edit_key=None if read_only else app.receipts.edit_key(sid))
             if not cursor:
                 page['title'] = thread_title(thread)
                 if not read_only and thread.get('model'):
@@ -1337,11 +1433,26 @@ class Handler(BaseHTTPRequestHandler):
             if (not isinstance(op, str) or not re.fullmatch(UUID, op) or not isinstance(text, str)
                     or len(text.strip()) > 16000 or not (text.strip() or body.get('attachments') or body.get('skills'))):
                 raise ValueError('请输入 1 至 16000 字和有效的提交编号')
-            if ((set(body)-{'id','text','attachments','skills'}) not in (set(),{'steer'},{'selection'},{'liveAfter'},{'queueOnly'})
+            if ((set(body)-{'id','text','attachments','skills'}) not in (set(),{'steer'},{'selection'},{'liveAfter'},{'queueOnly'},{'edit'},{'edit','selection'})
                     or ('queueOnly' in body and body['queueOnly'] is not True)):
                 raise ValueError('发送方式无效')
             text = message(body,text,thread=thread)
-            if 'steer' in body:
+            if 'selection' in body:
+                try:
+                    choice = checked_selection(app.native, body['selection'])
+                except ValueError:
+                    return self.reply(400, {'error':'当前账号不支持所选组合，请重新选择。'})
+            else:
+                choice = None
+            if 'edit' in body:
+                target = body['edit']
+                if (not isinstance(target, dict) or set(target) != {'turn','item','token','latest'}
+                        or not all(isinstance(v,str) and 0 < len(v) <= 160 for v in target.values())
+                        or not re.fullmatch('[0-9a-f]{64}',target['token'])):
+                    raise ValueError('编辑目标无效')
+                state = app.receipts.submit(sid, op, ['edit',target,text,choice],
+                    lambda:edit_sent(app,sid,op,target,text,choice,authorize))
+            elif 'steer' in body:
                 turn = body['steer']
                 if not isinstance(turn,str) or not 0 < len(turn) <= 160:
                     raise ValueError('目标轮次无效')
@@ -1351,12 +1462,6 @@ class Handler(BaseHTTPRequestHandler):
                 after = body.get('liveAfter')
                 if 'liveAfter' in body and (not isinstance(after,str) or not 0 < len(after) <= 160):
                     raise ValueError('需要核对上一轮')
-                choice = None
-                if 'selection' in body:
-                    try:
-                        choice = checked_selection(app.native, body['selection'])
-                    except ValueError:
-                        return self.reply(400, {'error':'当前账号不支持所选组合，请重新选择。'})
                 def start():
                     with app.native.lock:
                         latest = app.native.turns(sid)['data']

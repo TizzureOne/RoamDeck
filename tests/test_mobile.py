@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from desktop_smoke import Gateway, Phone, password_record
-from mobile import load_auth, thread_title
-from native import Native, NativeError, NotSent, skill_options, queue_entry
+from mobile import edit_sent, edited_input, load_auth, thread_title
+from native import Native, NativeError, NotSent, RpcRejected, skill_options, queue_entry
 from interactions import Inbox
 from approvals import ApprovalBridge, ApprovalOffline
 from chat import Conflict, Receipts, attachment, page_view
@@ -60,6 +60,65 @@ class AnnotationTests(unittest.TestCase):
             self.assertEqual(self.messages(bad)[0]['text'],bad)
         example='`'+ref+'`\n~~~\n'+ref+'\n~~~\n'
         self.assertEqual(self.messages('test',example+'完成'+ref)[1]['text'],example+'完成')
+
+
+class SentMessageTests(unittest.TestCase):
+    def test_only_the_original_turn_opener_can_authorize_an_edit(self):
+        first = {'id':'a','type':'userMessage','content':[{'type':'text','text':'请求'}]}
+        source = {'data':[{'id':TURN,'status':'completed','items':[first,dict(first,id='steer')]}]}
+        def view(key, read_only=False):
+            return page_view(source,edit_key=key,read_only=read_only)['turns'][0]['messages']
+        initial, later = view(b'key')
+        self.assertNotIn('editToken',later)
+        self.assertNotIn('editToken',view(b'key',True)[0])
+        self.assertNotEqual(initial['editToken'],view(b'other')[0]['editToken'])
+        first['content'][0]['text']='已改变'
+        self.assertNotEqual(initial['editToken'],view(b'key')[0]['editToken'])
+
+    def test_keeps_the_document_envelope_and_image_but_replaces_user_text(self):
+        prefix = '# Files mentioned by the user:\n\n## 例.txt: C:/例.txt\n\n## My request:\n'
+        image = {'type':'image','url':'data:image/png;base64,AAEC'}
+        raw = {'type':'text','text':prefix+'原请求'}
+        changed = edited_input({'content':[image,raw]},'新请求')
+        self.assertEqual(changed[1]['text'],prefix+'新请求')
+        self.assertEqual(changed[0],image)
+        self.assertEqual(raw['text'],prefix+'原请求')
+
+    @patch('mobile.work_status',return_value={})
+    def test_no_replay_when_restart_fails_or_reply_is_lost_after_revert(self, status):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Mock(receipts=Receipts(Path(folder)))
+            native = app.native
+            native.lock, native.live = threading.RLock(), {}
+            native.waiting.return_value = native.shared.waiting.return_value = False
+            native._turn_reader.return_value = native.shared
+            original = {'id':'a','type':'userMessage','content':[{'type':'text','text':'请求'}]}
+            native.item.return_value = original
+            source = {'data':[{'id':TURN,'status':'completed','items':[original]}]}
+            page = page_view(source,edit_key=app.receipts.edit_key(SID))
+            token = page['turns'][0]['messages'][0]['editToken']
+            target = {'turn':TURN,'item':'a','latest':TURN,'token':token}
+            reader = native.shared
+            for failure,expected in [(RpcRejected(),'reverted'),(NativeError(),'unknown')]:
+                reader.reset_mock()
+                reader._call.side_effect = [
+                    {'thread':{'id':SID,'status':{'type':'idle'}}},
+                    {'data':[{'id':TURN,'status':'completed','completedAt':1}]},
+                    {'thread':{'id':SID}},failure]
+                key = str(uuid.uuid4())
+                def submit():
+                    return app.receipts.submit(SID,key,['edit',target,'修改',None],
+                        lambda:edit_sent(app,SID,key,target,'修改',None,lambda:None))
+                if expected=='unknown':
+                    with self.assertRaises(NativeError):
+                        submit()
+                else:
+                    self.assertEqual(submit(),expected)
+                self.assertEqual(submit(),expected)
+                self.assertEqual([c.args[0] for c in reader._call.call_args_list],
+                                 ['thread/resume','thread/turns/list','thread/revert','turn/start'])
+                self.assertEqual(reader._call.call_args.args[1]['turnTrigger'],'edit_user_message')
+                self.assertEqual(app.receipts.sent_times([SID]),{})
 
 
 class CreateTests(unittest.TestCase):

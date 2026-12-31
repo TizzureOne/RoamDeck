@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -38,6 +39,7 @@ class Receipts:
 
     def __init__(self, directory):
         self.undo_checks = {}
+        self.edit_secret = os.urandom(32)
         self.path = directory / 'receipts.sqlite'
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS receipts '
@@ -46,6 +48,9 @@ class Receipts:
                          '(id TEXT PRIMARY KEY, source TEXT, target TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS last_sends '
                          '(thread TEXT PRIMARY KEY, sent_at REAL NOT NULL)')
+
+    def edit_key(self, thread):
+        return hmac.digest(self.edit_secret, thread.encode(), 'sha256')
 
     def sent_times(self, threads):
         """A queued message has a receipt before it appears in the desktop transcript."""
@@ -88,14 +93,14 @@ class Receipts:
             with closing(sqlite3.connect(self.path)) as conn, conn:
                 conn.execute("DELETE FROM receipts WHERE id=? AND state='unknown'", (key,))
             raise
-        state = result if result in ('checkQueue', 'submitted', 'resolved') else 'accepted'
+        state = result if result in ('checkQueue', 'submitted', 'resolved', 'reverted') else 'accepted'
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE receipts SET state=? WHERE id=?", (state,key))
             # Commit the timestamp with the first successful receipt. Rechecking
             # an operation, editing a queue or approving a command isn't a send.
             kind = payload[0] if isinstance(payload, list) and payload else None
             if state in ('accepted', 'resolved') and (
-                    kind in ('send', 'steer', 'live', 'new', 'new-live') or
+                    kind in ('send', 'steer', 'live', 'edit', 'new', 'new-live') or
                     (kind == 'respond' and len(payload) > 3 and payload[3] != 'command')):
                 if kind in ('new', 'new-live'):
                     created = conn.execute('SELECT target FROM created_threads WHERE id=? AND source=?',
@@ -457,10 +462,20 @@ def compaction_message(item_id, state):
     return {'id': item_id, 'role': 'compaction', 'state': state, 'text': label, 'files': []}
 
 
-def page_view(source, *, read_only=False, cwd=None, media_copy=None):
+def edit_token(key, turn, item):
+    # Bind the displayed turn opener and its original input, including private
+    # attachments. The phone never supplies a path or a native input object.
+    data = json.dumps([turn, item['id'], item['content']], sort_keys=True).encode()
+    return hmac.digest(key, data, 'sha256').hex()
+
+
+def page_view(source, *, read_only=False, cwd=None, media_copy=None, edit_key=None):
     turns = []
     for turn in source['data']:
         rows = []
+        # Reverting a turn also removes any steering messages inside it.
+        # Never offer those later inputs as independent edit points.
+        opener = next((i for i in turn['items'] if i['type'] == 'userMessage'), None)
         counts, steps = {}, []
         for item in turn['items']:
             if item['type'] == 'contextCompaction':
@@ -497,6 +512,9 @@ def page_view(source, *, read_only=False, cwd=None, media_copy=None):
             if text or refs or notes:
                 rows.append({'id': item['id'], 'role': 'user' if item['type'] == 'userMessage' else 'codex',
                              'text': text, 'files': [name for name, _ in refs]})
+                if (not read_only and edit_key and item is opener and not replies and (text or notes)
+                        and sum(p.get('type') == 'text' for p in item['content']) == 1):
+                    rows[-1]['editToken'] = edit_token(edit_key, turn['id'], item)
                 if notes:
                     rows[-1]['annotations'] = notes
                 # Only a complete reply gets special treatment. Never hide a user's

@@ -16,7 +16,7 @@ const rows = [{id:one,title:"周末旅行计划",updatedAt:1756253593},
   {id:two,title:"整理上周的项目进度",updatedAt:1756300550}];
 const head = (text = "行程已更新。") => ({title:rows[0].title,queued:false,next:null,
   turns:[{id:"turn-1",status:"completed", messages:[
-    {id:"item1",role:"user",text:"把第二天的步行路线换成沿湖的那条。",files:[]},
+    {id:"item1",role:"user",text:"把第二天的步行路线换成沿湖的那条。",files:[],editToken:"c".repeat(64)},
     {id:"item2",role:"codex",text,files:[]}
   ]}]});
 let browser;
@@ -38,7 +38,8 @@ async function checkTouchTargets(controls) {
     return {name:el.id || el.className || el.tagName,width,height};
   }));
   assert.ok(boxes.length);
-  assert.deepEqual(boxes.filter(b=>b.width<44 || b.height<44),[]);
+  // Fractional translations can turn 44 CSS px into 43.9999847 during entry.
+  assert.deepEqual(boxes.filter(b=>Math.round(b.width*1000)<44000 || Math.round(b.height*1000)<44000),[]);
 }
 async function mobile(t, {api,init,last,thread="",width=360,height=720,colorScheme="light",direct=false,touch=true,report=false}={}) {
   const context = await browser.newContext({viewport:{width,height}, colorScheme, locale:"zh-CN",
@@ -941,7 +942,7 @@ test("a context checkpoint moves from active to completed in place and is search
   await line.waitFor();
   assert.match(await line.innerText(),/正在压缩/);
   assert.equal(await page.locator("#progress").innerText(),"正在压缩");
-  assert.equal(await page.locator(".msg-tools .copy:visible").count(),0);
+  assert.equal(await page.locator("article.codex .msg-tools .copy:visible").count(),0);
   await shot(page,"compacting");
   await page.locator("#openIndex").tap();
   await page.locator("#findQuery").fill("压缩");
@@ -961,7 +962,7 @@ test("a context checkpoint moves from active to completed in place and is search
   await first.locator(".message").tap();
   await page.reload();await line.waitFor();
   assert.equal(await line.innerText(),"上下文已压缩");
-  assert.equal(await page.locator(".msg-tools .copy:visible").count(),0);
+  assert.equal(await page.locator("article.codex .msg-tools .copy:visible").count(),0);
 });
 
 test("an active conversation reads as one reply, gives typing a full line and keeps both actions visible",async t=>{
@@ -1629,12 +1630,15 @@ for (const [width,id] of [[320,one],[390,two],[1024,two]]) test("first touch on 
   assert.ok(await menu.isVisible(),"first tap missed the ellipsis");
   assert.equal(await page.locator("#menuTitle").textContent(),title);
   assert.equal(page.url(),before);
+  assert.ok(await page.locator("#threads .thread-menu").evaluateAll(els=>els.length>1 &&
+    els.every(el=>el.inert===(el.ariaExpanded!=="true"))));
   assert.deepEqual(await more.locator("svg").boundingBox(),icon);
   assert.deepEqual(await row.locator(".thread-name").boundingBox(),name);
   await checkTouchTargets(more);
   if (width===390) await shot(page,"first-tap");
   await more.tap();
   await menu.waitFor({state:"hidden"});
+  assert.equal(await page.locator("#threads .thread-menu[inert]").count(),0);
   await row.locator(".thread-name").tap();
   if (id!==one) await page.waitForFunction(id=>location.hash==="#"+id,id);
   else await page.locator("#drawer").waitFor({state:"hidden"});
@@ -2158,11 +2162,225 @@ async function longTouch(page,item,until) {
   }
 }
 
+test("sent message tools copy raw text, cancel safely and send only the revision once",async t=>{
+  const data=head(), message=data.turns[0].messages[0], sent=[];
+  message.at=1756253593;
+  message.text="第二天走沿湖步道，\n把午餐安排在 12:30。";
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:736,
+    init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>window.copied=text}}),
+    api(path,req){
+      if (path.endsWith(one)) return {json:data};
+      if (path.endsWith("/send")) {
+        sent.push(req.postDataJSON());
+        data.turns=[{...data.turns[0],id:"new",messages:[{...message,text:sent[0].text}]}];
+      }
+    }});
+  const mine=page.locator("article.user"),field=page.locator("#text"),bar=page.locator("#revisionBar");
+  const edit=mine.getByRole("button",{name:"编辑消息"}), copy=mine.getByRole("button",{name:"复制消息"});
+  await mine.waitFor();
+  await checkTouchTargets(mine.locator("button:visible"));
+  await shot(page,"sent-tools");
+  await copy.tap();
+  assert.equal(await page.evaluate(()=>window.copied),message.text);
+  const draft="我正在写的另一条草稿";
+  await field.fill(draft);
+  await page.locator("#chatFiles").setInputFiles({name:"笔记.md",mimeType:"text/markdown",buffer:Buffer.from("test")});
+  await page.locator("#chatPicks .picked").waitFor();
+  await edit.tap();
+  assert.equal(await field.inputValue(),message.text);
+  assert.ok(await field.evaluate(el=>el===document.activeElement));
+  assert.equal(await page.locator("#chatPicks .picked").count(),0);
+  assert.match(await bar.innerText(),/替换原回复.*移除后续消息.*不会撤销/);
+  await field.fill("取消时丢弃这个修改");
+  await page.locator("#cancelRevision").tap();
+  assert.equal(await field.inputValue(),draft);
+  await page.locator("#chatPicks .picked").waitFor();
+  await mine.getByRole("button",{name:"更多消息操作"}).tap();
+  await page.locator("#replySheet").getByRole("button",{name:"编辑消息"}).tap();
+  const revised=message.text.replace("12:30","13:00");
+  await field.fill(revised);
+  await bar.getByRole("button",{name:"复制编辑后的文本"}).tap();
+  assert.equal(await page.evaluate(()=>window.copied),revised);
+  await shot(page,"editing-sent");
+  assert.equal(await mine.locator(".message").textContent(),message.text);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+  await page.locator("#send").evaluate(b=>{b.click();b.click()});
+  await bar.waitFor({state:"hidden"});
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].text,revised);
+  assert.deepEqual(sent[0].edit,{turn:"turn-1",item:"item1",token:message.editToken,latest:"turn-1"});
+  assert.ok(!("attachments" in sent[0]) && !("skills" in sent[0]));
+  assert.equal(await field.inputValue(),draft);
+  await page.locator("#chatPicks .picked").waitFor();
+  await mine.locator(".message").filter({hasText:"13:00"}).waitFor();
+  assert.equal(await page.locator("article.codex").count(),0);
+  assert.equal(await page.locator("#sendState").innerText(),"消息已更新。");
+});
+
+test("sent message revision survives switching and rejection, never queues or steers and confirms newer history",async t=>{
+  const sent=[], data=head();
+  data.turns[0].status="inProgress"; data.canSteer=true;
+  data.turns[0].messages[0].files=["步道.jpg"];
+  const {page}=await mobile(t,{thread:one,width:320,height:600,colorScheme:"dark",api(path,req){
+    if (path.endsWith(one)) return {json:data};
+    if (path.endsWith("/send")) {
+      sent.push(req.postDataJSON());
+      if (sent.length===1) return {status:400,json:{error:"请重试"}};
+    }
+  }});
+  const field=page.locator("#text"),bar=page.locator("#revisionBar");
+  await page.locator("article.user").waitFor();
+  await field.fill("原草稿");
+  await page.locator("article.user .message").dispatchEvent("contextmenu");
+  await page.locator("#replySheet").getByText("编辑消息",{exact:true}).tap();
+  assert.match(await bar.innerText(),/保留原附件/);
+  assert.ok(await page.locator("#steer").isHidden() && await page.locator("#send").isDisabled());
+  await field.fill("改成下午出发");
+  await shot(page,"editing-dark");
+  await page.evaluate(id=>location.hash=id,two);
+  await page.waitForFunction(id=>sid===id && loaded,two);
+  assert.ok(await bar.isHidden());
+  assert.equal(await field.inputValue(),"");
+  await field.fill("其他会话的内容");
+  await page.evaluate(id=>location.hash=id,one);
+  await page.waitForFunction(id=>sid===id && loaded,one);
+  assert.equal(await field.inputValue(),"改成下午出发");
+  assert.ok(await bar.isVisible());
+  assert.equal(sent.length,0);
+  assert.ok(await page.locator("#send").isDisabled());
+  data.turns[0].status="completed";
+  data.queued=true;
+  await page.locator("#refresh").tap();
+  await page.waitForFunction(()=>headBase.queued);
+  assert.ok(await page.locator("#send").isDisabled());
+  data.queued=false;
+  await page.locator("#refresh").tap();
+  await page.waitForFunction(()=>!document.getElementById("send").disabled);
+  await page.locator("#send").tap();
+  await page.locator("#sendState").getByText("请重试").waitFor();
+  assert.ok(await bar.isVisible());
+  assert.equal(await field.inputValue(),"改成下午出发");
+  data.turns.unshift({id:"later",status:"completed",messages:[{id:"late",role:"codex",text:"新的桌面回复",files:[]}]});
+  await page.locator("#refresh").tap();
+  await page.getByText("新的桌面回复",{exact:true}).waitFor();
+  await page.locator("#send").tap();
+  await page.locator("#revisionDialog").waitFor();
+  await shot(page,"revision-confirm");
+  await page.locator("#reviewRevision").tap();
+  assert.equal(sent.length,1);
+  assert.equal(await field.inputValue(),"改成下午出发");
+  await page.locator("#send").tap();
+  await page.locator("#confirmRevision").tap();
+  await bar.waitFor({state:"hidden"});
+  assert.equal(sent.length,2);
+  assert.ok(sent.every(b=>b.edit.turn==="turn-1" && b.text==="改成下午出发" && !b.attachments && !b.steer && !b.queueOnly));
+  assert.deepEqual(sent.map(b=>b.edit.latest),["turn-1","later"]);
+  assert.equal(await field.inputValue(),"原草稿");
+});
+
+test("sent message revision keeps parked notes and skills out of the request through a lost receipt",async t=>{
+  const sent=[];
+  let confirmed=false;
+  const {page}=await mobile(t,{thread:one,width:375,height:740,api(path,req){
+    if (path==="/api/skills") return {json:{skills:skillRows}};
+    if (path.endsWith("/send")) { sent.push(req.postDataJSON()); return "abort"; }
+    if (path.endsWith("/receipt")) return {json:{status:confirmed?"accepted":"missing"}};
+  }});
+  const field=page.locator("#text"),notes=page.locator("#notePicks button"),skills=page.locator("#chatSkills button");
+  const pencil=page.locator("article.user").getByRole("button",{name:"编辑消息"});
+  await pencil.waitFor();
+  await selectForNote(page,"article.codex .message p");
+  await page.locator("#noteSelection").tap();
+  await page.locator("#noteText").fill("暂存的批注");
+  await page.locator("#noteDone").tap();
+  await field.fill("$pdf");
+  await page.locator("#suggestRows button").tap();
+  await field.fill("未发送的正文");
+  await notes.waitFor();
+  await skills.waitFor();
+  await pencil.tap();
+  await field.fill("只发送修改后的消息");
+  assert.equal(await notes.count()+await skills.count(),0);
+  await field.press("Control+Enter");
+  await page.locator("#unlock").waitFor();
+  assert.ok(await page.locator("#cancelRevision").isDisabled());
+  assert.ok(await field.evaluate(el=>el.readOnly));
+  assert.equal(sent[0].text,"只发送修改后的消息");
+  assert.equal(sent[0].skills,undefined);
+  confirmed=true;
+  await page.locator("#refresh").tap();
+  await page.locator("#revisionBar").waitFor({state:"hidden"});
+  assert.equal(sent.length,1);
+  assert.equal(await field.inputValue(),"未发送的正文");
+  await skills.waitFor();
+  await notes.tap();
+  assert.equal(await page.locator("#noteText").inputValue(),"暂存的批注");
+});
+
+test("sent message editing leaves the keyboard room and Escape restores the original draft",async t=>{
+  const data=head();
+  data.turns[0].messages[0].text="段落和补充说明。\n".repeat(42);
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:640,api:p=>p.endsWith(one)?{json:data}:undefined});
+  const pencil=page.locator("article.user").getByRole("button",{name:"编辑消息"}),field=page.locator("#text");
+  await field.fill("之前的草稿");
+  await pencil.press("Enter");
+  await page.setViewportSize({width:320,height:356});
+  await page.locator("body.short").waitFor();
+  assert.equal(await field.inputValue(),data.turns[0].messages[0].text);
+  await shot(page,"edit-keyboard");
+  for (const sel of ["#cancelRevision","#text","#send"]) {
+    const r=await page.locator(sel).boundingBox();
+    assert.ok(r.y>=0 && r.y+r.height<=357 && r.width>=44 && r.height>=44 && r.x+r.width<=321,JSON.stringify({sel,r}));
+  }
+  await page.keyboard.press("Escape");
+  assert.ok(await page.locator("#revisionBar").isHidden());
+  assert.equal(await field.inputValue(),"之前的草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("sent message edits cannot delete a turn from a steering item or repeat a partial edit",async t=>{
+  const data=head(), sent=[];
+  data.turns[0].messages.splice(1,0,{role:"user",id:"steer",text:"还有一个补充",files:[]});
+  const {page}=await mobile(t,{thread:one,api(path,req){
+    if (path.endsWith(one)) return {json:data};
+    if (path.endsWith("/send")) { sent.push(req.postDataJSON()); return {json:{status:"reverted"}}; }
+  }});
+  const mine=page.locator("article.user"),field=page.locator("#text");
+  await mine.nth(1).waitFor();
+  assert.equal(await mine.nth(1).getByRole("button",{name:"编辑消息"}).count(),0);
+  await mine.nth(1).getByRole("button",{name:"更多消息操作"}).tap();
+  assert.equal(await page.locator("#replySheet").getByText("编辑消息").count(),0);
+  await page.locator("#replyClose").tap();
+  await field.fill("普通草稿");
+  await mine.first().getByRole("button",{name:"编辑消息"}).tap();
+  await field.fill("需要保留的修改");
+  await page.locator("#send").tap();
+  await page.locator("#revisionHint").filter({hasText:"未启动"}).waitFor();
+  assert.equal(await field.inputValue(),"需要保留的修改");
+  assert.ok(await page.locator("#send").isDisabled());
+  await field.press("Control+Enter");
+  await page.locator("#cancelRevision").tap();
+  assert.equal(await field.inputValue(),"普通草稿");
+  assert.equal(sent.length,1);
+});
+
+test("sent message copy falls back to selectable text and read-only devices cannot edit",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,api:p=>p==="/api/auth"?{json:{readOnly:true}}:undefined,
+    init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async()=>{throw Error("denied")}}})});
+  const mine=page.locator("article.user");
+  await mine.getByRole("button",{name:"复制消息"}).tap();
+  assert.equal(await page.locator("#replyExcerpt").inputValue(),head().turns[0].messages[0].text);
+  await page.locator("#replyClose").tap();
+  await mine.getByRole("button",{name:"更多消息操作"}).tap();
+  assert.equal(await page.getByRole("button",{name:"编辑消息"}).count(),0);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
 test("phase 1 message long press and desktop menu copy, select and quote without sending",async t=>{
   const {page,calls}=await mobile(t,{thread:one,init:()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async s=>window.copied=s}})});
   const mine=page.locator("article.user .message"),reply=page.locator("article.codex .message"),sheet=page.locator("#replySheet");
   await mine.waitFor();
-  assert.equal(await page.locator("article.user .msg-tools").count(),0);
+  assert.equal(await page.locator("article.user .msg-tools").count(),1);
   await longTouch(page,mine,()=>sheet.waitFor());
   await sheet.getByText("复制消息",{exact:true}).tap();
   await sheet.waitFor({state:"hidden"});
@@ -2296,7 +2514,7 @@ test("phase 1 read-only context menus never allow quoting or feedback or fetch a
     await body.click({button:"right"});
     const sheet=page.locator("#replySheet");
     await sheet.waitFor();
-    assert.doesNotMatch(await sheet.innerText(),/反馈|引用/);
+    assert.doesNotMatch(await sheet.innerText(),/编辑|反馈|引用/);
     await sheet.getByText("选择复制").tap();
     assert.equal(await page.locator("#quoteSelection").count(),0);
     await page.keyboard.press("Escape");
@@ -2447,6 +2665,27 @@ for(const [width,height] of [[320,568],[390,844],[1200,810]]) test("drawer conte
   assert.ok(await page.locator("#drawer").isVisible());
   assert.deepEqual(await geometry(),before);
   assert.equal(new URL(page.url()).hash,"#"+one);
+  assert.ok(!calls.some(c=>c.startsWith("POST ")));
+});
+
+test("a short phone can reach the last menu item without scrolling the thread list",async t=>{
+  const {page,calls}=await mobile(t,{thread:one,width:320,height:500,direct:true});
+  await showSidebar(page);
+  const trigger=page.locator("#drawer .thread-row:has(.thread[aria-current]) .thread-menu");
+  await trigger.waitFor();
+  const geometry=()=>trigger.boundingBox();
+  const menu=page.locator("#threadMenu"), before=await geometry();
+  await trigger.tap();
+  await menu.waitFor();
+  await shot(page,"menu-before-scroll");
+  assert.ok(await menu.evaluate(el=>el.scrollHeight>el.clientHeight));
+  const rename=page.locator("#renameChat");
+  await rename.scrollIntoViewIfNeeded();
+  await shot(page,"menu-after-scroll");
+  assert.ok(await menu.evaluate(el=>el.scrollTop>0));
+  await rename.tap();
+  await page.locator("#renameDialog").waitFor();
+  assert.deepEqual(await geometry(),before);
   assert.ok(!calls.some(c=>c.startsWith("POST ")));
 });
 
@@ -2758,7 +2997,7 @@ test("annotation cards keep quoted text, comments, copy and search on a narrow p
   assert.ok(await page.locator("#messages").evaluate(e=>e.scrollWidth<=e.clientWidth));
   await shot(page,"annotation");
   await page.locator("article.user .message").dispatchEvent("contextmenu");
-  await page.getByRole("button",{name:"复制消息",exact:true}).tap();
+  await page.locator("#replySheet").getByRole("button",{name:"复制消息",exact:true}).tap();
   assert.equal(await page.evaluate(()=>window.copied),
     "> 请在电脑上确认。\n我不喜欢这个步骤。\n\n> "+request.annotations[1].quote+"\n\n"+request.text);
   await page.locator("#chatMenu").tap();
@@ -2817,6 +3056,7 @@ test("manual refresh keeps the reading position until the new message is request
   assert.ok(Math.abs(await box.evaluate(el=>el.scrollTop)-240)<3);
   await page.locator("#latest").click();
   await page.locator("#latest").waitFor({state:"hidden"});
+  await page.waitForFunction(()=>!jumping);
   assert.ok(await box.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2));
   await box.evaluate(el=>el.scrollTop=1);
   await page.locator("#messages article").nth(4).waitFor();
@@ -3767,6 +4007,9 @@ test("accessibility checks on login, list, chat and desktop", {skip:!process.env
   await page.locator("#threads button").first().click();
   await page.locator("#messages article").first().waitFor();
   await scan(page,"chat");
+  await page.locator("article.user").getByRole("button",{name:"编辑消息"}).tap();
+  await scan(page,"edit sent message");
+  await page.locator("#cancelRevision").tap();
   await page.locator("#modelButton").tap();
   await page.locator("#modelLive").check();
   await scan(page,"start-method");

@@ -49,6 +49,7 @@ const fullClock = new Intl.DateTimeFormat("zh-CN",{hour:"2-digit",minute:"2-digi
 const thisYear = new Intl.DateTimeFormat("zh-CN",{month:"short",day:"numeric"});
 const fullDate = new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"short",day:"numeric"});
 const drafts = new Map(), threads = new Map(), sending = new Set();
+const revisions = new Map();
 const projects = new Map(), sections = new Map(), expansion = new Map(), limits = new Map();
 const selections = new Map();
 let options = [], desktopModel = "", desktopEffort = "";
@@ -697,7 +698,7 @@ function saveDraft() {
 function reopen() {
   saveDraft();
   const count = [...drafts.values(),newDraft].filter(value => value.trim()).length;
-  if ((count || pickedFiles.size || pickedSkills.size || noteDrafts.size) && !confirm("刷新将清空草稿、注释、附件和已选技能。需要保留时，请先取消并复制内容。仍要刷新吗？")) return;
+  if ((count || revisions.size || pickedFiles.size || pickedSkills.size || noteDrafts.size) && !confirm("刷新将清空草稿、注释、附件和已选技能。需要保留时，请先取消并复制内容。仍要刷新吗？")) return;
   location.reload();
 }
 function showLogin(expired) {
@@ -746,8 +747,12 @@ function showLogin(expired) {
   $("pairExpiry").textContent = $("quotaPair").textContent = "";
   selections.clear(); options = [];
   closePreview();
-  if (expired && scope) saveDraft();
-  else { drafts.clear(); noteDrafts.clear(); submitted.clear(); scope = null; }
+  if ($("revisionDialog").open) $("revisionDialog").close();
+  if (expired && scope) {
+    saveDraft();
+    for (const saved of revisions.values()) saved.files=saved.skills=saved.selection=undefined;
+  } else { drafts.clear(); revisions.clear(); noteDrafts.clear(); submitted.clear(); scope = null; }
+  $("revisionBar").hidden=true;
   ++group; clearTimeout(timer); logged = false; csrf = null; sid = null;
   canSwitch = false;
   clearShareAction();
@@ -779,7 +784,7 @@ async function session(initial) {
   $("boot").hidden = false; $("login").hidden = true; notice();
   try {
     const value = initial?.csrf && typeof initial.readOnly === "boolean" ? initial : (await api("/api/auth")).value;
-    if (!value.scope || value.scope !== scope) { drafts.clear(); noteDrafts.clear(); submitted.clear(); }
+    if (!value.scope || value.scope !== scope) { drafts.clear(); revisions.clear(); noteDrafts.clear(); submitted.clear(); }
     scope = value.scope; offline = false; renewEntry = false;
     desktopMode = value.desktopMode || "";
     shelf=readShelf();
@@ -1248,7 +1253,7 @@ function ignored(row) {
 }
 const bucket = row => row.attention ? "attention" : ignored(row) ? undefined : row.workState;
 const draftMatches=new Set();
-const hasDraft=id=>!!(drafts.get(id)?.trim() || hasFiles(id) || hasSkills(id) || noteDrafts.has(id));
+const hasDraft=id=>!!(drafts.get(id)?.trim() || revisions.has(id) || hasFiles(id) || hasSkills(id) || noteDrafts.has(id));
 const editableDraft=id=>!readOnly && hasDraft(id) && !pendingId(id);
 function inDrawerFolder(id) {
   if (drawerTab==="unfiled") return !shelf.filed[id];
@@ -1980,6 +1985,7 @@ function hideActions(id,restore=false) {
   if (!inlineAction || inlineAction.panel.id!==id) return;
   const {panel,trigger}=inlineAction;
   inlineAction.observer?.disconnect();
+  for (const button of inlineAction.covered || []) button.inert=false;
   inlineAction=null;
   watchBack();
   panel.inert=true;
@@ -2019,6 +2025,12 @@ function showActions(id,trigger=document.activeElement) {
     panel.inert=false;
     panel.hidden=false;
     if (trigger?.getAttribute("aria-controls")===id) trigger.ariaExpanded="true";
+    if (drawer && id==="threadMenu") {
+      // While the menu is open, tapping another row only dismisses it. Don't
+      // leave partially covered ellipses as tiny active targets underneath.
+      inlineAction.covered=$("threads").querySelectorAll(".thread-menu:not([aria-expanded=true])");
+      for (const button of inlineAction.covered) button.inert=true;
+    }
     if (drawer && globalThis.ResizeObserver) {
       const observer=inlineAction.observer=new ResizeObserver(placeDrawerMenu);
       observer.observe(slot);
@@ -3485,19 +3497,20 @@ $("switchConfirm").onclick = async () => {
   finally { if (current === group) $("awaken").disabled = false; }
 };
 
-function copyButton(value, label) {
-  const button = node("button", label, "copy plain");
+function copyButton(value, label, fallback, button=node("button", label, "copy plain")) {
   button.type = "button";
   let reset;
   button.onclick = async () => {
     const current = group;
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(typeof value==="function" ? value() : value);
       clearTimeout(reset);
       button.textContent = "已复制"; button.dataset.done = "true";
       reset = setTimeout(() => { button.textContent = label; button.dataset.done = "false"; }, 1600);
     } catch {
-      if (current === group) notice("浏览器未允许复制，可长按选中文字。");
+      if (current!==group) return;
+      if (fallback && button.isConnected) fallback();
+      else notice("浏览器未允许复制，可长按选中文字。");
     }
   };
   return button;
@@ -4011,7 +4024,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui51"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui52"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -5089,6 +5102,78 @@ function appendDraft(value) {
 const quoted = value=>value.split("\n").map(line=>"> "+line).join("\n")+"\n\n";
 // Keep excerpts and comments in this tab, scoped like the rest of each draft.
 const noteDrafts=new Map();
+// Keep the unsubmitted draft separate from the signed original turn.
+copyButton(()=>$("text").value,"复制编辑后的文本",()=>{
+  $("text").focus();
+  $("text").select();
+  sendHint("已选中编辑后的文字，可长按复制。");
+},$("copyRevision"));
+function editSent(body) {
+  if (!body?.isConnected || !sid || !loaded || readOnly) return;
+  const key=body.parentElement.dataset.messageKey;
+  const item=cards.get(key), field=$("text");
+  if (item?.msg.role!=="user" || !item.msg.editToken || !headBase?.turns[0]) return;
+  closeReply();
+  if (field.readOnly || sending.has(sid) || pendingId(sid)) return sendHint("请先核对上一条消息的发送结果。",true);
+  const saved=revisions.get(sid);
+  if (saved) {
+    if (saved.key!==key) sendHint("请先发送或取消正在编辑的消息。",true);
+    field.focus({preventScroll:true});
+    return;
+  }
+  closeEditing();
+  revisions.set(sid,{key,text:field.value,start:field.selectionStart,end:field.selectionEnd,pasted:field.pasted,
+    turn:item.turnId,item:item.msg.id,token:item.msg.editToken,latest:headBase.turns[0].id,
+    files:pickedFiles.get(sid),skills:pickedSkills.get(sid),liveAfter,
+    notes:noteDrafts.get(sid),selection:selections.get(sid),hasAttachments:!!item.msg.files.length});
+  pickedFiles.delete(sid); pickedSkills.delete(sid); noteDrafts.delete(sid); selections.delete(sid);
+  liveAfter="";
+  if (item.msg.annotations?.length) {
+    noteDrafts.set(sid,item.msg.annotations.map(row=>({...noteRow(),text:row.quote,annotation:row.comment})));
+  }
+  field.value=item.msg.text;
+  field.pasted=null;
+  resetNoteView();
+  saveDraft();
+  sendHint();
+  modelLabel(); updateComposer(); fitText();
+  field.focus({preventScroll:true});
+  field.setSelectionRange(field.value.length,field.value.length);
+}
+function finishDraft(thread) {
+  const saved=revisions.get(thread);
+  revisions.delete(thread);
+  for (const [store,value] of [[drafts,saved?.text],[pickedFiles,saved?.files],[pickedSkills,saved?.skills],
+      [noteDrafts,saved?.notes],[selections,saved?.selection]]) {
+    if (value) store.set(thread,value);
+    else store.delete(thread);
+  }
+  if (thread===sid) {
+    const field=$("text");
+    field.value=saved?.text || "";
+    field.pasted=saved?.pasted || null;
+    if (saved) field.setSelectionRange(saved.start,saved.end);
+    resetNoteView();
+  }
+}
+$("cancelRevision").onclick=()=>{
+  if (!revisions.has(sid) || readOnly || sending.has(sid) || pendingId(sid)) return;
+  closeEditing();
+  liveAfter=revisions.get(sid).liveAfter===liveAvailable ? liveAvailable : "";
+  finishDraft(sid);
+  sendHint();
+  modelLabel(); updateComposer(); fitText();
+};
+$("reviewRevision").onclick=()=>$("revisionDialog").close();
+$("confirmRevision").onclick=()=>{
+  const dialog=$("revisionDialog"), saved=revisions.get(sid);
+  dialog.close();
+  if (!saved || saved!==dialog.edit || $("send").disabled) return;
+  saved.confirmed=dialog.latest;
+  try { $("compose").requestSubmit($("send")); }
+  finally { delete saved.confirmed; }
+};
+$("revisionDialog").onclose=()=>{ $("revisionDialog").edit=null; };
 let editingNote=null, notePick=null, removedNote=null, nativeQuote=null;
 const noteReady=row=>!!(row?.text && row.annotation.trim());
 const unfinishedNotes=key=>noteDrafts.get(key)?.some(row=>!noteReady(row));
@@ -5518,6 +5603,8 @@ function replyOptions(value,own=false,body=null) {
     }
   });
   const options = [copy,replyButton("选择复制",()=>selectReply(value,own,body))];
+  if (own && !readOnly && cards.get(body?.parentElement?.dataset.messageKey)?.msg.editToken)
+    options.push(replyButton("编辑消息",()=>editSent(body)));
   if (!readOnly) options.push(replyButton("引用到草稿",()=>appendDraft(quoted(value))));
   if (!own && !readOnly && body) options.push(replyButton("添加注释",()=>pickReply(body)));
   if (navigator.share) options.push(replyButton("分享文字",async()=>{
@@ -5996,17 +6083,17 @@ function messageCard(turn,msg,final,canUndo,previous,single) {
   appendAttachments(card,files.filter((file,i)=>!file.parentNode && !previews?.has(i)));
   card.append(...results);
   if (final && !readOnly && turn.changes?.length) card.append(changeCard(turn,canUndo));
-  if (own) {
-    if (msg.at) card.append(messageTime(msg.at,true));
-    return card;
-  }
   const actions = node("div","","msg-tools");
-  if (msg.at) actions.append(messageTime(msg.at,false));
+  if (msg.at) actions.append(messageTime(msg.at,own));
   if (msg.text || msg.annotations?.length) {
-    const copy = copyButton(messageText(msg),"复制");
+    const value=messageText(msg);
+    const copy = copyButton(value,own ? "复制消息" : "复制",own ? ()=>selectReply(value,true,body) : null);
     copy.ariaLabel = copy.title = copy.textContent;
     actions.append(copy);
-    if (final) replyTools(actions,messageText(msg),body);
+    if (own) {
+      if (!readOnly && msg.editToken) actions.append(replyButton("编辑消息",()=>editSent(body),"pencil"));
+      actions.append(replyButton("更多消息操作",()=>messageMenu(body),"more"));
+    } else if (final) replyTools(actions,value,body);
     else {
       revealCopyOnTap(body,copy,previous);
       if (!readOnly && !plan) actions.append(noteAction(body));
@@ -6085,7 +6172,7 @@ function renderTurns(animate = false) {
       const final = answer===msg, canUndo = final && turn.canUndo && turns.keys().next().value===turn.id;
       const endState = final ? JSON.stringify([turn.changes,turn.undone,!!canUndo]) :
         msg.role==="activity" ? JSON.stringify([turn.status,single,msg.steps,msg.earlier,msg.seconds]) : "";
-      if (!old || old.endState !== endState || old.msg.role !== msg.role || old.msg.at !== msg.at || old.msg.text !== msg.text ||
+      if (!old || old.endState !== endState || old.msg.role !== msg.role || old.msg.at !== msg.at || old.msg.text !== msg.text || old.msg.editToken !== msg.editToken ||
           JSON.stringify(old.msg.annotations) !== JSON.stringify(msg.annotations) ||
           JSON.stringify(old.msg.questionReplies) !== JSON.stringify(msg.questionReplies) ||
           JSON.stringify(old.msg.fileSpans) !== JSON.stringify(msg.fileSpans) ||
@@ -6094,7 +6181,7 @@ function renderTurns(animate = false) {
         const card = messageCard(turn,msg,final,canUndo,old?.card,single);
         card.dataset.messageKey = key;
         if (!old && animate) card.className += " fresh";
-        cards.set(key,{card,msg,endState});
+        cards.set(key,{card,msg,endState,turnId:turn.id});
       }
       const card = cards.get(key).card;
       // Each user message and its last answer are reading stops. Progress
@@ -7046,10 +7133,11 @@ function composerState() {
   state.hasFiles=String(hasFiles(sid));
   state.running=String(!!activeTurn);
   const empty=state.hasText==="false" && state.hasFiles==="false";
-  const stop=empty && canInterruptTurn();
+  const revising=revisions.has(sid);
+  const stop=!revising && empty && canInterruptTurn();
   $("stopReply").hidden=!stop;
   $("send").hidden=stop;
-  const dualAction=!!activeTurn && canSteer && !readOnly && !hasSkills(sid);
+  const dualAction=!revising && !!activeTurn && canSteer && !readOnly && !hasSkills(sid);
   $("steer").hidden=stop || !dualAction;
   $("steerHelp").textContent=empty ? "如何中断" : "桌面引导";
   return dualAction;
@@ -7063,6 +7151,17 @@ function updateComposer() {
   const field = $("text"), busy = sending.has(sid);
   const op = pendingId(sid);
   const isLocked = !!op || busy;
+  const revision=revisions.get(sid);
+  $("revisionBar").hidden=!revision;
+  $("cancelRevision").disabled=isLocked;
+  const blocked=revision && (activeTurn || headBase?.queued || !headBase?.turns[0] || revision.reverted);
+  const title=revision?.hasAttachments ? "编辑消息 · 保留原附件" : "编辑消息";
+  if ($("revisionTitle").textContent!==title) $("revisionTitle").textContent=title;
+  const hint=!revision ? "" : revision.reverted ? "原回复和后续消息已移除，新回复未启动。请复制修改后核对会话。" :
+    blocked ? "等本轮和排队消息结束后，才能发送修改。" :
+    "发送将替换原回复，移除后续消息。文件改动和已执行的命令不会撤销。";
+  if ($("revisionHint").textContent!==hint) $("revisionHint").textContent=hint;
+  $("copyRevision").disabled=!field.value;
   // Match Python's character count without letting maxlength truncate a paste.
   const text = chatText();
   const size = skillLength(sid,text);
@@ -7081,7 +7180,7 @@ function updateComposer() {
   $("addContent").disabled = $("expandText").disabled = isLocked;
   $("tuneModel").disabled = $("modelButton").disabled = isLocked || !!activeTurn || !!headBase?.queued;
   field.ariaInvalid = String(tooLong);
-  $("send").disabled = isLocked || !!incomplete || modelIncomplete(false) || storageBlocked || !loaded || paused || offline || stale || (!text && !hasFiles(sid) && !hasSkills(sid)) || tooLong;
+  $("send").disabled = isLocked || !!blocked || !!incomplete || modelIncomplete(false) || storageBlocked || !loaded || paused || offline || stale || (!text && !hasFiles(sid) && !hasSkills(sid)) || tooLong;
   $("steer").disabled = $("send").disabled || !canSteer || hasSkills(sid);
   $("send").dataset.sending = String(busy);
   $("count").textContent = tooLong ? "超出 " + (size-messageLimit) + " 字" :
@@ -7165,13 +7264,14 @@ function collapseTop() {
   else if (editingNote && !taskPage && !queuePanel) finishNote(true);
   else if (taskPage) $(taskPage.id+"Close").click();
   else if (queuePanel) $(queuePanel.removing ? "queueKeep" : "queueClose").click();
+  else if (revisions.has(sid) && !$("cancelRevision").disabled) $("cancelRevision").click();
   else return false;
   return true;
 }
 let backWatcher;
 function watchBack() {
   if (!globalThis.CloseWatcher) return;
-  if (!suggestion && !editingNote && !inlineAction && !draftTool && !taskPage && !queuePanel && !$("findDialog").open) {
+  if (!suggestion && !editingNote && !revisions.has(sid) && !inlineAction && !draftTool && !taskPage && !queuePanel && !$("findDialog").open) {
     backWatcher?.destroy();
     backWatcher=null;
   } else if (!backWatcher) {
@@ -7301,27 +7401,29 @@ function showRunningModel(turn) {
 }
 
 function modelLabel() {
-  const queueAction = !!activeTurn || !!headBase?.queued;
+  const revising = revisions.has(sid);
+  const queueAction = !revising && (!!activeTurn || !!headBase?.queued);
   const choice = queueAction ? null : selections.get(sid);
   const live = !!liveAfter || !!choice;
   const dualAction = composerState();
   $("steer").classList?.toggle("primary", dualAction);
   $("steer").title = "引导当前任务 (Ctrl / ⌘ + Shift + Enter)";
-  $("steerHelp").hidden = !activeTurn || readOnly || canSteer || hasSkills(sid);
+  $("steerHelp").hidden = revising || !activeTurn || readOnly || canSteer || hasSkills(sid);
   if ((draftTool?.panel===$("steerDialog") && $("steerHelp").hidden) ||
       (draftTool?.panel===$("desktopSwitch") && (draftTool.trigger.hidden || draftTool.turn!==activeTurn))) closeEditing();
   $("send").classList?.toggle("primary", !dualAction);
-  $("send").title = (queueAction ? "排队" : live ? "发送" : "发送，必要时在电脑打开此会话") + " (Ctrl / ⌘ + Enter)";
+  $("send").title = (revising ? "发送修改并替换原回复" : queueAction ? "排队" : live ? "发送" : "发送，必要时在电脑打开此会话") + " (Ctrl / ⌘ + Enter)";
   if ($("send").classList?.contains && $("send").classList.contains("queue-action") !== queueAction) {
     $("send").classList.toggle("queue-action",queueAction);
     if (queueAction) $("send").textContent="排队";
     else $("send").innerHTML='<svg aria-hidden="true"><use href="#i-send"/></svg>';
-    $("send").ariaLabel=queueAction?"排队":"发送";
   }
+  $("send").ariaLabel=revising?"发送修改并替换原回复":queueAction?"排队":"发送";
   $("modelButton").hidden = readOnly || !!activeTurn || !(desktopModel || liveAvailable || choice);
   modelControls(false,choice,live);
-  $("desktopHint").hidden=queueAction || live || !liveAvailable;
-  $("text").placeholder = queueAction ? dualAction ? "引导或排队…" : "输入排队消息…" :
+  $("desktopHint").hidden=revising || queueAction || live || !liveAvailable;
+  $("text").ariaLabel=revising ? "编辑消息" : "后续消息";
+  $("text").placeholder = revising ? "编辑消息…" : queueAction ? dualAction ? "引导或排队…" : "输入排队消息…" :
     live || liveAvailable ? "输入消息…" : "输入后续消息…";
 }
 function panelSelection(panel) {
@@ -7512,15 +7614,13 @@ function sentMessage(thread) {
 function accepted(thread, op, confirmation = "已交给原会话。", desktop = "") {
   const own = submitted.get(thread) === op;
   if (!clearPending(thread,op)) return;
-  if (own) { noteDrafts.delete(thread); pickedSkills.delete(thread); pickedFiles.delete(thread); drafts.delete(thread); selections.delete(thread); }
-  if (own) sentMessage(thread);
+  if (own) { finishDraft(thread); sentMessage(thread); }
   else scheduleList(0);
   if (sid !== thread) {
     if (logged && !sid && listLoaded) renderList();
     else if (logged && listLoaded) refreshDraftLabel(thread);
     return;
   }
-  if (own) { $("text").value = ""; resetNoteView(); }
   if (own) liveAfter = "";
   modelLabel();
   $("unlock").hidden = true;
@@ -7530,11 +7630,23 @@ function accepted(thread, op, confirmation = "已交给原会话。", desktop = 
   updateComposer(); fitText();
 }
 
+function reverted(thread, op) {
+  if (!clearPending(thread,op)) return;
+  const revision=revisions.get(thread);
+  if (revision) revision.reverted=true;
+  if (thread===sid) {
+    $("unlock").hidden=true;
+    sendHint(revision ? "" : "原回复和后续消息已移除，新回复未启动。请先核对原会话。",true);
+    updateComposer();
+  }
+}
+
 async function reconcile(thread, op) {
   const current = group;
   const {value} = await api("/api/threads/" + thread + "/receipt?id=" + encodeURIComponent(op));
   if (current !== group || pendingId(thread) !== op) return;
   if (value.status === "accepted") accepted(thread,op);
+  else if (value.status === "reverted") reverted(thread,op);
   else {
     sendHint("提交待确认，请先核对原会话，避免重复发送。",true);
     $("unlock").hidden = sending.has(thread);
@@ -7572,6 +7684,20 @@ $("compose").onsubmit = async event => {
   const thread = sid, text = chatText();
   if (readOnly || !thread || !loaded || unfinishedNotes(thread) || (!text && !hasFiles(thread) && !hasSkills(thread)) || skillLength(thread,text) > messageLimit || paused || offline || stale ||
       sending.has(thread) || pendingId(thread) || storageBlocked) return;
+  const revision=revisions.get(thread);
+  let edit;
+  if (revision) {
+    const latest=headBase?.turns[0]?.id;
+    if (!latest || steer || activeTurn || headBase.queued || revision.reverted) return;
+    if (revision.latest!==latest && revision.confirmed!==latest) {
+      const dialog=$("revisionDialog");
+      dialog.edit=revision;
+      dialog.latest=latest;
+      dialog.showModal();
+      return;
+    }
+    edit={turn:revision.turn,item:revision.item,token:revision.token,latest};
+  }
   let op;
   try {
     op = submissionId();
@@ -7584,19 +7710,20 @@ $("compose").onsubmit = async event => {
   unchanged = 0; followUntil = Date.now() + 60000;
   sending.add(thread); pendingState();
   const queueOnly = !steer && (!!activeTurn || !!headBase?.queued);
-  const confirmation = steer ? "已引导当前任务。" : activeTurn ? "已排队，当前任务结束后执行。" :
+  const confirmation = edit ? "消息已更新。" : steer ? "已引导当前任务。" : activeTurn ? "已排队，当前任务结束后执行。" :
     queueOnly ? "已加入原队列。" :
     liveAfter || selections.has(thread) ? "本轮已启动，运行中可引导。" : "已交给原会话。";
   try {
     // Bind steering to the turn the user tapped, even if it ends during upload.
-    const body = {id:op,text,skills:skillIds(thread),selection:activeTurn || queueOnly ? undefined : selections.get(thread),
-      steer:steer ? activeTurn : undefined,liveAfter:!activeTurn && liveAfter || undefined,
+    const body = {id:op,text,edit,skills:skillIds(thread),selection:activeTurn || queueOnly ? undefined : selections.get(thread),
+      steer:steer ? activeTurn : undefined,liveAfter:!edit && !activeTurn && liveAfter || undefined,
       queueOnly:queueOnly || undefined};
     if (hasFiles(thread)) body.attachments = await uploadFiles(thread);
     const {value} = await api("/api/threads/" + thread + "/send",{body});
-    if (value.status === "accepted") {
+    if (value.status === "reverted") reverted(thread,op);
+    else if (value.status === "accepted") {
       if (sid === thread && value.desktop) quickSyncUntil = Date.now()+2800;
-      else if (sid === thread && (steer || liveAfter || selections.has(thread))) quickSyncUntil = Date.now()+1800;
+      else if (sid === thread && (edit || steer || liveAfter || selections.has(thread))) quickSyncUntil = Date.now()+1800;
       accepted(thread,op,confirmation,value.desktop);
     }
   } catch (err) {
