@@ -14,10 +14,10 @@
   <title>漫游终端 · RoamDeck</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon.png?v=4">
   <link rel="apple-touch-icon" href="/icon.png?v=4">
-  <link rel="stylesheet" href="/style.css?v=0.27.2-ui47">
+  <link rel="stylesheet" href="/style.css?v=0.27.2-ui48">
   <link rel="stylesheet" href="/katex/katex.min.css?v=0.19.2">
   <script src="/katex/katex.min.js?v=0.19.2" defer></script>
-  <script src="/app.js?v=0.27.2-ui47" defer></script>
+  <script src="/app.js?v=0.27.2-ui48" defer></script>
 </head>
 <body>
   <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -332,6 +332,10 @@
             </button>
           </div>
           <div class="send-modes">
+            <div id="runningModel" role="group" hidden>
+              <strong id="runningName"></strong>
+              <div><span id="runningEffort"></span><span id="runningSpeed"></span></div>
+            </div>
             <button type="button" class="plain model-name" id="modelButton" aria-controls="modelDialog" aria-expanded="false" aria-description="更换下一条消息的模型" hidden>选择模型</button>
             <button class="plain tune-model" type="button" id="tuneModel" hidden aria-label="思考强度和速度" aria-controls="modelDialog" aria-expanded="false"><svg aria-hidden="true"><use href="#i-tune"/></svg><span id="tuneValue">参数</span></button>
             <button type="button" class="plain circle add-button" id="addContent" aria-label="添加附件和工具" aria-controls="addDialog" aria-expanded="false"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>

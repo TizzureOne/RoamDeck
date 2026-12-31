@@ -3957,7 +3957,7 @@ async function openLayout(view) {
   frame.referrerPolicy="no-referrer";
   // Some reports reveal a hidden tab from location.hash before scrolling.
   // Keep the chapter inside the sandbox, separate from the chat's thread ID.
-  frame.src="/report-frame.html?v=0.27.2-ui47"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
+  frame.src="/report-frame.html?v=0.27.2-ui48"+(view.jump ? "#"+encodeURIComponent(view.jump) : "");
   $("reportLayout").ariaBusy="true";
   $("reportStage").dataset.loading="true";
   reportMode(true,layout.note);
@@ -7228,6 +7228,22 @@ function modelControls(first,choice,live) {
   tune.ariaLabel=tune.title;
 }
 
+function showRunningModel(turn) {
+  const info=$("runningModel"), current=turn?.modelSettings;
+  // Older bridges only know the thread defaults. Never infer a speed from the draft.
+  const name=current?.model || desktopModel, effort=current ? current.effort : desktopEffort;
+  info.hidden=readOnly || !activeTurn || !name;
+  if (info.hidden) return;
+  const level=efforts[effort] || effort || "强度未知";
+  const fast=tiers[current?.tier];
+  const speed=fast || (["standard","default"].includes(current?.tier) ? "标准" : "速度未知");
+  $("runningName").textContent=current ? name : "会话设置 · "+name;
+  $("runningEffort").textContent=level;
+  $("runningSpeed").textContent=speed;
+  $("runningSpeed").dataset.fast=String(!!fast);
+  info.ariaLabel=(current ? "本轮模型 " : "会话设置 ")+name+"，思考强度 "+level+"，"+speed;
+}
+
 function modelLabel() {
   const queueAction = !!activeTurn || !!headBase?.queued;
   const choice = queueAction ? null : selections.get(sid);
@@ -7246,7 +7262,7 @@ function modelLabel() {
     else $("send").innerHTML='<svg aria-hidden="true"><use href="#i-send"/></svg>';
     $("send").ariaLabel=queueAction?"排队":"发送";
   }
-  $("modelButton").hidden = readOnly || !(desktopModel || liveAvailable || choice);
+  $("modelButton").hidden = readOnly || !!activeTurn || !(desktopModel || liveAvailable || choice);
   modelControls(false,choice,live);
   $("desktopHint").hidden=queueAction || live || !liveAvailable;
   $("text").placeholder = queueAction ? dualAction ? "引导或排队…" : "输入排队消息…" :
@@ -7811,12 +7827,14 @@ function showHead(page) {
   canSteer = page.canSteer === true;
   updateInterrupt();
   const modelChanged=desktopModel!==(page.model||"") || desktopEffort!==(page.effort||"");
-  desktopModel=page.model||""; desktopEffort=page.effort||""; modelLabel();
+  desktopModel=page.model||""; desktopEffort=page.effort||"";
+  showRunningModel(latest);
+  modelLabel();
   if (modelChanged && modelPanel && !modelPanel.create && !modelPanel.loading && !selections.has(sid)) {
     markModel(modelPanel);
     showModels();
   }
-  $("continuous").hidden = !page.continuous;
+  $("continuous").hidden = !page.continuous || (!readOnly && !!activeTurn && latest.modelSettings?.effort==="persistent");
   const pending = page.actions || [];
   const sharedReply = canSteer && page.steerSource === "shared";
   const attention = pending.some(c => c.kind === "command") ? "command" : page.desktopApproval ? "computer" :
@@ -8043,7 +8061,7 @@ async function navigate({missing=false,fallback=null}={}) {
   queueFolded = true;
   $("steerHelp").hidden = true;
   liveAfter = liveAvailable = "";
-  $("modelButton").hidden=true;
+  $("runningModel").hidden=$("modelButton").hidden=true;
   activeTurn=""; canSteer=false; $("steer").hidden=true;
   $("queueRows").replaceChildren();
   desktopModel=desktopEffort="";

@@ -1,6 +1,6 @@
 @font-face {
   font-family: RoamDeckUI;
-  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui47") format("woff");
+  src: local("Source Han Sans CN"),local("思源黑体 CN"),url("/ui.woff?v=0.27.2-ui48") format("woff");
   font-display: swap;
 }
 :root {
@@ -1271,6 +1271,15 @@ body.short #actionStatus:not([data-warn=true]) { display: none }
 #requests input[type=checkbox] { width: 24px; height: 24px }
 #approvalLogin { display: grid; gap: .5rem; padding: .4rem .25rem }
 #compose { padding-bottom: 14px; flex: none }
+#runningModel {
+  flex: 1 1 0; min-width: 0; padding: 3px 0 4px 7px; overflow-wrap: anywhere;
+  font-size: .79rem; line-height: 1.35; color: var(--muted);
+}
+#runningName { color: var(--ink); font-size: .86rem; font-weight: 600 }
+#runningModel > div { display: flex; align-items: center; flex-wrap: wrap; column-gap: .46em }
+#runningSpeed { white-space: nowrap }
+#runningSpeed::before { content: "·"; margin-right: .46em; color: var(--muted) }
+#runningSpeed[data-fast=true] { color: var(--accent); font-weight: 600 }
 button.model-name {
   position: relative; display: block; min-width: 44px; padding: 4px 24px 4px 11px;
   color: var(--ink); font-size: .85rem; font-weight: 600; line-height: 1.26;

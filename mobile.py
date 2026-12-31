@@ -15,6 +15,7 @@ import uuid
 import phone_files
 import turn_edits
 from message_format import display_text, FILES
+from functools import lru_cache
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +27,7 @@ from preview import PLAYABLE, RestrictedDocument, Unavailable, asset_signature, 
 from reports import KEY as REPORT_KEY
 from interactions import STALE, desktop_approval, desktop_cards, desktop_message, message_for
 from native import Native, NativeError, NativeReader, NotSent, input_parts
-from sidebar import creation_projects, label, lifecycle, sidebar, work_status
+from sidebar import _recent_lines, creation_projects, history_prefix, label, lifecycle, session_log, sidebar, work_status
 from sync_view import Updates, encoded
 from vendor.bridge_auth import Auth, LoginRejected, password_record
 
@@ -123,6 +124,108 @@ def new_thread_choices(app):
                 view['folder'] = str(index+1)+' · '+(label(Path(path).name) or '工作目录')
             result[key] = (view, (pid,title,roots,index))
     return result
+
+
+def _model_records(stream, size, sid, minimum=0):
+    """Read only typed settings and context records, never text from a message."""
+    for offset, line in _recent_lines(stream, size, minimum):
+        if b'"turn_context"' not in line and b'"thread_settings_applied"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            payload = row.get('payload')
+            if not isinstance(payload, dict):
+                continue
+            if row.get('type') == 'turn_context':
+                yield offset, offset+len(line)+1, payload, None
+            elif (row.get('type') == 'event_msg' and payload.get('type') == 'thread_settings_applied'
+                  and payload.get('thread_id') == sid and isinstance(payload.get('thread_settings'), dict)):
+                yield offset, None, None, payload['thread_settings']
+        except (ValueError, AttributeError, RecursionError):
+            continue
+
+
+def _turn_model(stream, size, path, sid, turn):
+    """Pair a turn's own context with its launch settings, ignoring subsequent defaults."""
+    context = settings = following = None
+    for offset, end, record, applied in _model_records(stream, size, sid):
+        if applied is not None:
+            if context is not None:
+                settings = applied
+                break
+            following = (offset, applied)
+        elif context is None and record.get('turn_id') == turn:
+            context, context_end = record, end
+            # On a new thread the first snapshot can directly follow turn_context.
+            if following and following[0] == end:
+                settings = following[1]
+                break
+    if context is None:
+        raise LookupError  # The writer may still be flushing the first records. Retry on the next poll.
+    if settings is None:
+        prefix = history_prefix(path, sid)
+        if prefix:
+            parent, end = prefix
+            with parent.open('rb') as stream:
+                settings = next((v for *_,v in _model_records(stream,end,sid) if v is not None), None)
+    model, effort = context.get('model'), context.get('effort')
+    if not isinstance(model,str) or not re.fullmatch(r'[\w.-][\w.:+-]{0,127}', model):
+        raise ValueError
+    result = {'model':model}
+    if isinstance(effort,str) and re.fullmatch(r'[a-z0-9_-]{1,32}',effort):
+        result['effort'] = effort
+    if (settings and settings.get('model') == model and settings.get('reasoning_effort') == effort):
+        tier = settings.get('service_tier')
+        if tier in ('priority','fast','ultrafast','default','standard'):
+            result['tier'] = tier
+    return result, context_end
+
+
+class _ModelIndex:
+    """Retain just the three display fields while a long turn streams new records."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.end = 0
+
+    def read(self, path, stream, info, sid, turn):
+        with self.lock:
+            size = info.st_size
+            if self.end and self.end == size and self.modified == info.st_mtime_ns:
+                return self.result
+            reuse = False
+            if 0 < self.end < size and self.end > self.context_end:
+                # Only reuse a complete, append-only prefix. A context at EOF
+                # may still be waiting for the adjacent settings record.
+                stream.seek(max(0, self.end-128))
+                if hashlib.sha256(stream.read(min(self.end,128))).digest() == self.anchor:
+                    reuse = not any(record and record.get('turn_id') == turn
+                                    for _,_,record,_ in _model_records(stream,size,sid,self.end))
+            if not reuse:
+                self.result, self.context_end = _turn_model(stream,size,path,sid,turn)
+            stream.seek(max(0,size-128))
+            anchor = stream.read(min(size,128))
+            if anchor.endswith(b'\n'):
+                self.end, self.modified = size, info.st_mtime_ns
+                self.anchor = hashlib.sha256(anchor).digest()
+            return self.result
+
+
+@lru_cache(maxsize=64)
+def _model_index(path, inode, sid, turn):
+    return _ModelIndex()
+
+
+def running_model(home, thread, turn):
+    try:
+        path = session_log(home,thread)
+        if path:
+            with path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_nlink == 1:
+                    sid = thread['id']
+                    return _model_index(path,info.st_ino,sid,turn).read(path,stream,info,sid,turn)
+    except (OSError, LookupError, ValueError, TypeError, RuntimeError):
+        pass
 
 
 def action_cards(app, thread, turn, approvals):
@@ -925,6 +1028,10 @@ class Handler(BaseHTTPRequestHandler):
                                     notice['approvalDisabled'] = True
                                 page['desktopApproval'] = True
                                 page['approvalNotice'] = notice
+                    if not read_only and (current['status'] == 'inProgress' or page.get('desktopApproval')):
+                        settings = running_model(app.codex_home,thread,current['id'])
+                        if settings:
+                            current['modelSettings'] = settings
             if not cursor:
                 return self.sync_reply(page, local_key, sid)
             return self.reply(200, page, etag=True)

@@ -36,6 +36,19 @@ def wait_complete(reader, sid):
     raise AssertionError('synthetic turn did not finish')
 
 
+def check_running(phone, path):
+    model, effort, speed = SettingsStub.settings[-1]
+    until = time.monotonic()+5
+    while time.monotonic()<until:
+        turn = phone.request(path)[1]['turns'][0]
+        if turn.get('modelSettings'):
+            assert turn['status']=='inProgress'
+            assert turn['modelSettings']=={'model':model,'effort':effort,'tier':speed or 'default'}, turn['modelSettings']
+            return
+        time.sleep(.1)
+    raise AssertionError('no model settings for the running turn')
+
+
 def exercise(mode, package=None):
     shared=mode in ('shared','new-shared')
     entered.clear()
@@ -82,13 +95,16 @@ def exercise(mode, package=None):
                           'selection':{'model':model['id'],'effort':'high','tier':'priority'}}
                     if not shared:
                         code,data,_=phone.request(path+'/send',body)
-                        assert code==409 and data['notSent'] and '共享启动' in data['error'],(code,data)
+                        assert code==409 and data['notSent'] and '切换到共享后台' in data['error'],(code,data)
                         assert not desk.waiting(sid) and not entered.is_set()
                         desk.close()
+                    finish.clear()
                     for _ in range(2):
                         code,data,_=phone.request(path+'/send',body)
                         assert code==200 and data['status']=='accepted',(code,data)
                     assert entered.wait(5)
+                    check_running(phone,path)
+                    finish.set()
                     rows=wait_complete(desk if shared else bridge,sid)
                     assert len(rows)==2 and not bridge.waiting(sid)
                     assert len(SettingsStub.settings)==2
@@ -98,8 +114,11 @@ def exercise(mode, package=None):
                         body['id']=op()
                         body['selection'].update(tier=None,effort='medium')
                         entered.clear()
+                        finish.clear()
                         code,data,_=phone.request(path+'/send',body)
                         assert code==200 and entered.wait(5),(code,data)
+                        check_running(phone,path)
+                        finish.set()
                         assert len(wait_complete(desk,sid))==3
                         assert SettingsStub.settings[-1]==(model['id'],'medium',None),SettingsStub.settings
                     opened.assert_not_called()

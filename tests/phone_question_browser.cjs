@@ -162,7 +162,7 @@ async function run() {
         await page.locator("#effortChoice input[value=high]").check();
         await page.locator("#tierChoice input[value=priority]").check();
         await page.keyboard.press("Escape");
-        assert.match(await page.locator("#firstTuneValue").innerText(),/高.*快速/);
+        assert.equal(await page.locator("#firstTuneValue").innerText(),"High · 快速");
         assert.equal(await page.locator("#createText").inputValue(),"ROAM-NEW 新建会话测试");
       }
       const sent=page.waitForResponse(r=>r.url().endsWith("/api/threads/new") && r.request().method()==="POST");
@@ -171,6 +171,12 @@ async function run() {
       assert.equal(result.status,"accepted",result.error);
       await page.waitForURL("**/#"+result.thread);
       await page.locator("#messages").getByText("ROAM-NEW 新建会话测试").first().waitFor();
+      if(mode==="new-model"){
+        await page.locator("#runningModel").waitFor();
+        assert.equal(await page.locator("#runningName").innerText(),(await sent).request().postDataJSON().selection.model);
+        assert.equal(await page.locator("#runningEffort").innerText(),"High");
+        assert.equal(await page.locator("#runningSpeed").innerText(),"快速");
+      }
       if(mode==="new-live"){
         const send=async(text,button)=>{
           await page.locator("#text").fill(text);

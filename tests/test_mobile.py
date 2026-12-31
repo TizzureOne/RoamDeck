@@ -1443,6 +1443,72 @@ class GatewayTests(unittest.TestCase):
             view = page_view({'data':[turn]})['turns'][0]
             self.assertEqual(view['ended'],confirmed)
 
+    def test_running_model_uses_this_turn_and_only_its_applied_settings(self):
+        phone = self.phone()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.server,'codex_home',Path(tmp)):
+            path = Path(tmp)/'sessions'/('rollout-sample-'+SID+'.jsonl')
+            path.parent.mkdir()
+            row = {'id':SID,'path':str(path),'model':'next-model','reasoningEffort':'low'}
+            turn = {'id':TURN,'status':'inProgress','items':[]}
+            def append(kind, **payload):
+                with path.open('ab') as out:
+                    out.write(json.dumps({'type':kind,'payload':payload}).encode()+b'\n')
+            def settings(tier, sid=SID):
+                append('event_msg',type='thread_settings_applied',thread_id=sid,thread_settings={
+                    'model':'current-model','reasoning_effort':'high','service_tier':tier,
+                    'cwd':'private-dir','approval_policy':'private-policy'})
+            def model(suffix=''):
+                code, data, _ = phone.request(self.path+suffix)
+                self.assertEqual(code,200)
+                self.assertNotIn('private-',str(data))
+                return data['turns'][0].get('modelSettings')
+            with patch.object(self.fixture,'thread',return_value=row), \
+                    patch.object(self.fixture,'turns',return_value={'data':[turn]}):
+                settings('priority')
+                append('event_msg',type='task_complete',turn_id='previous',completed_at=1,last_agent_message='ok')
+                append('event_msg',type='task_started',turn_id=TURN)
+                append('turn_context',turn_id='previous',model='stale-model',effort='max')
+                self.assertIsNone(model())
+                append('turn_context',turn_id=TURN,model='current-model',effort='high',cwd='private-dir')
+                append('event_msg',type='item_completed',turn_id=TURN)
+                settings('default')  # A setting for the next turn must not replace this turn's speed.
+                expected={'model':'current-model','effort':'high','tier':'priority'}
+                self.assertEqual(model(),expected)
+                self.assertIsNone(model('?cursor=older'))
+                with patch.object(self.server,'read_only',True):
+                    self.assertIsNone(model())
+                append('event_msg',type='task_complete',turn_id=TURN,completed_at=2,last_agent_message='ok')
+                self.assertIsNone(model())
+                turn['id']='second'
+                append('event_msg',type='task_started',turn_id='second')
+                append('turn_context',turn_id='second',model='current-model',effort='high')
+                self.assertEqual(model(),{**expected,'tier':'default'})
+                turn['id']='third'
+                append('event_msg',type='task_started',turn_id='third')
+                append('turn_context',turn_id='third',model='current-model',effort='high')
+                self.assertEqual(model(),{**expected,'tier':'default'})
+                settings('ultrafast')  # New sessions can write settings immediately after context.
+                self.assertEqual(model(),{**expected,'tier':'ultrafast'})
+                append('event_msg',type='item_completed',turn_id='third')
+                settings('default')
+                self.assertEqual(model(),{**expected,'tier':'ultrafast'})
+                turn['id']='last'
+                settings('priority','different-thread')
+                append('event_msg',type='task_started',turn_id='last')
+                append('turn_context',turn_id='last',model='other-model',effort='persistent')
+                self.assertEqual(model(),{'model':'other-model','effort':'persistent'})
+                append('event_msg',type='item_completed',turn_id='last')
+                self.assertEqual(model(),{'model':'other-model','effort':'persistent'})
+                append('turn_context',turn_id='last',model='current-model',effort='high')
+                self.assertEqual(model(),{**expected,'tier':'default'})
+                append('event_msg',type='item_completed',turn_id='last')
+                self.assertEqual(model(),{**expected,'tier':'default'})
+                # Replacing a log in place can change the launch settings without appending a context.
+                path.write_bytes(path.read_bytes().replace(b'"default"',b'"priority"') + b'\n')
+                self.assertEqual(model(),expected)
+                with patch.dict(row,path=str(path.parent.parent/'elsewhere.jsonl')):
+                    self.assertIsNone(model())
+
     def test_compaction_events_are_scoped_and_history_does_not_duplicate_or_leak_context(self):
         phone = self.phone()
         turn = {'id': TURN, 'status': 'inProgress', 'items': []}

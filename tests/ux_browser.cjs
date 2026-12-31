@@ -4192,13 +4192,75 @@ test("phone rejected steering never turns into a queued post or loses the draft"
   assert.equal(posts[0].steer,"turn-1");
 });
 
+test("running model shows the current turn, effort and speed without stealing the draft or covering actions",async t=>{
+  let state="running",settings={model:"gpt-6.3-astra",effort:"persistent",tier:"priority"};
+  const {page,calls}=await mobile(t,{thread:one,width:390,height:844,api(path){
+    if(path.endsWith(one)){
+      const data=head("已核对第一段路线，正在整理剩下的行程。");
+      if(state==="running") Object.assign(data.turns[0],{status:"inProgress",modelSettings:settings});
+      return {json:{...data,model:"next-model",effort:"low",queued:state==="queued",
+        canSteer:state==="running",canInterrupt:state==="running",continuous:settings?.effort==="persistent"}};
+    }
+  }});
+  const info=page.locator("#runningModel"), speed=page.locator("#runningSpeed");
+  await page.locator("#stopReply").waitFor();
+  assert.ok(await info.isVisible());
+  assert.equal(await page.locator("#runningName").innerText(),"gpt-6.3-astra");
+  assert.equal(await page.locator("#runningEffort").innerText(),"Persistent");
+  assert.equal(await speed.innerText(),"快速");
+  assert.ok(await page.locator("#modelButton").isHidden());
+  assert.ok(await page.locator("#tuneModel").isHidden());
+  assert.equal(await info.locator("button").count(),0);
+  await shot(page,"running-fast");
+  await page.locator("#text").fill("保留这段草稿");
+  for(const width of [320,360,390,430,1120]){
+    await page.setViewportSize({width,height:width===320?568:740});
+    await checkTouchTargets(page.locator("#compose .send-modes button:visible"));
+    assert.ok(await info.evaluate(el=>{
+      const row=el.parentElement;
+      return row.scrollWidth<=row.clientWidth+1 && el.getBoundingClientRect().right<=document.querySelector("#addContent").getBoundingClientRect().left+1 &&
+        [...el.querySelectorAll("*")].every(x=>x.scrollWidth<=x.clientWidth+1);
+    }),String(width));
+    if(width===320) await shot(page,"running-fast-narrow");
+  }
+  await page.setViewportSize({width:360,height:720});
+  settings={model:"gpt-6.3-astra",effort:"xhigh",tier:"default"};
+  await page.locator("#refresh").tap();
+  await speed.filter({hasText:"标准"}).waitFor();
+  assert.equal(await page.locator("#runningEffort").innerText(),"Extra High");
+  await shot(page,"running-standard");
+  settings={model:"gpt-6.3-astra",effort:"high",tier:"ultrafast"};
+  await page.locator("#refresh").tap();
+  await speed.filter({hasText:"超快"}).waitFor();
+  settings={model:"test-model",effort:"medium"};
+  await page.locator("#refresh").tap();
+  await speed.filter({hasText:"速度未知"}).waitFor();
+  assert.doesNotMatch(await info.innerText(),/快速|超快|标准/);
+  settings=undefined;  // A bridge that only reports the configured defaults.
+  await page.locator("#refresh").tap();
+  await page.locator("#runningName").filter({hasText:"会话设置 · next-model"}).waitFor();
+  assert.equal(await page.locator("#runningEffort").innerText(),"Low");
+  assert.equal(await speed.innerText(),"速度未知");
+  state="queued";
+  await page.locator("#refresh").tap();
+  await info.waitFor({state:"hidden"});
+  assert.ok(await page.locator("#modelButton").isDisabled());
+  state="idle";
+  await page.locator("#refresh").tap();
+  await page.locator("#modelButton:enabled").waitFor();
+  assert.equal(await page.locator("#modelButton").innerText(),"next-model");
+  assert.equal(await page.locator("#tuneValue").innerText(),"Low");
+  assert.equal(await page.locator("#text").inputValue(),"保留这段草稿");
+  assert.ok(!calls.some(c=>c.startsWith("POST")||c.includes("/api/models")));
+});
+
 test("an active turn keeps both steering and queue available after an idle model selection",async t=>{
   let active=false;
   const posts=[];
   const {page}=await mobile(t,{thread:one,width:320,height:655,api(path,req){
     if(path.endsWith(one)) {
       const data=head();
-      if (active) data.turns[0].status="inProgress";
+      if (active) Object.assign(data.turns[0],{status:"inProgress",modelSettings:{model:"running",effort:"medium",tier:"priority"}});
       return {json:{...data,model:"demo",canSteer:active,steerSource:active?"shared":null}};
     }
     if(path==="/api/models")return {json:{models:[
@@ -4216,6 +4278,9 @@ test("an active turn keeps both steering and queue available after an idle model
   active=true;
   await page.locator("#refresh").tap();
   await page.locator("#steer").waitFor();
+  assert.equal(await page.locator("#runningName").innerText(),"running");
+  assert.equal(await page.locator("#runningEffort").innerText(),"Medium");
+  assert.equal(await page.locator("#runningSpeed").innerText(),"快速");
   assert.equal(await page.locator("#send").textContent(),"排队");
   await page.locator("#steer").tap();
   await page.waitForFunction(()=>!document.querySelector("#text").value);
